@@ -12,6 +12,8 @@ priv const WORK_MEASURED: u64 = 150000
 
 priv struct Keeper {
     id: str
+    // The user its command runs as, where each has one, else nothing.
+    user: str = ""
     run: RealRun = RealRun {}
     // Removes what an earlier job left, and runs nothing.
     clears: bool = false
@@ -26,6 +28,9 @@ priv struct Keeper {
 
 priv struct Work {
     enabled: bool = false
+    // Every job has a user of its own, and also a scope with its memory limit.
+    apart: bool = false
+    confined: bool = false
     registration: str = ""
     folder: str = ""
     keepers: Vec<Keeper> = []
@@ -36,16 +41,19 @@ priv struct Work {
 }
 
 priv fn open_work(config: std.json.Value) -> Work needs { Local } {
-    if Local.darwin() == 1 || !flag(config, "claim_work") || Local.users_on() != 0 { return Work {} }
+    if Local.darwin() == 1 || !flag(config, "claim_work") { return Work {} }
     let registration = string(field(config, "synthetic"), "registration")
     let folder = absolute(".")
     if folder.ends_with("/.") { folder = folder[0..folder.len()-2].clone() }
-    Work { enabled: registration.starts_with("/") && folder.starts_with("/"), registration, folder }
+    let apart = Local.users_on() != 0
+    Work { enabled: registration.starts_with("/") && folder.starts_with("/"), apart, registration, folder }
 }
 
-priv fn work_readiness(closed: bool) -> str {
-    let why = "jobs run as this runner's own user"
-    "{\"plain\":false,\"why\":\"$why\",\"docker\":false,\"residue\":0,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
+// Docker is never offered: whoever may use it is as good as root, and could
+// read what every bot has.
+priv fn work_readiness(closed: bool, confined: bool) -> str {
+    let why = if confined { "" } else { "jobs have no user and memory limit of their own" }
+    "{\"plain\":$confined,\"why\":\"$why\",\"docker\":false,\"residue\":0,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
 }
 
 priv fn work_say(k: Keeper, word: str) needs { Local } {
@@ -108,11 +116,56 @@ priv fn work_left(names: Vec<str>, listed: Vec<std.json.Value>) -> Vec<str> {
     left
 }
 
-priv fn keeper_start(mut w: Work, id: str, clears: bool) -> bool needs { Local } {
+// The jobs that have files in the folder of a job user, and which one.
+priv fn work_users(w: Work) -> Map<str, str> needs { std.sys.Fs } {
+    let found: Map<str, str> = []
+    if !w.apart { return found }
+    let users = std.sys.Fs.list("users") catch { std.sys.IoError { .. } => return found }
+    for user in users {
+        if !user.name.starts_with(".job-") { continue }
+        let items = std.sys.Fs.list("users/${user.name}") catch { std.sys.IoError { .. } => continue }
+        for item in items {
+            let name = item.name.clone()
+            if name.len() < 36 || !name.is_char_boundary(36) || !job_id(name[0..36]) { continue }
+            found.insert(name[0..36].clone(), user.name.clone())
+        }
+    }
+    found
+}
+
+// The first job user that no job has and that has no job's files. Nothing
+// means that this job has to wait.
+priv fn work_user(w: Work, found: Map<str, str>, id: str) -> str {
+    if found.lookup(id) is .Some(user) { return user.clone() }
+    let busy: Set<str> = []
+    for k in w.keepers { let _ = busy.insert(k.user.clone()) }
+    for other in found.keys_view() { let _ = busy.insert(found.lookup(other) ?? "") }
+    for n in 1..=WORK_MOST { if !busy.contains(".job-$n") { return ".job-$n" } }
+    ""
+}
+
+// The runner alone gives out user numbers, so a job's exists before its keeper.
+priv fn work_user_made(user: str) -> bool needs { Local } {
+    let was = Local.act(user)
+    let acting = Local.users_acting()
+    Local.act_back(was)
+    acting != 0 && acting != 65534
+}
+
+priv fn keeper_start(mut w: Work, id: str, clears: bool, user: str) -> bool needs { Local } {
     let verb = if clears { "clear" } else { "keep" }
     let words: Vec<str> = ["--config", w.registration.clone(), "compute-job", verb, id.clone()]
-    let k = Keeper { id: id.clone(), clears }
-    if !real_run_begin(mut k.run, own_program(), words, w.folder, real_inherited(), std.u64.MAX) { return false }
+    let vars = real_inherited()
+    if w.apart { vars.insert(BOT_USERS.clone(), host_env(BOT_USERS)) }
+    if !user.is_empty() {
+        if !work_user_made(user) { return false }
+        words.push(user.clone())
+    }
+    if w.confined {
+        for name in ["TICO_TURN_LIMITS", "TICO_SYSTEMD_UNIT", "DBUS_SYSTEM_BUS_ADDRESS"] { vars.insert(name.clone(), host_env(name)) }
+    }
+    let k = Keeper { id: id.clone(), user: user.clone(), clears }
+    if !real_run_begin(mut k.run, own_program(), words, w.folder, vars, std.u64.MAX) { return false }
     w.keepers.push(k)
     true
 }
@@ -139,16 +192,20 @@ priv fn work_take(mut w: Work, listed: Vec<std.json.Value>, now: u64) needs { Lo
         let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
         for item in items { names.push(item.name.clone()) }
     }
+    let users = work_users(w)
+    for id in users.keys_view() { names.push(id.clone()) }
     for id in work_left(names, listed) {
         if clearing >= WORK_CLEARS { break }
         if held.contains(id) || now < (w.stuck.lookup(id) ?? 0) { continue }
-        if keeper_start(mut w, id, true) { clearing += 1 }
+        if keeper_start(mut w, id, true, users.lookup(id) ?? "") { clearing += 1 }
     }
     for row in listed {
         let id = string(row, "id")
         if w.keepers.len() >= WORK_MOST { break }
         if !job_id(id) || !held.insert(id.clone()) { continue }
-        if !keeper_start(mut w, id, false) { continue }
+        let user = if w.apart { work_user(w, users, id) } else { "" }
+        if w.apart && user.is_empty() { break }
+        if !keeper_start(mut w, id, false, user) { continue }
         if flag(row, "stop") {
             let last = w.keepers.len() - 1
             w.keepers[last].stopped = true
@@ -248,6 +305,17 @@ test "a keeper's words are taken line by line" {
     let lines = whole_lines(mut k.run)
     assert lines.len() == 2 && lines[1] == "{\"b\":2}" && real_run_text(k.run) == "{\"c\""
     assert whole_lines(mut k.run).is_empty()
+}
+
+test "no two jobs share a user, and one that began keeps its own" {
+    let w = Work { apart: true, keepers: [Keeper { id: "a", user: ".job-1" }] }
+    let found: Map<str, str> = []
+    found.insert("b", ".job-2")
+    assert work_user(w, found, "b") == ".job-2" && work_user(w, found, "c") == ".job-3"
+    for n in 3..=WORK_MOST { w.keepers.push(Keeper { id: "k$n", user: ".job-$n" }) }
+    assert work_user(w, found, "c").is_empty()
+    assert string(json(work_readiness(false, true)), "why").is_empty() && flag(json(work_readiness(false, true)), "plain")
+    assert !flag(json(work_readiness(false, false)), "plain") && !flag(json(work_readiness(false, true)), "docker")
 }
 
 test "only what a job left behind is cleared" {

@@ -130,7 +130,7 @@ def crashed(suite):
         bench.send("hang-here")
         left = bench.pid("clear")
         bench.halt("KILL")
-        eventually(lambda: not alive(left), 120, "the end of the scope")
+        eventually(lambda: not alive(left), 15, "the end of the scope")
 
 
 def closed(suite):
@@ -212,7 +212,7 @@ done
         once = bench.job("@/bin/stray @/pids/cut hard clear; sleep 600\n")
         cut = bench.pid("cut", 180)
         bench.halt("KILL")
-        eventually(lambda: not alive(cut), 120, "the end of the killed runner's job")
+        eventually(lambda: not alive(cut), 15, "the end of the killed runner's job")
         bench.start("tico-bots-jobs-again")
         assert bench.end(once)["failure_kind"] == "runner_restart", bench.ends[once]
         bench.halt()

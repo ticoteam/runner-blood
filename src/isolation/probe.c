@@ -999,24 +999,28 @@ static int run_quietly(const char *const *argv) {
 
 /* Asks the user's systemd for a scope that holds this process, with a memory
  * ceiling and, unless it is "0", a CPU quota. The scope ends with the runner's
- * unit. systemd moves the process shortly after it answers, so this waits:
- * anything started before the move would stay outside. */
+ * unit. With `own` that end is at once: else what ignores a polite one would
+ * outlive a killed runner by 90 seconds. systemd moves the process shortly
+ * after it answers, so this waits: anything started before the move would stay
+ * outside. */
 static int enter_scope(const char *busctl, const char *memory, const char *cpu, const char *runner,
-                       const char *bus, const char *slice, const char *unit) {
+                       const char *bus, const char *slice, const char *unit, int own) {
     char address[512], pid[24];
     int size = snprintf(address, sizeof address, "--address=%s", bus);
     if (size <= 0 || (size_t)size >= sizeof address) return 0;
     snprintf(pid, sizeof pid, "%d", (int)getpid());
     int quota = strcmp(cpu, "0") != 0;
+    char count[2] = {(char)('6' + quota + (slice != NULL) + own), 0};
     const char *argv[48] = {busctl, address, "--timeout=5", "call", "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
-        "ssa(sv)a(sa(sv))", unit, "fail", quota && slice ? "8" : quota || slice ? "7" : "6",
+        "ssa(sv)a(sa(sv))", unit, "fail", count,
         "PIDs", "au", "1", pid, "MemoryMax", "t", memory, "MemorySwapMax", "t", "0", "OOMPolicy", "s", "stop",
         "BindsTo", "as", "1", runner, "Description", "s", "Tico turn"};
     int n = 0;
     while (argv[n]) ++n;
     if (quota) { argv[n++] = "CPUQuotaPerSecUSec"; argv[n++] = "t"; argv[n++] = cpu; }
     if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; }
+    if (own) { argv[n++] = "KillSignal"; argv[n++] = "i"; argv[n++] = "9"; }
     argv[n] = "0";
     if (!run_quietly(argv)) return 0;
     for (int i = 0; i < 200; ++i) {
@@ -1027,7 +1031,7 @@ static int enter_scope(const char *busctl, const char *memory, const char *cpu, 
 }
 
 static int scope_stem(const char *stem) {
-    if (strncmp(stem, "tico-turn", 9) || strlen(stem) > 120) return 0;
+    if ((strncmp(stem, "tico-turn", 9) && strncmp(stem, "tico-job-", 9)) || strlen(stem) > 120) return 0;
     for (; *stem; ++stem) if (!isalnum((unsigned char)*stem) && *stem != '-') return 0;
     return 1;
 }
@@ -1048,7 +1052,7 @@ int dev_limits_enter(const char *stem) {
     char unit[160];
     snprintf(unit, sizeof unit, "%s-%d.scope", stem, (int)getpid());
     dev_users_thread();
-    return scope_stem(stem) && enter_scope(BUSCTL, most.limit, most.cpu, most.unit, most.bus, NULL, unit) && raise_oom_score();
+    return scope_stem(stem) && enter_scope(BUSCTL, most.limit, most.cpu, most.unit, most.bus, NULL, unit, 1) && raise_oom_score();
 }
 
 /* The stem of the scope that the next command enters, once. */
@@ -1207,7 +1211,7 @@ int32_t dev_turn_scope(const char *args, size_t n) {
     char unit[160];
     snprintf(unit, sizeof unit, "%s-%d.scope", given && scope_stem(given) ? given : "tico-turn", (int)getpid());
     unsetenv("TICO_TURN_SCOPE");
-    if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit))
+    if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit, 0))
         dprintf(2, "tico-runner: this turn runs without its limits (%s)\n", unit);
     /* The kernel ends a turn before the runner when memory runs out. */
     if (!raise_oom_score()) dprintf(2, "tico-runner: the turn's memory priority was not set\n");

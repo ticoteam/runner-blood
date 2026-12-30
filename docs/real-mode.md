@@ -50,7 +50,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | --- | --- |
 | Holding back | A turn waits while memory is 85 percent full or the kernel says that work stalls on it (Linux). The hub is told why, and the turn starts when there is room. |
 | Readings | Processor, memory, disk and the busiest programs go to the hub, which chooses a computer of the Pool by them. |
-| Plain compute jobs | A command from the Pool runs as this runner's own user with its files, log, limits and result. It gets none of the runner's keys. A runner that restarts ends what was left, and runs a job again only when the job allows it. |
+| Plain compute jobs | A command from the Pool runs as this runner's own user with its files, log, limits and result. It gets none of the runner's keys. A runner that restarts ends what was left, and runs a job again only when the job allows it. Where each bot has a user, [each job has one too](bot-users.md#jobs). |
 | Importers | With `TICO_SIDE_JOBS=1`, as in Tico's image, the runner keeps the meeting importers and the Close import running while they are wanted, and starts one again after a crash. |
 | Inbox summaries | Short prompts of the hub are answered with Claude or Codex on the asking person's own plan, in a home that is deleted after each one. |
 | Files | After a turn, the reports and artifacts in its bot's folder are published to Tico once. What could not be sent is tried again. |
@@ -60,7 +60,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 | Part | Behavior |
 | --- | --- |
-| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, Antigravity plans, removing an account, burst machines, the proof that a compute job is confined, voice, and the relay hints. Without `"claim_work": true` it leaves out the push hints, compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, Antigravity plans, removing an account, burst machines, voice, and the relay hints. It says that compute jobs are confined only where they have users and limits. Without `"claim_work": true` it leaves out the push hints, compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
 | A bot's repository | `src/repository_facts.blood` says whether the bot's folder is a repository, at which commit, and whether all of it is published. Git runs beside the loop. The hub refuses to move a bot whose history is only here. |
 | Results | A result carries the optional fields that the hub lists in `runners/desired`: session, timings, kind of failure and the reset of a limit. A hub that lists none gets none. |
@@ -110,7 +110,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 
 ## Known gaps
 
-* A compute job that asks for Docker goes to another computer. This runner does not claim that a plain job is kept out of Docker and in the computer's memory slice (`compute_jobs_v2`), so the hub prefers a computer that does. Jobs run as the runner's own user, while the Rust runner can give them one of their own. Where each bot has a user, no job is taken.
+* A compute job that asks for Docker goes to another computer. It claims that a plain job is kept out of Docker and to its memory (`compute_jobs_v2`) only with [a user for each bot and limits](bot-users.md#jobs). Elsewhere jobs run as the runner's own user, while the Rust runner can give them one of their own.
 * A user for each bot needs Linux and a runner that is root, and has gaps of its own, see [a user for each bot](bot-users.md). The Rust runner has one user for all bots, and gives a user per turn only to Pi and to turns on Tico models.
 * Not built for real use, so not offered: voice, another computer as the exit for models or the browser, a second Antigravity plan, the computer's screen, burst machines, removing an account, and a virtual display for a turn.
 * A bot's `watchers` do not run. Older computers' secrets are not moved into the vault. Old session folders are not measured or removed, and a crash of the runner itself is not reported to the hub.

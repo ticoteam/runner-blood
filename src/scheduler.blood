@@ -615,6 +615,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             std.sys.Stdio.eprintln("Tico runner: $why")
             return 1
         }
+        jobs.work.confined = jobs.work.apart && Local.limits_memory() > 0
         pool.left_out = left_saved()
     }
     let desk = CredentialDesk {}
@@ -896,7 +897,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let report = negotiation.clock.report.clone()
                 prepare_instructions(mut book, config, list)
                 negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
-                negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
+                negotiation.plain = if live { jobs.work.confined } else { flag(field(config, "synthetic"), "plain_probe") }
                 negotiation.burst = bridge.drain.burst
                 negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
                 negotiation.computer_logins = computer_logins(config, list)

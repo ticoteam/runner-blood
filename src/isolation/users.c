@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -45,7 +46,7 @@ int dev_leave_root(uint32_t uid, uint32_t gid);
 #ifdef __linux__
 struct user { char name[NAME + 1]; uid_t uid; };
 static struct {
-    int on, state, folders, homes, acting;
+    int on, guest, state, folders, homes, acting;
     uid_t first, last, highest;
     char root[PATH_MAX], projects[PATH_MAX], problem[PATH_MAX + 256];
     struct user *list;
@@ -74,7 +75,7 @@ void dev_users_thread(void) {
 
 static int plain_name(const char *name) {
     size_t n = strlen(name);
-    if (!n || n > NAME || (*name == '.' && strcmp(name, ".check"))) return 0;
+    if (!n || n > NAME || (*name == '.' && strcmp(name, ".check") && strncmp(name, ".job-", 5))) return 0;
     return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == n;
 }
 
@@ -140,6 +141,8 @@ static int give(int parent, const char *name, uid_t uid) {
 static int make_user(const char *name) {
     int at = known(name);
     if (at < 0) {
+        /* Two processes that each took the next number would share it. */
+        if (users.guest) return PROBLEM("%s has no user yet, and only the runner gives one", name), -1;
         uid_t uid = users.highest ? users.highest + 1 : users.first;
         if (uid > users.last) return PROBLEM("every user number of TICO_RUNNER_BOT_UIDS is taken"), -1;
         if (!give(users.folders, name, uid)) return PROBLEM("%s/users/%s could not be made (%s)", users.root, name, strerror(errno)), -1;
@@ -148,7 +151,7 @@ static int make_user(const char *name) {
     }
     uid_t uid = users.list[at].uid;
     if (!give(users.folders, name, uid)) return PROBLEM("%s/users/%s could not be made (%s)", users.root, name, strerror(errno)), -1;
-    if (strcmp(name, ".check") && !give(users.homes, name, uid))
+    if (*name != '.' && !give(users.homes, name, uid))
         return PROBLEM("%s/.bots/%s could not be made (%s)", users.projects, name, strerror(errno)), -1;
     return at;
 }
@@ -217,6 +220,43 @@ int dev_users_become(uint32_t uid) {
     pid_t parent = getppid();
     return dev_leave_root(uid, uid) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
         !prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == parent;
+}
+
+static int others_left(uid_t uid) {
+    int found = 0;
+    DIR *dir = opendir("/proc");
+    if (!dir) return 1;
+    struct dirent *entry;
+    while (!found && (entry = readdir(dir))) {
+        char path[64], line[256], state = 0;
+        unsigned int real = 0, effective = 0, saved = 0;
+        if (!isdigit((unsigned char)*entry->d_name) || strlen(entry->d_name) > 10) continue;
+        snprintf(path, sizeof path, "/proc/%.10s/status", entry->d_name);
+        FILE *file = fopen(path, "re");
+        while (file && fgets(line, sizeof line, file)) {
+            if (!strncmp(line, "State:", 6)) sscanf(line + 6, " %c", &state);
+            if (!strncmp(line, "Uid:", 4)) { sscanf(line + 4, "%u %u %u", &real, &effective, &saved); break; }
+        }
+        if (file) fclose(file);
+        found = (real == uid || effective == uid || saved == uid) && state != 'Z' && state != 'X';
+    }
+    closedir(dir);
+    return found;
+}
+
+/* Ends every process of the user the runner acts for, whatever it hides.
+ * 1 once none is left. */
+int32_t dev_users_end(void) {
+    uid_t uid = dev_users_acting();
+    if (users.acting < FIRST_BOT) return 0;
+    for (int i = 0; i < 200; ++i) {
+        if (!others_left(uid)) return 1;
+        pid_t pid = fork();
+        if (!pid) _exit(dev_leave_root(uid, uid) && !kill(-1, SIGKILL) ? 0 : 1);
+        while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        usleep(20000);
+    }
+    return 0;
 }
 
 /* ---- The start ---- */
@@ -423,6 +463,7 @@ int32_t dev_users_start(const char *range, size_t rn, const char *projects, size
     for (size_t n = pn; n > 1 && users.projects[n - 1] == '/'; --n) users.projects[n - 1] = 0;
     if (!getcwd(users.root, sizeof users.root) || (users.state = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
         return PROBLEM("the state folder cannot be opened");
+    users.guest = !*self;
     if (*self) {
         if (setgroups(0, NULL)) return PROBLEM("the runner may not change its groups");
         /* The kernel drops this lock at the end. Two runners would give one
@@ -455,6 +496,7 @@ int dev_users_become(uint32_t uid) { (void)uid; return 0; }
 int32_t dev_act(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 void dev_act_back(int32_t before) { (void)before; }
 int32_t dev_act_now(void) { return 0; }
+int32_t dev_users_end(void) { return 0; }
 int32_t dev_act_next(uint64_t at) { (void)at; return 0; }
 uint32_t dev_users_number(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 uint64_t dev_users_place(int32_t which, char *out, size_t cap) { (void)which; (void)out; (void)cap; return 0; }

@@ -22,12 +22,20 @@ The runner stays root. For work in a bot's folders (Git, files, starting a provi
 
 The child that becomes the provider enters its scope while it is still root, and only then becomes the bot. The runner stays in its service's own group, outside every scope. A turn that ends because its scope ran out of memory says so in plain words.
 
+## Jobs
+
+A compute job gets one of 64 users of its own, which no bot has and which the next job may have after it. Its files are in `STATE/users/.job-N/ID` and are gone before the user is given out again. The process that keeps it takes that user's rights for everything but the record of the job and the hub.
+
+With `TICO_TURN_LIMITS` each job also gets a scope with the memory it asked for. Only then does the computer say that it keeps plain jobs apart (`compute_jobs_v2`). At the end of a job every process of its user is ended, whatever name or environment it gave itself.
+
+Docker is not offered to jobs. Whoever may use Docker on a computer can become root on it and read what every bot has.
+
 ## What is different with it
 
 * A turn on Tico's own models works on any such computer. The company's key stays with the relay, and the relay's address answers only the bot it was opened for. The computer reports `isolated`.
 * The computer's own sign-in to Claude, Codex or Antigravity belongs to a person, so bots do not get it. They need a plan or a key from the hub.
 * A projects folder that already has bots' checkouts, or that others may write in, is refused. Start with an empty one.
-* Not offered: compute jobs and inbox rewrites, which would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
+* Inbox rewrites are not offered, because they would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
 * The caches in the bots' own folders are not cleaned.
 * Removing `STATE/users/BOT` of the bot with the highest number frees that number for the next new bot. Remove its other files too.
 * The state folder has to be within every user's reach, so it cannot be below a private `/root`.

@@ -30,6 +30,8 @@ priv struct Keep {
     id: str
     port: u64
     home: str
+    // The user that has the job's files and runs its command, else nothing.
+    user: str = ""
     // The runner is gone, or this job should not run on.
     quit: bool = false
     stopped: bool = false
@@ -197,11 +199,18 @@ priv fn keep_last_line(out: std.bytes.Bytes, otherwise: str) -> str {
     lines[lines.len()-1].clone()
 }
 
-priv fn keep_folder(k: Keep) -> str { "${k.home}/jobs/${k.id}" }
+// With a user of its own a job lies in that user's folder, and this process has
+// that user's rights for all but the records.
+priv fn keep_folder(k: Keep) -> str { if k.user.is_empty() { "${k.home}/jobs/${k.id}" } else { "${k.home}/users/${k.user}/${k.id}" } }
+priv fn keep_beside(k: Keep, tail: str) -> str { if k.user.is_empty() { keep_path(k, tail) } else { "${keep_folder(k)}$tail" } }
+priv fn keep_mark(k: Keep) -> str needs { Local } { if k.user.is_empty() { k.id.clone() } else { "${k.id}-u${Local.users_acting()}" } }
+priv fn keep_scope(k: Keep) -> str { "tico-job-${k.id}" }
 priv fn keep_path(k: Keep, tail: str) -> str { "${k.home}/compute-jobs/${k.id}$tail" }
 
 // A record appears whole or not at all, also when the power fails.
-priv fn keep_save(k: Keep, assigned: str, end: std.json.Value) -> bool needs { std.sys.Fs } {
+priv fn keep_save(k: Keep, assigned: str, end: std.json.Value) -> bool needs { Local, std.sys.Fs } {
+    let was = Local.act("")
+    defer Local.act_back(was)
     if !job_dir("compute-jobs") { return false }
     let record = std.json.object()
     record.push("assigned_at", .Str(assigned.clone()))
@@ -229,6 +238,20 @@ priv fn keep_receipt(k: Keep, op: str, job: JobTerms, end: JobEnd, log: str, pac
     receipt.finish()
 }
 
+priv fn keep_record(k: Keep) -> str needs { Local, std.sys.Fs } {
+    let was = Local.act("")
+    let text = std.sys.Fs.read_text(keep_path(k, ".json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    Local.act_back(was)
+    text
+}
+
+priv fn keep_forget(k: Keep) needs { Local, std.sys.Fs } {
+    let was = Local.act("")
+    let _ = try std.sys.Fs.remove(keep_path(k, ".next"))
+    let _ = try std.sys.Fs.remove(keep_path(k, ".json"))
+    Local.act_back(was)
+}
+
 // Until the hub answers. A refusal is an answer too: it has settled the job.
 priv fn keep_report(mut k: Keep, receipt: std.json.Value) -> bool needs { Local, std.sys.Stdio } {
     let body = field(receipt, "body").encode()
@@ -249,21 +272,23 @@ priv fn keep_report(mut k: Keep, receipt: std.json.Value) -> bool needs { Local,
 }
 
 // True once no process of this job is left.
-priv fn keep_sweep(k: Keep) -> bool needs { std.sys.Fs, runner.isolation.Probe } {
-    let reply = json(runner.isolation.run(sweep_request([k.id.clone()])).trim())
+priv fn keep_sweep(k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    let reply = json(runner.isolation.run(sweep_request([keep_mark(k)])).trim())
+    // Nothing but this job runs as its user.
+    if !k.user.is_empty() { return Local.users_end() == 1 }
     string(reply, "error").is_empty() && number(reply, "left", 1) == 0
 }
 
 priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
     let _ = keep_sweep(k)
     let gone = true
-    for path in [keep_folder(k), keep_path(k, ".checkout"), keep_path(k, ".files"), keep_path(k, ".command"), keep_path(k, ".next")] {
+    for path in [keep_folder(k), keep_beside(k, ".checkout"), keep_beside(k, ".files"), keep_beside(k, ".command")] {
         if (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
         let (code, _) = keep_tool(mut k, KEEP_CLEAR, [path.clone()], "/", real_inherited(), 65536, 30)
         if code != 0 { gone = false }
     }
     // The record goes last, so what could not be deleted is still known.
-    if gone { let _ = try std.sys.Fs.remove(keep_path(k, ".json")) }
+    if gone { keep_forget(k) }
     gone
 }
 
@@ -295,7 +320,7 @@ priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.
         return "Its repository could not be read: ${failure_field(grant, "detail")}"
     }
     let token = string(grant.body, "token")
-    let private_folder = keep_path(k, ".checkout")
+    let private_folder = keep_beside(k, ".checkout")
     let (made, _) = keep_tool(mut k, r#"rm -rf "$1" && mkdir -p "$1""#, [private_folder.clone()], "/", real_inherited(), 65536, 10)
     if made != 0 { return "Its repository could not be fetched: no folder for it" }
     let steps: Vec<Vec<str>> = [
@@ -321,7 +346,7 @@ priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.
 
 // Files, checkout and folders. Empty when all is in place.
 priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.Fs, std.sys.Stdio } {
-    if !job_dir("jobs") || !job_dir("compute-jobs") { return "No folder for it" }
+    if k.user.is_empty() && (!job_dir("jobs") || !job_dir("compute-jobs")) { return "No folder for it" }
     let folder = keep_folder(k)
     let there = std.sys.Fs.exists("$folder/work") ?? false
     let checked = "0"
@@ -333,7 +358,7 @@ priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.F
     let packed = ""
     if !there && !job.files.is_empty() {
         let data = std.enc.base64_decode_vec(job.files, .Standard) catch { std.Malformed { .. } => return "Its files could not be read" }
-        packed = keep_path(k, ".files")
+        packed = keep_beside(k, ".files")
         let _ = try std.sys.Fs.remove(packed)
         std.sys.Fs.write(packed, data) catch { std.sys.IoError { .. } => return "Its files could not be saved" }
     }
@@ -386,7 +411,7 @@ priv fn held_memory(status: str) -> u64 {
 
 priv fn keep_memory(k: Keep) -> u64 needs { Local, runner.isolation.Probe } {
     let total: u64 = 0
-    for pid in runner.isolation.mark_pids(k.id) { total += keep_held(pid) }
+    for pid in runner.isolation.mark_pids(keep_mark(k), if k.user.is_empty() { 0 } else { Local.users_acting().to_u64() }) { total += keep_held(pid) }
     total
 }
 
@@ -397,8 +422,9 @@ priv fn keep_vars(k: Keep) -> Map<str, str> needs { Local } {
     vars.insert("TMPDIR", "$folder/tmp")
     vars.insert("OUT", "$folder/out")
     vars.insert("TICO_JOB_ID", k.id.clone())
-    vars.insert("TICO_TURN_MARK", k.id.clone())
+    vars.insert("TICO_TURN_MARK", keep_mark(k))
     for name in ["LANG", "TZ", "DOCKER_HOST"] {
+        if name == "DOCKER_HOST" && !k.user.is_empty() { continue }
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
     }
@@ -420,11 +446,14 @@ priv fn keep_disk(mut k: Keep, job: JobTerms) needs { Local, std.sys.Stdio } {
 priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
     let folder = keep_folder(k)
-    let file = keep_path(k, ".command")
+    let file = keep_beside(k, ".command")
     std.sys.Fs.write_durable(file, job.command, .Stable) catch { std.sys.IoError { .. } => return .Some(job_failed("It could not start: no room for its command")) }
     let run = RealRun {}
     let words: Vec<str> = ["-c", KEEP_RUN.clone(), "sh", file.clone()]
-    if !real_run_begin(mut run, "/bin/sh", words, "$folder/work", keep_vars(k), 0) { return .Some(job_failed("It could not start")) }
+    if Local.limits_memory() > 0 && Local.limits_next(keep_scope(k)) != 1 { return .Some(job_failed(NOT_KEPT)) }
+    let begun = real_run_begin(mut run, "/bin/sh", words, "$folder/work", keep_vars(k), 0)
+    let _ = Local.limits_next("")
+    if !begun { return .Some(job_failed("It could not start")) }
     let .Some(c) = run.child else { return .Some(job_failed("It could not start")) }
     Local.signal_child(c, 0)
     keep_say("{\"running\":true}")
@@ -494,9 +523,17 @@ priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
     }
     let code = Local.reap(c)
     run.child = .None
+    // Its shell takes the file away first, so it never came that far.
+    let kept = exited && code == 126 && !k.user.is_empty() && (std.sys.Fs.exists(file) ?? false)
     let _ = try std.sys.Fs.remove(file)
     keep_say("{\"ended\":true}")
-    if exited { .Some(job_ended(code)) } else { result }
+    if !exited { return result }
+    if kept { return .Some(job_failed(NOT_KEPT)) }
+    // The scope was full before this process looked.
+    if code != 0 && Local.limits_memory() > 0 && Local.limits_ended(keep_scope(k)) == 1 {
+        return .Some(job_failed("It used more than the ${job.memory} GB of memory it asked for; ask for more with --memory"))
+    }
+    .Some(job_ended(code))
 }
 
 // Whether the command may begin: the loop may be closing for a restart.
@@ -510,10 +547,23 @@ priv fn keep_ready(mut k: Keep, job: JobTerms) -> bool needs { Local, std.sys.St
     k.answer == "go"
 }
 
+priv const NOT_KEPT: str = "It did not start: its computer could not give it a user and memory limit of its own"
+
+// The runner has these settings only where it proved that it can keep them.
+priv fn keep_limits(job: JobTerms) -> bool needs { Local } {
+    if Local.users_on() == 0 || host_env("TICO_TURN_LIMITS").is_empty() { return true }
+    let was = Local.act("")
+    let bus = empty_or(host_env("DBUS_SYSTEM_BUS_ADDRESS"), "unix:path=/run/dbus/system_bus_socket")
+    let ready = Local.limits_open((amount(job.memory) * 1073741824.0).to_u64(), 0, host_env("TICO_SYSTEMD_UNIT"), bus, 1)
+    Local.act_back(was)
+    ready == 1
+}
+
 // Nothing means that this run of the keeper has no end to report. The next
 // list from the hub starts another, which finds what this one left.
 priv fn keep_start(mut k: Keep, job: JobTerms) -> Option<JobEnd>
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    if !keep_limits(job) { return .Some(job_failed(NOT_KEPT)) }
     let problem = keep_prepare(mut k, job)
     if k.quit || problem == "later" { return .None }
     if !problem.is_empty() { return .Some(job_failed(problem)) }
@@ -543,7 +593,7 @@ priv fn keep_job(mut k: Keep) -> u8
     let at = std.json.encode(job.assigned)
     keep_say("{\"assigned_at\":$at}")
     let quiet = keep_sweep(k)
-    let record = json(std.sys.Fs.read_text(keep_path(k, ".json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+    let record = json(keep_record(k))
     let ours = string(record, "assigned_at") == job.assigned
     let receipt = field(record, "end")
     if ours && !receipt.is_object() {
@@ -553,7 +603,7 @@ priv fn keep_job(mut k: Keep) -> u8
         if !keep_report(mut k, keep_receipt(k, "cut", job, end, "", "")) { return 0 }
         // A command that may run again finds its files where it left them.
         if !job.restartable { return if keep_clear(mut k) { 0 } else { 1 } }
-        let _ = try std.sys.Fs.remove(keep_path(k, ".json"))
+        keep_forget(k)
         return 0
     }
     if !ours {
@@ -572,15 +622,24 @@ priv fn keep_job(mut k: Keep) -> u8
 // in the private state folder.
 priv fn compute_job(args: Vec<str>, named: str) -> u8
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
-    if args.len() != 3 || !job_id(args[2]) || !named.starts_with("/") { return usage_error("expected compute-job keep or clear and a job") }
+    if args.len() < 3 || args.len() > 4 || !job_id(args[2]) || !named.starts_with("/") { return usage_error("expected compute-job keep or clear and a job") }
     let home = absolute(".")
     if home.ends_with("/.") { home = home[0..home.len()-2].clone() }
     if home.is_empty() { return 1 }
-    let k = Keep { id: args[2].clone(), port: 0, home }
-    if args[1] == "clear" { return if keep_clear(mut k) { 0 } else { 1 } }
+    let k = Keep { id: args[2].clone(), port: 0, home, user: if args.len() == 4 { args[3].clone() } else { "" } }
+    let clears = args[1] == "clear"
+    if clears && k.user.is_empty() { return if keep_clear(mut k) { 0 } else { 1 } }
     let r = read_registration(named)
     if !r.problem.is_empty() { return 1 }
-    if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    if !clears && !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    if !users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), "").is_empty() { return 1 }
+    // Where the bots have users, a job never runs as the runner.
+    if (Local.users_on() != 0) != k.user.starts_with(".job-") { return 1 }
+    if !k.user.is_empty() {
+        let _ = Local.act(k.user)
+        if Local.users_acting() == 0 || Local.users_acting() == 65534 { return 1 }
+        if clears { return if keep_clear(mut k) { 0 } else { 1 } }
+    }
     k.port = r.port
     keep_job(mut k)
 }
