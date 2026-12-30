@@ -498,6 +498,8 @@ class Hub(ThreadingHTTPServer):
             return 200, reply
         if path == "runner-logins":
             return 200, dict(logins=self.logins if self.offers("model_connect_v1", "model_sign_out_v1") else [])
+        if path == "runner-model-credentials?runtime=codex":
+            return 200, dict(credentials=[])
         if path == "runner-credential-grants":
             return 200, dict(bots=dict(demo=["OPENROUTER_API_KEY"]))
         if path == "runner-credential-imports":
