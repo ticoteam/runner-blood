@@ -100,11 +100,11 @@ class Computer:
     def settings(self):
         return json.loads(self.config.read_text())
 
-    def start(self):
+    def start(self, browser=False):
         assert self.process is None
         # Blood takes no work until its registration says so. Rust ignores the names it does not know.
         kept = self.settings()
-        kept.update(claim_work=True, browser=False, clean_caches=False)
+        kept.update(claim_work=True, browser=browser, clean_caches=False)
         self.config.write_text(json.dumps(kept))
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([self.runner, "--config", self.config, "run"], env=self.env, cwd=self.home,
@@ -440,6 +440,44 @@ def tools_from_inside_a_turn(company):
     message = bot.do("shell", sh=f"tico task show {task}")
     one_answer(hub, message, "shell", "done shell sh=0")
     assert "Count the anvils" in computer.journal("sh", "shell")[0]["out"]
+
+
+@case
+def browser_download(company):
+    """A bot gets the file that its browser downloaded, and is told in words when it cannot have it."""
+    if company.reference:
+        # Rust finds Chrome by itself, and asks it for more than the stand-in knows.
+        print("  not run: the stand-in browser is made for the other runner")
+        return
+    hub, computer, site = company.hub, company.computer("browsing").enrol(), "shop.acme.example"
+    computer.env["TICO_BROWSER_PATH"] = str(HERE / "fake-browser-cdp")
+    computer.start(browser=True)
+    bot = computer.bot("browsing")
+    tool = hub.call("POST", "website-tools", dict(name="Acme shop", sites=[site]))["id"]
+    hub.call("POST", f"website-tools/{tool}/accounts", dict(username="", password="synthetic-shop", holder=None, all_bots=True))
+    eventually(lambda: "browser_v1" in (hub.rows("SELECT capabilities FROM runners_with_state WHERE id=?", computer.id)[0][
+        "capabilities"] or ""), 60, "the hub was never told of a browser")
+
+    def fetch(name, file, size):
+        page = f"https://{site}/files?name={file}&size={size}"
+        message = bot.do(name, sh=f"set -e; tico browser open {site} '{page}'; tico browser read {site}; "
+                                  f"tico browser click {site} e2; tico browser download {site} --out got")
+        answered(hub, message, 120)
+        done = computer.journal("sh", name)
+        assert len(done) == 1, (done, computer.log.read_text(errors="replace")[-2000:])
+        return done[0]
+
+    data, folder = bytes(range(256)) * 4096, computer.projects / "bot-browsing/got"
+    got = fetch("report", "report.csv", 700000)
+    assert got["code"] == 0 and str(folder / "report.csv") in got["out"], got
+    assert (folder / "report.csv").read_bytes() == data[:700000]
+    # Tico takes no request this large, whatever the size it names.
+    large = fetch("large", "large.bin", 30_000_000)
+    assert large["code"] != 0 and "exceeds the size limit" in large["out"] + large["err"], large
+    # The browser is still of use.
+    empty = fetch("small", "small.bin", 1)
+    assert empty["code"] == 0 and (folder / "small.bin").read_bytes() == data[:1], empty
+    assert sorted(path.name for path in folder.iterdir()) == ["report.csv", "small.bin"]
 
 
 @case

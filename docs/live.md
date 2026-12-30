@@ -64,7 +64,8 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 ## Gaps
 
 * The run loop uses `browser` for the hub's browser commands and `relay` for the model gateway. Nothing in it uses `tool`, and `screen`, `voice` and `files_publish` stay synthetic.
-* No uploads, clipboard or live screen stream. The run loop does not offer `download` to the hub yet, so a bot cannot get the file.
+* No uploads, clipboard or live screen stream.
+* A downloaded file is read whole into memory to send it, 50 MB at most.
 * A page of another site that repeats a filled password is not covered in pictures.
 * `key` knows named keys and Shift. Letters go through `type`. Screenshots show the visible part of the page at its own scale.
 * A login is typed only into the main page and up to three frames inside it.
