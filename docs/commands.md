@@ -18,7 +18,7 @@ Run `python3 tests/commands.py "$BINARY"` on a trusted hosted worker. The test u
 
 Two development interfaces expose inputs normally supplied by a running installation.
 
-* `config status` reports the machine, owner and routine limits. The synthetic model uses five turns per CPU and three per GiB, with automatic capacity bounded to 4–64. The owner can pause at zero or request up to 256. `config migrate` changes an unmarked numeric four to automatic once. It preserves unknown registration keys.
+* `config status` reports the machine, owner and routine limits. The synthetic model uses five turns per CPU and three per GiB, with automatic capacity bounded to 20–64. The owner can pause at zero or request up to 256. `config migrate` changes an unmarked numeric four to automatic once. It preserves unknown registration keys.
 * `login status RUNTIME` reports a simulated state. It uses the [account fixture](accounts.md) clock for both an active login and a standalone observation in `synthetic.logins`. Status output contains fixed labels only.
 
 Additional configuration fixtures use only synthetic metadata. `config device` hashes the supplied device test vector, suppressing placeholder and container identifiers. It never queries the machine. `config grants` plans migration from lists of declared variable names, recording the winning source and kind without reading or transmitting any values. `config restore` merges prior profile registrations if the private fixture folder and profile metadata still match. Existing entries, current bot mappings, endpoint and default take precedence. It never performs enrollment.

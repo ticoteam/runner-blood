@@ -1,0 +1,36 @@
+name: Burst on a small computer
+# Twenty turns at once under 2 GB and 1 GB. See tests/real_os_burst.py.
+on:
+  push:
+    branches: [mchusma/prod-next-twenty-turns, mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+concurrency:
+  group: real-burst-${{ github.sha }}
+jobs:
+  burst:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blood, rust]
+    name: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - if: matrix.runner == 'blood'
+        uses: ./.github/actions/blood-runner
+      - if: matrix.runner == 'rust'
+        uses: ./.github/actions/rust-runner
+        with:
+          revision: 95d2d78e932110b4804687fdf04bd4849c130c18
+      - run: |
+          case ${{ matrix.runner }} in
+            blood) set -- "$BLOOD_RUNNER" ;;
+            rust) set -- "$RUST_RUNNER" "$TICO_SOURCE" ;;
+          esac
+          python3 -B tests/real_os_burst.py "$@"

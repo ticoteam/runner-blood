@@ -54,6 +54,8 @@ priv fn save(config: std.json.Value) -> bool needs { std.sys.Fs } {
 
 priv fn invalid(message: str) -> (u8, str) { (2, "tico-runner: error: $message") }
 
+// Even a small computer offers 20: what its memory cannot hold yet waits
+// before it starts (admission.blood).
 pub fn capacity(config: std.json.Value) -> u64 {
     let configured = field(config, "capacity")
     let explicit = if configured is .Str(v) {
@@ -65,7 +67,7 @@ pub fn capacity(config: std.json.Value) -> u64 {
     let model = field(config, "synthetic")
     let cpus = std.num.min<u64>(field(model, "cpus").as_u64() ?? 1, 64)
     let memory = std.num.min<u64>(field(model, "memory_mb").as_u64() ?? 8192, 65536)
-    std.num.clamp<u64>(std.num.min<u64>(cpus * 5, memory * 3 / 1024), 4, 64)
+    std.num.clamp<u64>(std.num.min<u64>(cpus * 5, memory * 3 / 1024), 20, 64)
 }
 
 pub fn turn_limit(server: Option<u64>, machine: u64) -> u64 {
