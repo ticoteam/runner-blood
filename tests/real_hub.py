@@ -1605,6 +1605,71 @@ def watcher_cut_off_by_a_crash(company):
     assert len(stock.tasks("saws")) == len(stock.tasks("nails")) == 1
 
 
+@case
+def named_account_is_removed(company):
+    """An account beside the computer's own is taken off it from Tico: signed out, unlisted, and its folder deleted. An
+    account that another tool still uses stays for that tool, a folder that Tico did not make stays, and so does an
+    account whose logout did not take. The computer's own login is never removed."""
+    hub, computer = company.hub, company.computer("accounts").enrol()
+    (computer.root / "own-login").touch()
+    del computer.env["OPENAI_API_KEY"]
+    for name in ("own", "team", "shared", "stuck", "elsewhere"):
+        done = computer.command("profile", "add", name)
+        assert done.returncode == 0, done.stdout + done.stderr
+    kept, folders = computer.settings(), computer.config.parent / "profiles"
+    outside = computer.root / "elsewhere"
+    (folders / "elsewhere").rename(outside)
+    kept["profiles"]["elsewhere"]["dir"] = str(outside)
+    kept["bot_profiles"] = dict(old="team", other="stuck")
+    computer.config.write_text(json.dumps(kept))
+    places = {name: Path(entry["dir"]) for name, entry in kept["profiles"].items()}
+    login = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in places.values():
+        (place / "codex/auth.json").write_text(login)
+    (places["team"] / "codex/sessions").mkdir()
+    (places["team"] / "codex/sessions/link").symlink_to(places["own"])
+    claude = places["shared"] / "claude/.claude/.credentials.json"
+    claude.write_text("{}")
+    computer.start()
+
+    def known():
+        rows = hub.rows("SELECT profile, runtimes FROM computer_profiles WHERE runner_id=?", computer.id)
+        return {row["profile"]: json.loads(row["runtimes"]) for row in rows}
+
+    def remove(name):
+        made = hub.call("POST", f"computers/{computer.id}/removals", dict(runtime="codex", profile=name))["id"]
+        path = f"computers/{computer.id}/logins/{made}"
+        return eventually(lambda: (row := hub.call("GET", path))["state"] in ("done", "failed", "expired") and row, 60,
+                          lambda: "the removal never ended: " + json.dumps(hub.call("GET", path)))
+
+    eventually(lambda: set(known()) == set(places), 60, lambda: f"the hub knows {known()}")
+    assert known()["team"]["codex"]["signed_in"] is True, known()
+    row = remove("team")
+    assert row["state"] == "done" and row["message"] == "Removed team", row
+    assert not places["team"].exists() and (places["own"] / "codex/auth.json").read_text() == login
+    now = computer.settings()
+    assert set(now["profiles"]) == set(places) - {"team"} and now["bot_profiles"] == dict(other="stuck"), now
+    assert now["default_profile"] == "own" and now["runner_id"] == computer.id and now["claim_work"] is True, now
+    assert computer.config.stat().st_mode & 0o777 == 0o600
+    eventually(lambda: "team" not in known(), 60, "the hub still lists the removed account")
+    row = remove("shared")
+    assert row["state"] == "done" and "stays on this computer for" in row["message"], row
+    assert claude.read_text() == "{}" and not (places["shared"] / "codex/auth.json").exists()
+    # Its tool cannot delete the login, so nothing else may go either.
+    (places["stuck"] / "codex").chmod(0o500)
+    row = remove("stuck")
+    (places["stuck"] / "codex").chmod(0o700)
+    assert row["state"] == "failed" and "still signed in" in row["message"], row
+    assert (places["stuck"] / "codex/auth.json").read_text() == login
+    row = remove("elsewhere")
+    assert row["state"] == "done" and (outside / "codex").is_dir() and not (outside / "codex/auth.json").exists(), row
+    row = remove("own")
+    assert row["state"] == "failed" and "own login" in row["message"], row
+    assert (places["own"] / "codex/auth.json").read_text() == login
+    assert set(computer.settings()["profiles"]) == {"own", "shared", "stuck"}
+    one_answer(hub, computer.bot("accounts").do("after"), "after")
+
+
 def handed_over(company):
     """One state folder used by one binary, then the other, then the first again. The provider goes on with
     the same session each time, whoever saved it."""
