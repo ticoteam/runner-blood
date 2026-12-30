@@ -1352,7 +1352,9 @@ void dev_isolation_pause(uint64_t ms) { pause_ms(ms > 5000 ? 5000 : ms); }
 /* Reads one variable a turn's credential helper needs. No other name. */
 uint64_t dev_credential_setting(const char *name, size_t n, char *out, size_t cap) {
     static const char *const known[] = {"HUB_TOKEN", "GH_TOKEN", "GH_REPO", "TICO_CRED_SOCKET", "TICO_GITHUB_TOKENS",
-        "TICO_GITHUB_OTHER_TOKEN", "TICO_GITHUB_REPOSITORY", "TICO_GITHUB_HOST", "TICO_GITHUB_GH"};
+        "TICO_GITHUB_OTHER_TOKEN", "TICO_GITHUB_REPOSITORY", "TICO_GITHUB_HOST", "TICO_GITHUB_GH",
+        /* For the computer's own Git sign-in, where a company gives no token. */
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"};
     char key[64];
     if (!text_of(key, sizeof key, name, n)) return REFUSED;
     for (size_t i = 0; i < sizeof known / sizeof *known; ++i) {
@@ -1694,12 +1696,13 @@ static int dropped_setting(const char *entry) {
     return 0;
 }
 
-/* Becomes the real gh with one repository's token. Returns only on failure:
+/* Becomes the real gh with one repository's token, or with none so that gh
+ * uses its own sign-in. Returns only on failure:
  * 1 not usable, 2 it is this program again, 3 it could not start. */
 int32_t dev_gh_exec(const char *program, size_t pn, const char *args, size_t an, const char *token, size_t tn) {
     char name[PATH_MAX], gh[4200], hub[4200];
     struct stat target, self;
-    if (!text_of(name, sizeof name, program, pn) || *name != '/' || !tn || tn > 4096 || memchr(token, 0, tn) ||
+    if (!text_of(name, sizeof name, program, pn) || *name != '/' || tn > 4096 || (tn && memchr(token, 0, tn)) ||
         an > 1048576 || stat(name, &target) || !S_ISREG(target.st_mode) || access(name, X_OK)) return 1;
 #ifdef __linux__
     if (!stat("/proc/self/exe", &self) && self.st_ino == target.st_ino && self.st_dev == target.st_dev) return 2;
@@ -1718,8 +1721,10 @@ int32_t dev_gh_exec(const char *program, size_t pn, const char *args, size_t an,
     for (size_t i = 0; i < count; ++i) if (!dropped_setting(environ[i])) env[kept++] = environ[i];
     snprintf(gh, sizeof gh, "GH_TOKEN=%.*s", (int)tn, token);
     snprintf(hub, sizeof hub, "GITHUB_TOKEN=%.*s", (int)tn, token);
-    env[kept++] = gh;
-    env[kept] = hub;
+    if (tn) {
+        env[kept++] = gh;
+        env[kept] = hub;
+    }
     argv[0] = name;
     memcpy(argv + 1, rest, given * sizeof *argv);
     execve(name, argv, env);

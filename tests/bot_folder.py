@@ -310,6 +310,53 @@ def task_trees(place):
     assert "never finished" in said["problem"] and broken.exists(), said
 
 
+def spare_trees(place):
+    """A thirty-first task takes the place of an idle one, and never of work that is saved nowhere else."""
+    root = place.projects / "sessions/bot-ops"
+    (place.main / ".git/info/exclude").write_text("*.local\nnode_modules/\n")
+    tasks = [f"t-{number}" for number in range(1, 31)]
+    for name in tasks:
+        assert not place.task(name).get("problem")
+    (root / "t-1/draft.md").write_text("only here\n")
+    (root / "t-2/mine.local").write_text("only here\n")
+    place.commit(root / "t-3", "memory/only.md", "only here\n")
+    left_mark(root / "t-4", "cut-off", place.head(root / "t-4"), [])
+    # t-5 has a turn, and a program that some turn left works in t-6.
+    held = subprocess.Popen(["/bin/sleep", "300"], cwd=root / "t-6")
+    place.git("checkout", "-q", "--detach", cwd=root / "t-7")
+    (place.main / ".git/worktrees/t-8/MERGE_HEAD").write_text(place.head() + "\n")
+    place.git("update-index", "--assume-unchanged", "AGENTS.md", cwd=root / "t-9")
+    (root / "t-9/AGENTS.md").write_text("only here\n")
+    (root / "t-11/node_modules").mkdir()
+    (root / "t-11/node_modules/built.js").write_text("made again\n")
+    for age, name in enumerate(tasks):
+        for folder in (root / name, place.main / ".git/worktrees" / name):
+            os.utime(folder, (1700000000 + age, 1700000000 + age))
+    # The task that was idle longest is not the first by name.
+    for folder in (root / "t-20", place.main / ".git/worktrees/t-20"):
+        os.utime(folder, (1600000000, 1600000000))
+    here = lambda: {path.name for path in root.iterdir()}
+    try:
+        said = place.task("t-31", busy=["t-5"])
+        assert not said.get("problem") and here() == set(tasks) - {"t-20"} | {"t-31"}, (said, here())
+        assert any("task t-20" in note for note in said["notes"]), said
+        # A task that comes back has its branch again, and the next in age makes room.
+        assert "tico-session/t-20" in place.git("branch", "--list")
+        said = place.task("t-20", busy=["t-5"])
+        assert not said.get("problem") and here() == set(tasks) - {"t-10"} | {"t-31"}, (said, here())
+        said = place.task("t-32", busy=["t-5"])
+        assert not said.get("problem") and "t-11" not in here() and "t-32" in here(), (said, here())
+        # With no idle one left, the turn is told so and nothing goes.
+        before = here()
+        said = place.task("t-33", busy=["t-5", *(f"t-{number}" for number in range(12, 33))])
+        assert "already holds 30" in said["problem"] and here() == before, (said, here())
+        assert (root / "t-1/draft.md").exists() and (root / "t-2/mine.local").exists() and (root / "t-3/memory/only.md").exists()
+        assert (root / "t-9/AGENTS.md").read_text() == "only here\n"
+    finally:
+        held.kill()
+        held.wait()
+
+
 START = "<!-- tico:standing"
 OLD_STEPS = """# Builder
 
@@ -603,7 +650,10 @@ def unreadable(place):
 def left_mark(folder, run, since, granted):
     """What a turn that did not get to the look at its commits leaves behind."""
     name = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]
-    mark = folder / f".git/tico-unchecked-{name}-{run}"
+    shared = folder / ".git"
+    if shared.is_file():
+        shared = Path(shared.read_text().split("gitdir: ")[1].strip()).parent.parent
+    mark = shared / f"tico-unchecked-{name}-{run}"
     mark.write_text(json.dumps(dict(run=run, since=since, granted=granted)))
     return mark
 
@@ -779,7 +829,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

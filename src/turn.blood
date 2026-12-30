@@ -722,7 +722,7 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
         t.attempt = command_row(t.attempt, "_repo_rules", .Str(rules))
         t.attempt = command_row(t.attempt, "_repo_rules_digest", .Str(digest))
     }
-    let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
+    let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt, if t.real.active { t.real.folder.clone() } else { t.bot.clone() }) }
     let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, mut t, thread)? }
         else { refusal_prompt(db, enriched, t.refused_thread)? }
     if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }

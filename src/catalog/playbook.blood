@@ -94,7 +94,7 @@ priv fn wake_text(a: std.json.Value) -> str {
     string(task, "body")
 }
 
-priv fn playbook_note(bot: str, a: std.json.Value) -> str needs { std.sys.Fs } {
+priv fn playbook_note(bot: str, a: std.json.Value) -> str needs { Local, std.sys.Fs } {
     let routine = field(a, "routine")
     if !routine.is_object() { return "" }
     let raw = wake_text(a).trim()
@@ -104,7 +104,7 @@ priv fn playbook_note(bot: str, a: std.json.Value) -> str needs { std.sys.Fs } {
     let heading = first[0].trim()
     let best = ""
     let score = -1.0
-    let folder = bot_path(bot, "playbooks", false)
+    let folder = care_path(bot, "playbooks")
     if folder.is_empty() { return "" }
     let meta = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return "" }
     if !(meta.kind is .Dir) { return "" }

@@ -11,6 +11,11 @@ priv struct CheckRun {
     banner: str = ""
     // True once the version is known and the sign-in question is running.
     asking: bool = false
+    // What earlier releases of this command could do, by version.
+    known: Map<str, str> = []
+    shape: str = ""
+    // The finished answer, while the command describes its protocol.
+    answer: str = ""
     run: RealRun = RealRun {}
 }
 
@@ -25,6 +30,7 @@ priv struct Checkup {
     runs: Vec<CheckRun> = []
     // One probe per harness in the catalog's own words.
     found: Map<str, str> = []
+    shapes: Map<str, str> = []
     // The variable names each bot was granted, once the hub has said.
     grants: std.json.Value = .Null
     asks: HintPoll = HintPoll {}
@@ -85,15 +91,85 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
     let home = vars.lookup("HOME") ?? ""
     // A sign-in kept in the keychain is found only without this setting.
     if id == "antigravity" && !agy_files("$home/.gemini") { agy_keychain(mut vars) }
-    let r = CheckRun { harness: id.clone(), program, vars }
+    let r = CheckRun { harness: id.clone(), program, vars, known: c.shapes.clone() }
     let args = runner.catalog.version_arguments(id)
     // One that cannot start is read as one that failed.
     let _ = real_run_open(mut r.run, r.program, args, if Local.users_acting() == 0 { c.base.root.clone() } else { home }, r.vars, "", now + 15000)
     c.runs.push(move r)
 }
 
+// Which parts of its protocol a turn uses, from the files that Codex writes
+// about it. The installed release decides, not a guess from its version.
+priv const CODEX_PARTS: str = "codex-protocol"
+
+priv fn protocol_file(root: str, name: str) -> str { "$root/$CODEX_PARTS/v2/$name.json" }
+
+priv fn codex_shape(root: str) -> str needs { std.sys.Fs } {
+    let commands: Vec<str> = []
+    if is_present(protocol_file(root, "ThreadCompactStartParams")) { commands.push(command_text("compact", "Compact this conversation", "")) }
+    if is_present(protocol_file(root, "ReviewStartParams")) { commands.push(command_text("review", "Review changes", "[instructions]")) }
+    let goals = is_present(protocol_file(root, "ThreadGoalSetParams"))
+    "{\"goals\":$goals,\"commands\":[${std.text.join(commands, ",")}]}"
+}
+
+priv fn command_text(name: str, help: str, args: str) -> str {
+    let row = std.json.object()
+    row.push("name", .Str(name.clone()))
+    row.push("args", .Str(args.clone()))
+    row.push("help", .Str(help.clone()))
+    row.push("kind", .Str("harness"))
+    row.finish().encode()
+}
+
+// Claude Code has had goals and these commands since 2.1.212.
+priv fn claude_shape(banner: str) -> str {
+    if !runner.catalog.release_from(banner, 2, 1, 212) { return NO_SHAPE.clone() }
+    let commands: Vec<str> = [command_text("compact", "Compact this conversation", "[instructions]"),
+        command_text("clear", "Clear the harness conversation", ""), command_text("model", "Change the harness model", "[model]")]
+    "{\"goals\":true,\"commands\":[${std.text.join(commands, ",")}]}"
+}
+
+priv const NO_SHAPE: str = "{\"goals\":false,\"commands\":[]}"
+
+priv fn shaped(probe: str, shape: str) -> str {
+    let row = json(probe)
+    let facts = json(shape)
+    command_row(command_row(row, "goals", field(facts, "goals")), "commands", field(facts, "commands")).encode()
+}
+
+// True once Codex was asked to describe its protocol.
+priv fn check_protocol(mut r: CheckRun, root: str, now: u64) -> bool needs { Local, std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$root/$CODEX_PARTS") catch { std.sys.IoError { .. } => return false }
+    // A file that an older release wrote says nothing about this one.
+    for name in ["ThreadGoalSetParams", "ThreadCompactStartParams", "ReviewStartParams"] {
+        let path = protocol_file(root, name)
+        if is_present(path) && (try std.sys.Fs.remove(path)) is .Err(_) { return false }
+    }
+    let args: Vec<str> = ["app-server", "generate-json-schema", "--experimental", "--out", "$root/$CODEX_PARTS"]
+    real_run_open(mut r.run, r.program, args, root, r.vars, "", now + 10000)
+}
+
 // The finished probe, or nothing while the command is still running.
-priv fn check_step(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local } {
+priv fn check_step(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local, std.sys.Fs } {
+    if r.answer.is_empty() {
+        let .Some(probe) = check_answer(mut r, root, now) else { return .None }
+        if r.harness == "claude-code" { return .Some(shaped(probe, claude_shape(r.banner))) }
+        if r.harness != "codex" || r.banner.is_empty() { return .Some(shaped(probe, NO_SHAPE)) }
+        if r.known.lookup(r.banner) is .Some(shape) { return .Some(shaped(probe, shape)) }
+        if !check_protocol(mut r, root, now) { return .Some(shaped(probe, NO_SHAPE)) }
+        r.answer = probe
+        return .None
+    }
+    let state = real_run_step(mut r.run, now)
+    if state == "waiting" { return .None }
+    let worked = state == "done" && r.run.code == 0
+    r.run = RealRun {}
+    if !worked { return .Some(shaped(r.answer, NO_SHAPE)) }
+    r.shape = codex_shape(root)
+    .Some(shaped(r.answer, r.shape))
+}
+
+priv fn check_answer(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local } {
     let state = real_run_step(mut r.run, now)
     if state == "waiting" { return .None }
     let text = if state == "done" { real_run_text(r.run) } else { "" }
@@ -164,14 +240,16 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
         for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
         Local.act_back(was)
     }
-    let root = c.base.root.clone()
     let i: u64 = 0
     while i < c.runs.len() {
         let was = Local.act(CHECK_USER)
+        // The user that is asked cannot write in the state folder.
+        let root = if Local.users_acting() == 0 { c.base.root.clone() } else { c.runs[i].vars.lookup("HOME") ?? "/nonexistent" }
         let ended = check_step(mut c.runs[i], root, now)
         Local.act_back(was)
         let .Some(probe) = ended else { i += 1; continue }
         let id = c.runs[i].harness.clone()
+        if !c.runs[i].shape.is_empty() { c.shapes.insert(c.runs[i].banner.clone(), c.runs[i].shape.clone()) }
         let _ = c.runs.try_remove(i)
         let status = field(json(probe), "fixture_status")
         if flag(status, "timed_out") || flag(status, "unavailable") { c.due = std.num.min<u64>(c.due, now + CHECK_AGAIN) }
@@ -229,6 +307,40 @@ priv fn bot_present(folder: str) -> bool needs { std.sys.Fs } {
         }
     }
     false
+}
+
+// Each bot's repository on a real computer, or an empty place where it is not
+// here. A fixture has no entry and keeps its own folders.
+priv fn checkup_places(c: Checkup, assignments: std.json.Value) -> Map<str, str> needs { Local, std.sys.Fs } {
+    let places: Map<str, str> = []
+    if !c.on { return places }
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        if !identifier(bot) { continue }
+        let folder = if c.base.projects.starts_with("/") { bot_folder(bot_projects(c.base.projects, bot), bot, field(entry, "config")) } else { "" }
+        places.insert(bot, if !folder.is_empty() && bot_present(folder) { folder } else { "" })
+    }
+    places
+}
+
+test "a chat learns which commands the installed program takes" {
+    assert claude_shape("2.1.211 (Claude Code)") == NO_SHAPE && claude_shape("") == NO_SHAPE
+    let probe = shaped(check_probe("claude-code", "2.1.212 (Claude Code)", "done", true, "{\"loggedIn\":true}"), claude_shape("2.1.212 (Claude Code)"))
+    let report = runner.catalog.readiness(json("[{\"bot\":\"demo\",\"config\":{\"runtime\":\"claude\",\"harness\":\"claude-code\"},\"probe\":$probe}]"))
+    let row = field(field(report, "runtimes"), "claude")
+    assert flag(row, "goals") && field(row, "commands").len() == 3
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        assert codex_shape(root) == NO_SHAPE
+        std.sys.Fs.create_dir_mode("$root/$CODEX_PARTS", 448)?
+        std.sys.Fs.create_dir_mode("$root/$CODEX_PARTS/v2", 448)?
+        std.sys.Fs.write_durable(protocol_file(root, "ThreadGoalSetParams"), "{}", .Stable)?
+        std.sys.Fs.write_durable(protocol_file(root, "ReviewStartParams"), "{}", .Stable)?
+        let shape = json(codex_shape(root))
+        assert flag(shape, "goals") && field(shape, "commands").len() == 1 && codex_shape(root).contains("[instructions]")
+    }
 }
 
 // The assignments with what was measured beside each. The catalog turns this

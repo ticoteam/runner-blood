@@ -17,6 +17,7 @@ import time
 
 from real_os import HERE, MODEL_KEY, RUNNER_TOKEN, Suite, call, eventually, hosted, root_call
 from real_os_attacks import CROWD, expect_reached, holds
+from repositories import LENT, World
 from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned
 
 NAME, HOME = "tico-real-image", "/home/runner"
@@ -117,7 +118,7 @@ class Image(Bots):
         shared = (HERE / "real_os_pi.py").read_text().split('\nif sys.argv[1:] == ["--version"]')[0]
         (root / "bin/claude").write_text("#!/usr/bin/env -S python3 -I\n" + shared + CLAUDE)
         (root / "bin/claude").chmod(0o755)
-        self.volume, self.extra, self.reports = root / "home", [], []
+        self.volume, self.extra, self.reports, self.more = root / "home", [], [], {}
         (self.volume / "workspace").mkdir(parents=True)
         (self.volume / "runner.json").write_text(json.dumps(dict(
             runner_id="live-1", token="synthetic-runner-token", url=self.url, projects_dir=f"{HOME}/workspace", claim_work=True,
@@ -156,6 +157,7 @@ class Image(Bots):
         words = ["docker", "run", "--rm", "--init", "--name", NAME, "--network", "host", "--user", "0", "--cap-drop", "ALL",
                  *(word for cap in CAPS for word in ("--cap-add", cap)), "--security-opt", "no-new-privileges:true",
                  "--env", f"PATH={path}", "--env", f"TICO_RUNNER_BIN={self.runner}", "--env", "TICO_SIDE_JOBS=0",
+                 *(word for name, value in self.more.items() for word in ("--env", f"{name}={value}")),
                  "--volume", f"{self.root}:{self.root}", "--volume", f"{self.volume}:{HOME}", self.image, "run"]
         with self.log.open("a") as log:
             self.process = subprocess.Popen(words, stdout=log, stderr=log)
@@ -171,7 +173,27 @@ class Image(Bots):
         super().close()
 
     def owners(self, bot):
-        return set(root_call("find", self.volume / f"workspace/bot-{bot}", "-printf", "%U\n").stdout.split())
+        return self.owned(f"workspace/bot-{bot}")
+
+    def owned(self, folder):
+        return set(root_call("find", self.volume / folder, "-printf", "%U\n").stdout.split())
+
+    def there(self, folder):
+        return root_call("test", "-e", self.volume / folder, check=False).returncode == 0
+
+    @contextmanager
+    def program(self, user, folder):
+        """A program of this user that works in a folder of the container."""
+        call("docker", "exec", "--detach", "--workdir", f"{HOME}/{folder}", NAME, "setpriv", "--reuid", user, "--regid", GROUP,
+             "--clear-groups", "sleep", "7654")
+        find = lambda: call("pgrep", "-u", user, "-f", "^sleep 7654$", check=False).stdout.split()
+        eventually(find, 20, "the program")
+        try:
+            yield
+            assert find(), "the program was stopped, so this proves nothing"
+        finally:
+            for pid in find():
+                root_call("kill", "-9", pid, check=False)
 
 
 @contextmanager
@@ -420,6 +442,117 @@ def built_in(suite):
         bench.halt()
 
 
+def base_owner(suite):
+    """A repository that is cloned ahead of time belongs to the agents, not to the runner."""
+    with image(suite) as bench:
+        far = bench.root / "far"
+        far.mkdir()
+        world, answer = World(far), bench.answer
+        world.publish("acme/live")
+        bench.more = {name: world.env[name] for name in ("HTTPS_PROXY", "https_proxy", "GIT_SSL_CAINFO")}
+
+        def listing(path, body, token):
+            if path == "runners/me/repositories":
+                return 200, dict(repositories=[dict(full_name="acme/live", default_branch="main")], configured=True)
+            if path == "runners/me/repositories/token":
+                return 200, dict(token=LENT, repositories=["acme/live"])
+            return answer(path, body, token)
+
+        bench.answer = listing
+        place = "workspace/repos/acme__live"
+        bench.script("use", f"git -C {HOME}/{place} log --format=%s origin/main; git -C {HOME}/{place} branch mine\n")
+        bench.start()
+        bench.wait(lambda: any(row["state"] == "cloned" for row in told(bench, "acme/live")), 120, "the clone")
+        holds(bench.owned(place) == {str(SHARED)}, f"the clone belongs to {bench.owned(place)}")
+        assert owned(bench.volume / "state-live-1/repositories.json") == RUNNER
+        assert bench.ended(bench.send("use"))["outcome"] == "completed"
+        row = journal(bench, "use")
+        assert row["code"] == 0 and row["out"].split("\n")[0] == "Add README.md", row
+        bench.halt()
+
+
+def told(bench, name):
+    return [row for beat in bench.beats for row in beat.get("repositories") or [] if row["full_name"] == name]
+
+
+def base_busy(suite):
+    """An unused clone stays while a program of a turn on Pi may be at work in it."""
+    with image(suite) as bench:
+        answer, asked, ready = bench.answer, [], []
+
+        def listing(path, body, token):
+            if path != "runners/me/repositories":
+                return answer(path, body, token)
+            asked.append(path)
+            bench.guard.release()
+            end = time.monotonic() + 25
+            while not ready and time.monotonic() < end:
+                time.sleep(.1)
+            bench.guard.acquire()
+            return 200, dict(repositories=[], configured=True)
+
+        bench.answer = listing
+        place, state = "workspace/repos/acme__old", bench.volume / "state-live-1"
+        root_call("install", "-d", "-o", SHARED, "-g", GROUP, "-m", "0755", bench.volume / "workspace/repos")
+        root_call("install", "-d", "-o", RUNNER, "-g", GROUP, "-m", "0700", state)
+        made = bench.root / "old"
+        bench.repository(made)
+        call("git", "-C", made, "remote", "add", "origin", "https://github.com/acme/old.git")
+        call("git", "-C", made, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (made / ".git/tico-managed").write_text(json.dumps(dict(full_name="acme/old")))
+        root_call("cp", "-R", made, bench.volume / place)
+        root_call("chown", "-R", f"{SHARED}:{GROUP}", bench.volume / place)
+        root_call("tee", state / "repositories.json", input=json.dumps({"acme/old": dict(
+            full_name="acme/old", state="cloned", managed=True, size_mb=0, left_at=int(time.time()) - 31 * 86400)}))
+        root_call("chown", f"{RUNNER}:{GROUP}", state / "repositories.json")
+        bench.start()
+        bench.wait(lambda: asked, 90, "the look at the clones")
+        with bench.program(FIRST + 7, place):
+            ready.append(True)
+            bench.wait(lambda: any("error" in row or row["state"] == "removed" for row in told(bench, "acme/old")), 90, "a word on the clone")
+            holds(bench.there(place), "a clone went while a program worked in it")
+            assert "it cannot be known" in told(bench, "acme/old")[-1]["error"], told(bench, "acme/old")[-1]
+        bench.halt()
+        bench.beats.clear()
+        bench.start()
+        bench.wait(lambda: any(row["state"] == "removed" for row in told(bench, "acme/old")), 90, "the end of the clone")
+        assert not bench.there(place)
+        bench.halt()
+
+
+def tree_busy(suite):
+    """An idle task's worktree stays while a program of a turn on Pi may be at work in it."""
+    with image(suite) as bench:
+        other, trees = f"{HOME}/workspace/bot-other", "workspace/sessions/bot-other"
+        for words in (("remote", "add", "origin", "."), ("fetch", "--quiet"), ("branch", "--quiet", "--set-upstream-to=origin/main")):
+            root_call("git", "-c", "safe.directory=*", "-C", bench.volume / "workspace/bot-other", *words)
+        root_call("chown", "-R", f"{RUNNER}:{GROUP}", bench.volume / "workspace/bot-other")
+        for name in ("pi", "first", "second", "third"):
+            bench.script(name, "id -u; pwd\n")
+        bench.start()
+
+        def task(name):
+            done = bench.ended(bench.send(name, bot="other", extra=dict(lane=f"task:t-{name}", task=dict(id=f"t-{name}"))))
+            assert done["outcome"] == "completed", done
+            return journal(bench, name)["out"].split()[1]
+
+        done = bench.ended(bench.send("pi", bot="other", **PI))
+        assert done["outcome"] == "completed", done
+        user = int(journal(bench, "pi")["out"].split()[0])
+        assert FIRST <= user <= LAST, user
+        assert task("first") == f"{HOME}/{trees}/t-first"
+        # As many as there may be, and the one of old-0 idle for longest.
+        call("docker", "exec", NAME, "setpriv", "--reuid", SHARED, "--regid", GROUP, "--clear-groups", "bash", "-ec",
+             f"cd {other}; for i in $(seq 0 28); do git worktree add --quiet --no-track -b tico-session/old-$i {HOME}/{trees}/old-$i origin/main; done\n"
+             f"touch -d '9 days ago' {HOME}/{trees}/old-0 $(git -C {HOME}/{trees}/old-0 rev-parse --absolute-git-dir)")
+        with bench.program(user, f"{trees}/old-0"):
+            task("second")
+            holds(bench.there(f"{trees}/old-0"), "a task's worktree went while a program worked in it")
+        assert task("third") == f"{HOME}/{trees}/t-third"
+        assert not bench.there(f"{trees}/old-0"), "it stays although nothing works in it"
+        bench.halt()
+
+
 def killed(suite):
     """What a killed runner's Tico-model turn wrote is given back at the next start."""
     with image(suite) as bench:
@@ -441,7 +574,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, checkouts, desk_crowd, desk_questions]
+    attacks = [pi_key, checkouts, base_owner, base_busy, tree_busy, desk_crowd, desk_questions]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:

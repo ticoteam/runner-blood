@@ -1,0 +1,313 @@
+// Contract adapted from Tico runner-rs/src/follow.rs at 975f354299,
+// Apache-2.0. The hub names the release it runs and this runner follows it.
+// The release is downloaded and proved while turns go on. Then no new work is
+// taken, the running turns end or are handed back, and a child process puts
+// the new binary in place. The supervisor starts it.
+namespace runner
+
+// "tico-runner VERSION" and what kind of build this is. The build of a release
+// replaces it. One constant, so that no two answers can disagree.
+priv const BUILT_AS: str = "tico-runner 0.5.4 (Blood development)"
+
+priv fn built_version(name: str) -> str {
+    let words = name.split(" ")
+    if words.len() < 2 { "" } else { words[1].clone() }
+}
+
+priv fn program_version() -> str { built_version(BUILT_AS) }
+
+// A development build has no release. An invented number would be compared with
+// the hub's releases.
+priv fn built_release(name: str) -> str { if name.contains("development") { "dev" } else { built_version(name) } }
+
+priv const RELEASE_SOURCE: str = "https://github.com/ticoteam/runner-blood/releases"
+
+priv fn release_source(named: str, env: str, data: std.json.Value) -> str {
+    let source = empty_or(empty_or(named, env), empty_or(string(data, "releases"), RELEASE_SOURCE))
+    while source.ends_with("/") { source = source[0..source.len()-1].clone() }
+    source
+}
+
+test "releases come from this project unless an operator names another place" {
+    assert release_source("", "", .Null) == RELEASE_SOURCE
+    assert release_source("", "", json(r#"{"releases":"https://a.example/r/"}"#)) == "https://a.example/r"
+    assert release_source("", "https://b.example", json(r#"{"releases":"https://a.example"}"#)) == "https://b.example"
+    assert release_source("https://c.example//", "https://b.example", .Null) == "https://c.example"
+    assert built_version("tico-runner 0.7.1") == "0.7.1" && built_release("tico-runner 0.7.1") == "0.7.1"
+    assert built_release("tico-runner 0.7.1 (Blood development)") == "dev" && !program_version().is_empty()
+}
+
+priv const UPDATE_SETTLED: u64 = 21600000
+priv const UPDATE_LOST: u64 = 900000
+priv const UPDATE_LEGACY: u64 = 1200000
+priv const UPDATE_RUN: u64 = 600000
+priv const UPDATE_HANDOFF: u64 = 300000
+priv const UPDATE_LEAST: u64 = 600000
+priv const NO_SUPERVISOR: str = "no supervisor would start this runner again after an update: run `tico-runner service install` once on this computer and it updates itself"
+
+priv struct ReleaseDesk {
+    // Whether this build follows a hub at all.
+    enabled: bool = false
+    // Why it follows none, as the state and the reason that the hub is told.
+    stands: str = ""
+    reason: str = ""
+    installed: str = ""
+    program: str = ""
+    registration: str = ""
+    source: str = ""
+    limit_ms: u64 = 0
+    want: str = ""
+    state: str = "idle"
+    error: str = ""
+    // "", proving, waiting, applying or applied.
+    phase: str = ""
+    target: str = ""
+    run: RealRun = RealRun {}
+    since: u64 = 0
+    // No new work is taken.
+    closed: bool = false
+    retry: u64 = 0
+    delays: u64 = 0
+}
+
+priv fn release_blocked(kind: str, supervised: bool, refusal: str) -> (str, str) {
+    if !refusal.is_empty() { return ("pinned", refusal.clone()) }
+    if kind == "docker" { return ("blocked", "this runner is part of a container image: replace the container to update it") }
+    if !supervised { return ("blocked", NO_SUPERVISOR) }
+    ("", "")
+}
+
+// The path of the installed file, also for a process that was started from a
+// copy that lies beside it.
+priv fn installed_path(own: str) -> str {
+    let cut = own.find(".staged-") catch { _ => return own.clone() }
+    own[0..cut].clone()
+}
+
+priv fn open_release_desk(config: std.json.Value, live: bool, supervised: bool) -> ReleaseDesk needs { Local, std.sys.Fs } {
+    let d = ReleaseDesk {}
+    let env = host_env("TICO_RUNNER_RELEASES")
+    // A development build has no place of its own to update from.
+    let named = !env.is_empty() || !string(config, "releases").is_empty()
+    d.program = installed_path(canonical(own_program()))
+    d.registration = string(field(config, "synthetic"), "registration")
+    if !live || d.program.is_empty() || (built_release(BUILT_AS) == "dev" && !named) { return d }
+    let refusal = update_refusal(config, host_env("TICO_RUNNER_SELF_UPDATE"), host_env("TICO_RUNNER_PINNED"))
+    let (stands, reason) = release_blocked(runner_kind(), supervised, refusal)
+    d.enabled = true
+    d.stands = stands
+    d.reason = reason
+    d.installed = program_version()
+    d.source = release_source("", env, config)
+    let seconds = number(config, "drain_timeout_seconds", 0)
+    d.limit_ms = std.num.min<u64>(seconds, 86400) * 1000
+    d
+}
+
+// What the last attempt left, as "" for none that still counts, or its state.
+priv fn release_past(status: std.json.Value, want: str, now_s: u64) -> str {
+    if string(status, "target") != want { return "" }
+    let at = number(status, "at", 0)
+    let age = if now_s > at { (now_s - at) * 1000 } else { 0 }
+    match string(status, "state") {
+        // Installed, and yet this process is still older.
+        "healthy" | "rolled_back" => if age < UPDATE_SETTLED { "rolled_back" } else { "" },
+        "updating" => if age < UPDATE_LOST { "updating" } else { "" },
+        _ => "",
+    }
+}
+
+test "an update that did not last is left alone for six hours" {
+    let status = json(r#"{"state":"rolled_back","target":"0.7.1","error":"it ended","at":1000}"#)
+    assert release_past(status, "0.7.1", 1010) == "rolled_back" && release_past(status, "0.7.2", 1010).is_empty()
+    assert release_past(status, "0.7.1", 1000 + 21600).is_empty()
+    assert release_past(json(r#"{"state":"healthy","target":"0.7.1","at":1000}"#), "0.7.1", 1010) == "rolled_back"
+    let cut = json(r#"{"state":"updating","target":"0.7.1","at":1000}"#)
+    assert release_past(cut, "0.7.1", 1899) == "updating" && release_past(cut, "0.7.1", 1900).is_empty()
+    assert release_past(json(r#"{"state":"failed","target":"0.7.1","at":1000}"#), "0.7.1", 1010).is_empty()
+    assert release_past(.Null, "0.7.1", 1010).is_empty()
+}
+
+priv fn release_delay(mut d: ReleaseDesk, now: u64) -> u64 {
+    let delays: Vec<u64> = [120000, 300000, 900000, 1800000, 3600000]
+    let wait = delays[std.num.min<u64>(d.delays, delays.len() - 1)]
+    d.delays += 1
+    d.retry = now + wait
+    wait / 60000
+}
+
+priv fn release_give_up(mut d: ReleaseDesk, state: str, error: str) {
+    d.phase = ""
+    d.closed = false
+    d.state = state.clone()
+    d.error = error.clone()
+}
+
+// One step of the wait for the running work: "wait", "close", "defer" or "go".
+priv fn release_wait(d: ReleaseDesk, idle: bool, features: std.json.Value, now: u64) -> str {
+    if idle { return "go" }
+    let waited = now - std.num.min<u64>(d.since, now)
+    let drains = flag(features, "runner_drain")
+    if d.limit_ms > 0 && !flag(features, "planned_drain") {
+        // The turns are handed back at the limit. A minute later they are gone.
+        let least = if drains { UPDATE_LEAST } else { UPDATE_LEGACY + UPDATE_LEAST }
+        if waited >= std.num.max<u64>(d.limit_ms, least) + 60000 { return "defer" }
+    }
+    // An older hub calls a computer that takes no work broken, so it gets time.
+    if !d.closed && (drains || waited >= UPDATE_LEGACY) { return "close" }
+    "wait"
+}
+
+test "claims close at once where the hub knows a drain and after twenty minutes elsewhere" {
+    let new = json(r#"{"runner_drain":true}"#)
+    let d = ReleaseDesk { since: 1000 }
+    assert release_wait(d, true, .Null, 1000) == "go" && release_wait(d, false, new, 1000) == "close"
+    assert release_wait(d, false, .Null, 1000) == "wait" && release_wait(d, false, .Null, 1201000) == "close"
+    d.closed = true
+    assert release_wait(d, false, new, 90000000) == "wait"
+}
+
+test "only a configured limit gives claims back" {
+    let new = json(r#"{"runner_drain":true}"#)
+    let d = ReleaseDesk { since: 0, closed: true, limit_ms: 60000 }
+    assert release_wait(d, false, new, 659999) == "wait" && release_wait(d, false, new, 660000) == "defer"
+    assert release_wait(d, false, json(r#"{"runner_drain":true,"planned_drain":true}"#), 660000) == "wait"
+    assert release_wait(d, false, .Null, 660000) == "wait" && release_wait(d, false, .Null, 1860000) == "defer"
+}
+
+priv fn release_start(mut d: ReleaseDesk, apply: bool, now: u64) -> bool needs { Local } {
+    let words: Vec<str> = ["--config", d.registration.clone(), "update", "--follow", "--target", d.target.clone(),
+        "--releases", d.source.clone(), "--install", d.program.clone()]
+    if apply { words.push("--apply") }
+    real_run_open(mut d.run, own_program(), words, "/", real_inherited(), "", now + UPDATE_RUN)
+}
+
+// How the child ended. It says why in the status file.
+priv fn release_result(mut d: ReleaseDesk, step: str) -> str needs { Local, std.sys.Fs } {
+    let done = step == "done" && d.run.code == 0
+    real_run_stop(mut d.run)
+    if done { return "" }
+    if step == "timeout" { return "the update of this runner took more than ten minutes" }
+    let status = json(std.sys.Fs.read_text("update-status.json") ?? "")
+    let said = string(status, "error")
+    if string(status, "target") != d.target || said.is_empty() { return "the update of this runner could not start" }
+    said
+}
+
+// True when the hub should hear of a change at once.
+priv fn release_tick(mut d: ReleaseDesk, version: str, features: std.json.Value, idle: bool, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !d.enabled { return false }
+    if d.phase == "applied" {
+        // The restart that follows ends this process, or it cannot come.
+        if now < d.since + UPDATE_HANDOFF { return false }
+        release_give_up(mut d, "failed", "the update is installed; restart the runner by hand to use it")
+        d.retry = now + UPDATE_SETTLED
+        return true
+    }
+    let before = "${d.state} ${d.want} ${d.error}"
+    if version != d.want && d.phase != "applying" {
+        // The hub moved on, so what was proved for the old one is worth nothing.
+        real_run_stop(mut d.run)
+        release_give_up(mut d, "idle", "")
+        d.want = version.clone()
+        d.retry = 0
+        d.delays = 0
+    }
+    match d.phase {
+        "proving" | "applying" => {
+            let step = real_run_step(mut d.run, now)
+            if step == "waiting" { return false }
+            let applying = d.phase == "applying"
+            let problem = release_result(mut d, step)
+            if problem.is_empty() && !applying {
+                std.sys.Stdio.eprintln("Tico runner: release ${d.target} is ready; it is installed once the running work has ended")
+                d.phase = "waiting"
+                d.since = now
+            } else if problem.is_empty() {
+                d.phase = "applied"
+                d.since = now
+            } else {
+                std.sys.Stdio.eprintln("Tico runner: could not update to release ${d.target}: $problem")
+                release_give_up(mut d, "failed", problem)
+                if applying { d.retry = now + UPDATE_SETTLED } else { let _ = release_delay(mut d, now) }
+            }
+        },
+        "waiting" => {
+            let next = release_wait(d, idle, features, now)
+            if next == "close" { d.closed = true }
+            else if next == "defer" {
+                let minutes = release_delay(mut d, now)
+                release_give_up(mut d, "waiting", "The running work did not end in time. Trying again in $minutes minutes")
+            } else if next == "go" {
+                if !release_start(mut d, true, now) {
+                    let _ = release_delay(mut d, now)
+                    release_give_up(mut d, "failed", "the update of this runner could not start")
+                } else {
+                    d.closed = true
+                    d.phase = "applying"
+                    d.state = "updating"
+                }
+            }
+        },
+        _ => release_look(mut d, now),
+    }
+    before != "${d.state} ${d.want} ${d.error}"
+}
+
+priv fn release_look(mut d: ReleaseDesk, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !release_version(d.want) || !runner.lifecycle.behind(d.installed, d.want) {
+        d.state = "idle"
+        d.error = ""
+        return
+    }
+    if !d.stands.is_empty() {
+        d.state = d.stands.clone()
+        d.error = if d.stands == "pinned" { "${d.reason} (${d.installed}); the server runs ${d.want}" } else { d.reason.clone() }
+        return
+    }
+    if now < d.retry { return }
+    let status = json(std.sys.Fs.read_text("update-status.json") ?? "")
+    let past = release_past(status, d.want, std.time.wall_ns().to_u64() / 1000000000)
+    if !past.is_empty() {
+        d.state = past.clone()
+        d.error = if past == "updating" { "" } else { empty_or(string(status, "error"), "the update was installed, but version ${d.installed} is still running") }
+        d.retry = now + 60000
+        return
+    }
+    d.target = d.want.clone()
+    if release_start(mut d, false, now) {
+        d.phase = "proving"
+        d.state = "waiting"
+        d.error = ""
+    } else {
+        let _ = release_delay(mut d, now)
+        d.state = "failed"
+        d.error = "the update of this runner could not start"
+    }
+}
+
+priv fn release_busy(d: ReleaseDesk) -> bool { !d.phase.is_empty() }
+
+// What the heartbeat says, by the same fields as a simulated update.
+priv fn release_report(d: ReleaseDesk, answered: bool, mut f: runner.lifecycle.Follower) {
+    if !d.enabled { return }
+    f.reporting = answered
+    f.state = d.state.clone()
+    f.target = if d.state == "idle" { "" } else { d.want.clone() }
+    f.error = d.error.clone()
+    // Keeps the drain that the scheduler began.
+    f.running = d.closed
+}
+
+test "a pinned, unsupervised or contained runner says why it stays" {
+    let (pinned, why) = release_blocked("docker", false, "This runner is pinned to its version")
+    assert pinned == "pinned" && why.contains("pinned")
+    let (docker, image) = release_blocked("docker", true, "")
+    assert docker == "blocked" && image.contains("container")
+    let (alone, hint) = release_blocked("linux", false, "")
+    assert alone == "blocked" && hint == NO_SUPERVISOR && hint.len() <= 300
+    let (free, none) = release_blocked("mac", true, "")
+    assert free.is_empty() && none.is_empty()
+    assert installed_path("/a/tico-runner.staged-12ab") == "/a/tico-runner" && installed_path("/a/tico-runner") == "/a/tico-runner"
+}

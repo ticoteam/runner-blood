@@ -45,6 +45,13 @@ priv fn users_range() -> str needs { Local } {
     "${user.trim()}:${empty_or(host_env(SHARED_GROUP).trim(), user.trim())}:$SHARED_RANGE"
 }
 
+// The users that only turns on Pi or on a Tico model have, first and last.
+priv fn own_turn_users() -> (u64, u64) needs { Local } {
+    let parts = users_range().split(":")
+    let (first, last) = cut_at(parts[parts.len()-1], "-")
+    (std.num.parse_u64(first.trim()) ?? 0, std.num.parse_u64(last.trim()) ?? 0)
+}
+
 // Pi reads its key from its settings, and a Tico model costs the company money.
 // Where the bots share a user, neither may run as that one.
 priv fn own_turn(t: Turn) -> bool {

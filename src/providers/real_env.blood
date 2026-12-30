@@ -139,11 +139,38 @@ priv struct RealGrants {
     files: Vec<SkillFile> = []
     notices: Vec<str> = []
     problem: str = ""
+    // Tools called through the hub: a name, its key's variable and the
+    // variable that holds the address.
+    proxied: Vec<std.json.Value> = []
+}
+
+// The address of a tool that is called through the hub, as its variable and
+// its value. The path goes on the address this computer reaches the hub by.
+priv fn proxy_address(item: std.json.Value, hub: str) -> (str, str) {
+    let given = string(item, "proxy_url")
+    let key = string(item, "url_env")
+    if given.is_empty() || !variable_value(given) || !variable_name(key) || !key.starts_with("TICO_TOOL_") ||
+        !key.ends_with("_URL") || key.len() < 15 { return ("", "") }
+    let cut = given.find("/api/v2/tool-proxy/") ?? given.len()
+    if cut == given.len() || hub.is_empty() { return (key, given) }
+    let base = hub.clone()
+    while base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    let path = given[cut..given.len()].clone()
+    (key, "$base$path")
+}
+
+test "a tool behind the hub gets its address and a line in the prompt" {
+    let vars: Map<str, str> = []
+    let items = rows(json(r#"[{"id":1,"name":"Maps key","tool":"Maps","env":"MAPS_KEY","value":"stand-in","proxy_url":"https://public.test/api/v2/tool-proxy/7","url_env":"TICO_TOOL_MAPS_URL"},{"id":2,"env":"PLAIN","value":"x","proxy_url":"https://public.test/api/v2/tool-proxy/8","url_env":"PATH"}]"#))
+    let grants = grant_variables(mut vars, items, "/x", "https://hub.test/")
+    assert vars.lookup("TICO_TOOL_MAPS_URL") == .Some("https://hub.test/api/v2/tool-proxy/7")
+    assert vars.lookup("MAPS_KEY") == .Some("stand-in") && !vars.contains("PATH") && vars.contains("PLAIN")
+    assert std.json.encode(grants.proxied) == r#"[{"name":"Maps","env":"MAPS_KEY","url_env":"TICO_TOOL_MAPS_URL"}]"#
 }
 
 // Values stay in this process and in the child's environment. A notice names
 // the credential and the variable, never what they hold.
-priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, folder: str) -> RealGrants {
+priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, folder: str, hub: str) -> RealGrants {
     let out = RealGrants {}
     let owners: Map<str, str> = []
     for item in items {
@@ -174,6 +201,15 @@ priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, fol
         } else {
             out.notices.push("left the credential $label out of this turn: its value has more than one line")
             continue
+        }
+        let (place, address) = proxy_address(item, hub)
+        if !place.is_empty() {
+            vars.insert(place.clone(), address)
+            let tool = std.json.object()
+            tool.push("name", .Str(empty_or(string(item, "tool"), label)))
+            tool.push("env", .Str(key.clone()))
+            tool.push("url_env", .Str(place))
+            out.proxied.push(tool.finish())
         }
         out.names.push(key)
     }
@@ -282,7 +318,7 @@ priv fn secret_parts(value: str) -> Vec<str> {
 test "grants keep reserved names out and report them without a value" {
     let vars = env_file("PATH=/usr/bin")
     let items = rows(json(r#"[{"id":1,"name":"GitHub","env":"GH_TOKEN","value":"ghp_example"},{"id":2,"name":"Loader","env":"LD_PRELOAD","value":"private-library"},{"id":3,"env":"PATH","value":"/private"},{"id":4,"env":"REGION","kind":"setting","value":"us-east-1"},{"id":5,"name":"Key","env":"KEY_FILE","kind":"file","value":"line\nline"},{"id":6,"name":"Lines","env":"MULTI","value":"line\nline"}]"#))
-    let grants = grant_variables(mut vars, items, "/state/real-turns/a")
+    let grants = grant_variables(mut vars, items, "/state/real-turns/a", "")
     assert grants.problem.is_empty() && grants.names == ["GH_TOKEN", "REGION", "KEY_FILE"]
     assert vars.lookup("PATH") == .Some("/usr/bin") && vars.lookup("GH_TOKEN") == .Some("ghp_example")
     assert vars.lookup("KEY_FILE") == .Some("/state/real-turns/a/KEY_FILE") && grants.files.len() == 1
@@ -294,7 +330,7 @@ test "grants keep reserved names out and report them without a value" {
 test "two credentials cannot share one variable" {
     let vars: Map<str, str> = []
     let items = rows(json(r#"[{"id":1,"env":"API_KEY","value":"one"},{"id":2,"env":"API_KEY","value":"two"}]"#))
-    assert grant_variables(mut vars, items, "/x").problem == "Multiple granted credentials use the same environment name"
+    assert grant_variables(mut vars, items, "/x", "").problem == "Multiple granted credentials use the same environment name"
 }
 
 test "a plan removes every competing sign-in before it adds its own" {

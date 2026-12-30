@@ -134,6 +134,24 @@ def credentials(root):
         assert "password=t-project" in filled.stdout, filled.returncode
     assert service.served == 9
 
+    # A company without the GitHub App leaves this computer its own sign-in.
+    home = root / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[credential]\n\thelper = \"!f() { echo username=person; echo password=own-token; }; f\"\n")
+    bare = dict(HUB_TOKEN="bearer-none", HOME=str(home))
+    program = root / "own-gh"
+    program.write_text('#!/bin/sh\nprintf "%s|%s" "${GH_TOKEN-none}" "$*"\n')
+    program.chmod(0o700)
+    with Service(root, 3, [dict(attempt="bearer-none", configured=False), dict(attempt="bearer-two", token="")]) as service:
+        own = run(root, *arguments, stdin=request, env=bare)
+        assert "username=person\n" in own.stdout and "password=own-token\n" in own.stdout, (own.stdout, own.stderr)
+        listed = run(root, "gh", "pr", "list", "-R", "fixture/project",
+                     env=dict(bare, TICO_CRED_SOCKET="cred.sock", TICO_GITHUB_GH=str(program)))
+        assert listed.stdout == "none|pr list -R fixture/project", (listed.stdout, listed.stderr)
+        # With the App, a repository without a token never falls back to it.
+        refused = run(root, *arguments, stdin=request, env=dict(bare, HUB_TOKEN="bearer-two"))
+        assert refused.stdout == "quit=true\n"
+
     # Other hosts and protocols get silence. Store and erase do nothing.
     for changed in (request.replace("github.com", "example.invalid"), request.replace("https", "http")):
         silent = run(root, *arguments, stdin=changed, env=one)

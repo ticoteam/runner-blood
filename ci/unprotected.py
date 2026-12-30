@@ -21,6 +21,15 @@ CUTS = [
     ("src/bot_users.blood", 'usage_runtime(harness) == "pi" || gateway_turn(t)', 'harness.is_empty() || gateway_turn(t)', 1),
     ("src/isolation/users.c", "static gid_t root_group(const char *path, gid_t now, int keep) {\n",
      "static gid_t root_group(const char *path, gid_t now, int keep) {\n    if (users.shared) return FIRST_GROUP;\n", 1),
+    # The home of an agent's own, without the computer's sign-ins.
+    ("src/bot_users.blood", 'vars.insert("HOME", empty_or(users_told(0), "/nonexistent"))', 'vars.insert("HOME", host_env("HOME"))', 1),
+    # Whom the runner publishes an agent's old commits as.
+    ("src/turn_place.blood", "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(bot) }",
+     "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(if string(ask, \"what\") == \"publish\" { \"\" } else { bot.clone() }) }", 1),
+    # In the image: whose a clone made ahead of time is, and whether a program of another user may work in a folder.
+    ("src/repository_desk.blood", "Local.act(CHECK_USER)\n            bring_base", "Local.act(\"\")\n            bring_base", 1),
+    ("src/repository_desk.blood", "if Local.users_on() == 2 { own_turn_users() }", "if Local.users_on() == 9 { own_turn_users() }", 1),
+    ("src/spare_tree.blood", "folders_in_use(other, other)", "folders_in_use(0, 0)", 1),
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),

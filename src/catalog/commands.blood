@@ -70,7 +70,7 @@ priv fn command_header(body: str) -> Map<str,str> {
 }
 
 priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs { std.sys.Fs } {
-    let path = bot_path(bot, parent, false)
+    let path = care_path(bot, parent)
     if path.is_empty() { return [] }
     let record = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return [] }
     if !(record.kind is .Dir) { return [] }
@@ -78,6 +78,8 @@ priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs 
     let names: Vec<str> = []
     for item in entries {
         if !identifier(item.name) { continue }
+        // Only in a real repository may either be a link.
+        if bot.starts_with("/") && item.kind is .Symlink && item.name.ends_with(".md") != folders { names.push(item.name.clone()) }
         if folders && item.kind is .Dir { names.push(item.name.clone()) }
         if !folders && item.kind is .File && item.name.ends_with(".md") { names.push(item.name.clone()) }
     }
@@ -86,7 +88,7 @@ priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs 
 }
 
 priv fn append_command(mut merged: Vec<std.json.Value>, bot: str, path: str, fallback_name: str, skill: bool)
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     let .Some(body) = bot_read(bot, path) else { return }
     let header = command_header(body)
     let supplied = header.lookup("name") ?? ""
@@ -105,7 +107,7 @@ priv fn append_command(mut merged: Vec<std.json.Value>, bot: str, path: str, fal
     merged.push(out.finish())
 }
 
-priv fn bot_commands(bot: str, builtins: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn bot_commands(bot: str, builtins: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     let merged = rows(builtins)
     let skills = ".claude/skills"
     let folders = command_entries(bot, skills, true)
@@ -140,7 +142,7 @@ priv fn command_row(row: std.json.Value, key: str, value: std.json.Value) -> std
     out.finish()
 }
 
-priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value, places: Map<str, str>) -> std.json.Value needs { Local, std.sys.Fs } {
     let entries = if assignments.is_array() { rows(assignments) } else { rows(field(assignments, "assignments")) }
     let selected: Vec<str> = []
     for entry in entries {
@@ -155,7 +157,12 @@ priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value) 
             let bot = keys[i]
             let row = values[i].clone()
             if selected.contains(bot) && string(row, "runtime") == "claude" {
-                let commands = bot_commands(bot, field(row, "commands"))
+                let place = places.lookup(bot) ?? bot.clone()
+                // A real program too old for commands offers none.
+                let old = place != bot && field(row, "commands").len() == 0
+                let was = Local.act(if place.starts_with("/") { bot.clone() } else { "" })
+                let commands = if old { json("[]") } else { bot_commands(place, field(row, "commands")) }
+                Local.act_back(was)
                 if commands.len() > 0 { row = command_row(row, "commands", commands) }
             }
             bots.push(bot, row)

@@ -11,6 +11,8 @@ priv struct CheckoutRun {
     guest: str = ""
     // It is here without its instructions, which its remote may have by now.
     behind: bool = false
+    // Not a clone: commits that an earlier run could not push go out.
+    publish: bool = false
     run: RealRun = RealRun {}
 }
 
@@ -19,6 +21,8 @@ priv struct CheckoutDesk {
     problems: Map<str, str> = []
     again: Map<str, u64> = []
     look: u64 = 0
+    // Folders whose old commits were looked for since the start.
+    published: Map<str, bool> = []
 }
 
 priv const CLONES_LOOK: u64 = 2000
@@ -97,6 +101,7 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, mut care: Bot
         let .Some(said) = folder_said(mut c.runs[i].run, mut desk, mut c.runs[i].guest, now) else { i += 1; continue }
         let .Some(done) = c.runs.try_remove(i) else { break }
         folder_notes(said)
+        if done.publish { c.look = 0; continue }
         let why = clone_words(done.named, said, done.behind, bot_present(done.target))
         if clone_noted(mut c, done.bot, why) { changed = true }
         c.again.insert(done.target.clone(), now + CLONES_AGAIN)
@@ -115,6 +120,7 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, mut care: Bot
         wanted.push(bot.clone())
         if bot_present(target) {
             if c.problems.remove(bot).is_some() { changed = true }
+            old_commits(mut c, mut desk, socket, bot, target, active, now)
             continue
         }
         let named = string(entry, "repository")
@@ -166,6 +172,25 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, mut care: Bot
         for bot in gone { let _ = c.problems.remove(bot) }
     }
     changed
+}
+
+// Once for each folder. A turn at work in it pushes at its own end. One bot's
+// commits wait here for its next turn otherwise, which may be weeks away. This
+// only pushes: a branch that the remote moved past is left for that turn.
+priv fn old_commits(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, bot: str, target: str, active: Vec<Turn>, now: u64)
+    needs { Local, std.sys.Fs } {
+    if c.published.contains(target) || c.runs.len() >= CLONES_AT_ONCE { return }
+    c.published.insert(target.clone(), true)
+    if !is_present("$target/.git") || main_used(active, active.len(), target) || folder_busy(active, active.len(), target) { return }
+    let ask = std.json.object()
+    ask.push("what", .Str("publish"))
+    ask.push("main", .Str(target.clone()))
+    ask.push("folder", .Str(target.clone()))
+    ask.push("bot", .Str(bot.clone()))
+    ask.push("in_use", .Bool(true))
+    let run = CheckoutRun { bot: bot.clone(), target: target.clone(), named: "", publish: true }
+    run.guest = folder_begin(mut run.run, mut desk, socket, bot, ask.finish(), now + CLONES_MS)
+    if !run.guest.is_empty() { c.runs.push(move run) }
 }
 
 priv fn clone_words(named: str, said: std.json.Value, behind: bool, present: bool) -> str {

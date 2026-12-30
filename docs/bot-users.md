@@ -54,6 +54,7 @@ The image starts its runner as `ticorun` and names the one user of all bots in `
 
 * Every turn is that user, except a turn on Pi or on a Tico model. Such a turn has a user that no other bot has, so nobody reads the key in its settings. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn.
 * Each checkout has a group of its own, from 30000 on, and nobody else gets in. A turn with a user of its own gets the groups of the checkouts it works in. The shared user owns every checkout, so ordinary turns can still reach those of other bots. The base repositories in `repos` stay open to the group of all bots.
+* The runner cannot see where a program of another user works. While one of a turn with a user of its own runs, no idle worktree and no unused clone that it might be in is removed.
 * Before such a turn and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed.
 * A person's own chat gets a copy of the bot's folder. On Pi, or where it can fall back to Pi, it has a user of its own from the start and then does not use the computer's own sign-in.
 * At the Git desk one bot holds at most 16 questions at a time, and connections that ask nothing give way. So no bot keeps the others from their tokens.
@@ -68,6 +69,7 @@ Docker is not offered in the image. `tests/real_image.py` checks all this in the
 * The computer's own sign-in to Claude, Codex or Antigravity belongs to a person, so bots do not get it. They need a plan or a key from the hub.
 * A projects folder that already has bots' checkouts, or that others may write in, is refused. Start with an empty one.
 * Inbox rewrites are not offered, because they would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
+* No repository is cloned ahead of time, because each bot has clones of its own. The first task in one waits for its clone. In the image they are cloned ahead, by the bots' shared user.
 * The caches in the bots' own folders are not cleaned.
 * A number is never given out twice, also after `STATE/users/BOT` was removed. Remove the bot's other files too.
 * The state folder has to be within every user's reach, so it cannot be below a private `/root`.

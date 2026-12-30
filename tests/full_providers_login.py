@@ -216,6 +216,13 @@ def codex():
     if sys.argv[1] == "login":
         return codex_login()
     assert sys.argv[1] == "app-server", sys.argv
+    if sys.argv[2:3] == ["generate-json-schema"]:
+        assert sys.argv[3:5] == ["--experimental", "--out"], sys.argv
+        parts = Path(sys.argv[5]) / "v2"
+        parts.mkdir(exist_ok=True)
+        for name in ("ThreadGoalSetParams", "ReviewStartParams"):
+            (parts / f"{name}.json").write_text("{}")
+        return
     methods, thread, access = [], "th-real", ""
     home = Path(os.environ["CODEX_HOME"])
     for line in sys.stdin:
@@ -469,6 +476,8 @@ class Hub(ThreadingHTTPServer):
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":
             return 200, []
+        if path == "runners/me/repositories":
+            return 200, dict(repositories=[])
         if path == "config":
             return 200, dict(company_name="Acme", app_name="Tico", assistant_name="Assistant", assistant_bot="assistant")
         if path == "runners/heartbeat":
@@ -687,6 +696,10 @@ def launches():
         signed, bot, report = readiness(hub)
         assert signed == {name: (True, "ready" if name == "pi" else "missing") for name in signed}, signed
         assert len(signed) == 4 and report["runtimes"]["claude"]["version"] == VERSIONS["claude"], report
+        # What a chat may ask of each, by what is installed here.
+        codex, claude = report["runtimes"]["codex"], report["runtimes"]["claude"]
+        assert codex["goals"] and [row["name"] for row in codex["commands"]] == ["review"], codex
+        assert not claude["goals"] and claude["commands"] == [], claude
         assert bot["ready"] and bot["repository_present"] and bot["problems"] == [], bot
         assert report["worktrees"] and report["worktree_waits"] and report["worktree_recovery"], report
         assert not report["isolated"], report

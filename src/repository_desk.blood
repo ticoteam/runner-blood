@@ -1,0 +1,457 @@
+// The repositories that the hub lists for this computer, cloned before a task
+// needs one. A process of its own reads the list, brings one repository up to
+// date and tells the run loop what it has, so a large clone holds up no turn.
+// What it knows of each is kept in repositories.json under the names the Rust
+// runner used, so either runner goes on where the other stopped.
+namespace runner
+
+priv const BASES: str = "repositories.json"
+priv const BASE_EVERY: u64 = 900
+priv const BASE_AGAIN: u64 = 300
+priv const BASE_LATEST: u64 = 21600
+priv const BASE_KEPT_FOR: u64 = 2592000
+priv const BASE_LOOK: u64 = 300000
+priv const BASE_LIMIT: u64 = 9000000
+priv const HALF_CLONE_AGE: u64 = 120
+
+priv struct BaseRow {
+    name: str
+    row: std.json.Value
+}
+
+// ---- What is known of each repository ----
+
+// Seconds since 1970. The Rust runner wrote them with a fraction.
+priv fn moment(row: std.json.Value, key: str) -> u64 {
+    let .Number(n) = field(row, key) else { return 0 }
+    let (whole, _) = cut_at("${n.text}.", ".")
+    std.num.parse_u64(whole) ?? 0
+}
+
+priv fn set_number(mut row: std.json.Value, key: str, value: u64) { put(mut row, key, json("$value")) }
+
+priv fn base_rows(text: str) -> Vec<BaseRow> {
+    let found: Vec<BaseRow> = []
+    let .Object { keys, values } = json(text) else { return found }
+    for i in 0..keys.len() {
+        if values[i].is_object() && !repository_address(keys[i]).is_empty() { found.push(BaseRow { name: keys[i].clone(), row: values[i].clone() }) }
+    }
+    found
+}
+
+priv fn save_bases(list: Vec<BaseRow>) -> bool needs { std.sys.Fs } {
+    let out = std.json.object()
+    for item in list { out.push(item.name, item.row.clone()) }
+    (try std.sys.Fs.write_durable(BASES, out.finish().encode(), .Stable)) is .Ok(_)
+}
+
+// The row as the hub takes it.
+priv fn base_report(row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["full_name", "state", "last_fetch", "size_mb", "error"] {
+        let value = field(row, key)
+        if !value.is_null() { out.push(key, value) }
+    }
+    out.finish()
+}
+
+priv fn told_bases(list: Vec<BaseRow>, more: bool) -> str {
+    let reports: Vec<str> = []
+    for item in list { reports.push(base_report(item.row).encode()) }
+    "{\"repositories\":[${std.text.join(reports, ",")}],\"more\":$more}"
+}
+
+// Bring the rows in line with the hub's list. One that is no longer listed
+// keeps the time it was first missed, and one that was removed is told once.
+priv fn list_bases(mut list: Vec<BaseRow>, wanted: Vec<std.json.Value>, now: u64) {
+    let kept: Vec<BaseRow> = []
+    for item in list {
+        let row = item.row.clone()
+        let listed = false
+        for repo in wanted { if std.text.ascii_lower_str(string(repo, "full_name")) == item.name { listed = true } }
+        if listed { row = without_field(row, "left_at") }
+        else if string(row, "state") == "removed" { continue }
+        else if field(row, "left_at").is_null() { set_number(mut row, "left_at", now) }
+        kept.push(BaseRow { name: item.name.clone(), row })
+    }
+    for repo in wanted {
+        let full = string(repo, "full_name")
+        let name = std.text.ascii_lower_str(full)
+        if base_at(kept, name) is .Some(_) { continue }
+        let row = json("{\"state\":\"cloning\",\"last_fetch\":null,\"size_mb\":0}")
+        put(mut row, "full_name", .Str(full))
+        kept.push(BaseRow { name, row })
+    }
+    list = kept
+}
+
+priv fn base_at(list: Vec<BaseRow>, name: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].name == name { return .Some(i) } }
+    .None
+}
+
+// The listed repository that waited longest, if one is due.
+priv fn due_base(list: Vec<BaseRow>, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let oldest = std.u64.MAX
+    for i in 0..list.len() {
+        let row = list[i].row.clone()
+        if !field(row, "left_at").is_null() { continue }
+        let tried = moment(row, "attempted_at")
+        let wait = if field(row, "retry_delay").is_null() { BASE_EVERY } else { moment(row, "retry_delay") }
+        if now < tried + wait || now < moment(row, "fetched_at") + BASE_EVERY || tried >= oldest { continue }
+        oldest = tried
+        best = .Some(i)
+    }
+    best
+}
+
+// A restart is how a person says "try again now".
+priv fn retry_bases(mut list: Vec<BaseRow>) {
+    for i in 0..list.len() {
+        if string(list[i].row, "state") != "failed" && moment(list[i].row, "failures") == 0 { continue }
+        let row = without_field(without_field(without_field(list[i].row, "attempted_at"), "retry_delay"), "failures")
+        list[i].row = row
+    }
+}
+
+priv fn base_failed(mut row: std.json.Value, why: str, now: u64) {
+    let failures = moment(row, "failures") + 1
+    let delay = BASE_AGAIN
+    for _ in 1..std.num.min<u64>(failures, 12) { delay = std.num.min<u64>(delay * 2, BASE_LATEST) }
+    let words = if delay < 7200 { "${delay / 60} minutes" } else { "${delay / 3600} hours" }
+    put(mut row, "state", .Str("failed"))
+    set_number(mut row, "failures", failures)
+    set_number(mut row, "retry_delay", delay)
+    set_number(mut row, "attempted_at", now)
+    let reason = if why.ends_with(".") { why[0..why.len()-1].clone() } else { why.clone() }
+    put(mut row, "error", .Str("$reason. Retrying in $words, or restart the computer's runner to retry now"))
+}
+
+test "a repository is due every fifteen minutes and later after each failure" {
+    let list = base_rows(r#"{"acme/web":{"full_name":"Acme/Web","state":"cloned","attempted_at":1000.75,"fetched_at":1000.75},"acme/api":{"full_name":"Acme/Api","state":"cloned","attempted_at":900.5,"fetched_at":900.5},"no":{"state":"cloned"}}"#)
+    assert list.len() == 2 && due_base(list, 1799) is .None && due_base(list, 1801) == .Some(1) && due_base(list, 1000 + 900) == .Some(1)
+    base_failed(mut list[1].row, "No network.", 2000)
+    assert string(list[1].row, "error") == "No network. Retrying in 5 minutes, or restart the computer's runner to retry now"
+    assert due_base(list, 2299) == .Some(0) && moment(list[1].row, "retry_delay") == 300
+    for _ in 0..9 { base_failed(mut list[1].row, "No network", 2000) }
+    assert moment(list[1].row, "retry_delay") == 21600 && string(list[1].row, "error").contains("in 6 hours")
+    retry_bases(mut list)
+    assert due_base(list, 2000) == .Some(1)
+}
+
+test "a repository that left the list is counted from then and told once when it is gone" {
+    let list = base_rows(r#"{"acme/web":{"full_name":"Acme/Web","state":"cloned","managed":true},"acme/old":{"full_name":"Acme/Old","state":"removed","left_at":5}}"#)
+    let wanted = rows(json(r#"[{"full_name":"Acme/New"}]"#))
+    list_bases(mut list, wanted, 50)
+    assert list.len() == 2 && moment(list[0].row, "left_at") == 50 && list[1].name == "acme/new"
+    list_bases(mut list, wanted, 60)
+    assert moment(list[0].row, "left_at") == 50 && due_base(list, 10000) == .Some(1)
+    list_bases(mut list, rows(json(r#"[{"full_name":"acme/web"}]"#)), 70)
+    assert field(list[0].row, "left_at").is_null() && moment(list[1].row, "left_at") == 70
+    assert told_bases([BaseRow { name: "a/b", row: json(r#"{"full_name":"a/b","state":"cloned","last_fetch":null,"size_mb":1.5,"managed":true}"#) }], false) ==
+        r#"{"repositories":[{"full_name":"a/b","state":"cloned","size_mb":1.5}],"more":false}"#
+}
+
+// ---- What is on disk ----
+
+priv fn base_marker(path: str) -> std.json.Value needs { Local, std.sys.Fs } {
+    let file = "$path/.git/tico-managed"
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return .Null }
+    if !(stat.kind is .File) || stat.len > 1024 { return .Null }
+    let .Some(text) = bot_text(file) else { return .Null }
+    if text.is_empty() { json("{}") } else { json(text) }
+}
+
+// Clones that are here and that no row speaks of, by their markers.
+priv fn found_bases(mut list: Vec<BaseRow>, root: str, now: u64) needs { Local, std.sys.Fs } {
+    for entry in std.sys.Fs.list(root) ?? [] {
+        let marker = base_marker("$root/${entry.name}")
+        if !marker.is_object() { continue }
+        let (owner, rest) = cut_at(entry.name, "__")
+        let full = empty_or(string(marker, "full_name"), "$owner/$rest")
+        let name = if github_name(full) { std.text.ascii_lower_str(full) } else { full.clone() }
+        if repository_address(name).is_empty() || repository_folder(name) != entry.name || base_at(list, name) is .Some(_) { continue }
+        let row = json("{\"state\":\"cloned\",\"managed\":true,\"left_at\":$now,\"size_mb\":0}")
+        put(mut row, "full_name", .Str(full))
+        if flag(marker, "adopted") { put(mut row, "adopted", .Bool(true)) }
+        list.push(BaseRow { name, row })
+    }
+}
+
+priv fn base_work(workspace: str, name: str) -> TaskCheckout needs { Local, std.sys.Fs } {
+    TaskCheckout { workspace: workspace.clone(), name: name.clone(), env: work_basis(false), machine: !github_name(name) }
+}
+
+// Why a clone that somebody else made cannot be used, or nothing.
+priv fn adoption_problem(path: str, w: TaskCheckout) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    if !is_folder("$path/.git") { return "it is not a Git checkout" }
+    // Git itself refuses one that belongs to another user.
+    if !work_git(path, w.env, ["rev-parse", "--git-dir"]).ok { return "it belongs to another user or cannot be read" }
+    if is_present("$path/.git/objects/info/alternates") || is_present("$path/.git/commondir") { return "it shares its objects with another repository" }
+    if work_git(path, w.env, ["config", "--local", "--get", "core.worktree"]).ok { return "its work tree is somewhere else" }
+    if work_git(path, w.env, ["config", "--local", "--get", "--bool", "core.bare"]).out.trim() == "true" { return "it is a bare repository" }
+    if !origin_matches(work_git(path, w.env, ["config", "--local", "--get", "remote.origin.url"]).out.trim(), w) { return "its origin is not ${w.name}" }
+    ""
+}
+
+// A clone of this runner that ended before anything was in it.
+priv fn half_clone(path: str, w: TaskCheckout, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    if !is_folder("$path/.git") || is_present("$path/.git/index") { return false }
+    let refs = work_git(path, w.env, ["for-each-ref"])
+    let (_, newest) = weigh(path)
+    refs.ok && refs.out.trim().is_empty() && newest / 1000 + HALF_CLONE_AGE < now
+}
+
+priv fn no_commits(path: str, w: TaskCheckout) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    if !base_marker(path).is_object() { return false }
+    let refs = work_git(path, w.env, ["for-each-ref"])
+    refs.ok && refs.out.trim().is_empty()
+}
+
+// Why an unused clone has to stay, or nothing when all of it is elsewhere.
+priv fn base_kept(path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    if !is_folder("$path/.git") || (is_present("$path/.git/worktrees") && !is_folder("$path/.git/worktrees")) { fail kept("its worktrees are registered somewhere else") }
+    let _ = asked_git(path, env, ["worktree", "prune", "--expire", "now"])?
+    let trees: u64 = 0
+    for line in asked_git(path, env, ["worktree", "list", "--porcelain"])?.split("\n") { if line.starts_with("worktree ") { trees += 1 } }
+    if trees > 1 { return "kept: ${trees - 1} task worktrees" }
+    if hides_edits(path, env)? || !asked_git(path, env, ["status", "--porcelain", "--untracked-files=all"])?.is_empty() { return "kept: uncommitted or untracked files" }
+    if !kept_ignored(path, env)?.is_empty() { return "kept: ignored files that nothing can make again" }
+    let ahead = asked_git(path, env, ["rev-list", "--count", "--ignore-missing", "--branches", "HEAD", "refs/stash", "--not", "--remotes"])?
+    if ahead != "0" { return "kept: local branches with unpublished commits (including HEAD or stash)" }
+    // Turns on Pi or on a Tico model have users of their own.
+    let (first, last) = if Local.users_on() == 2 { own_turn_users() } else { (0u64, 0u64) }
+    let .Some(used) = folders_in_use(first, last) else { return "kept: it cannot be known whether a program works in it" }
+    if used_below(std.sys.Fs.resolve(path) ?? path, used) { return "kept: a program works in it" }
+    ""
+}
+
+priv fn retire_base(mut row: std.json.Value, path: str) needs { Local, std.sys.Fs, std.sys.Process } {
+    if is_present(path) {
+        if flag(row, "adopted") {
+            // A clone a person made stays theirs. Tico only stops looking after it.
+            if base_marker(path).is_object() { let _ = try std.sys.Fs.remove("$path/.git/tico-managed") }
+        } else if flag(row, "managed") {
+            let why = base_kept(path, folder_alone()) catch { Kept { .. } => {
+                put(mut row, "state", .Str("failed"))
+                put(mut row, "error", .Str("Could not remove base clone safely; check repos folder permissions"))
+                return
+            } }
+            if !why.is_empty() { put(mut row, "error", .Str(why)); return }
+            std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => {
+                put(mut row, "state", .Str("failed"))
+                put(mut row, "error", .Str("Could not remove base clone safely; check repos folder permissions"))
+                return
+            } }
+        }
+    }
+    put(mut row, "state", .Str("removed"))
+    set_number(mut row, "size_mb", 0)
+    row = without_field(row, "error")
+}
+
+// ---- One repository ----
+
+priv fn gb_words(bytes: u64) -> str {
+    let tenths = bytes / 107374182
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+// What the hub lends for reading, or why it does not.
+priv fn base_token(full: str) -> str needs { Local, std.sys.Clock } fails { Kept } {
+    let lead = "Tico could not get a GitHub read token for $full:"
+    let reply = registration_request(0, "runners/me/repositories/token", "{}", "", false)
+    if !success(reply) { fail kept("$lead the server answered ${reply.status}; check Library > Apps > GitHub") }
+    let token = string(reply.body, "token")
+    if token.is_empty() || token.contains("\n") { fail kept("$lead the GitHub App gave none; check Library > Apps > GitHub") }
+    for name in texts(field(reply.body, "repositories")) {
+        if std.text.eq_ignore_ascii_case(name, full) { return token }
+    }
+    fail kept("$lead the GitHub App is not installed on it or cannot reach it; add it to the App's repository access on GitHub")
+}
+
+priv fn bring_base(mut row: std.json.Value, repo: std.json.Value, workspace: str, now: u64)
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { Kept } {
+    let full = string(repo, "full_name")
+    let w = base_work(workspace, full)
+    let path = "$workspace/repos/${repository_folder(full)}"
+    if flag(row, "partial") && is_present(path) && !base_marker(path).is_object() && half_clone(path, w, now) { let _ = try std.sys.Fs.remove_tree(path) }
+    let here = is_present(path)
+    if here && !base_marker(path).is_object() {
+        let why = adoption_problem(path, w)
+        if !why.is_empty() { fail kept("Repository folder already exists and is not a managed base clone ($why); left as it is") }
+        // A person's own clone, or one that a turn made and could not finish.
+        let mark = std.json.object()
+        mark.push("full_name", .Str(full.clone()))
+        mark.push("adopted", .Bool(true))
+        std.sys.write_text("$path/.git/tico-managed", mark.finish().encode()) catch { std.sys.IoError { .. } => fail kept("Could not mark managed base clone; check permissions") }
+        put(mut row, "adopted", .Bool(true))
+    }
+    let kb = if field(repo, "size_kb").is_null() { moment(row, "size_mb") * 1024 } else { moment(repo, "size_kb") }
+    let need = ROOM_NEEDED + 2048 * std.num.min<u64>(kb, 1000000000)
+    let free = runner.isolation.Probe.space(workspace, 1)
+    if free < need {
+        put(mut row, "state", .Str("disk_low"))
+        put(mut row, "error", .Str("Not enough disk to ${if here { "fetch" } else { "clone" }} $full: ${gb_words(free)} GB free, needs ${gb_words(need)} GB. Free space on $workspace"))
+        return
+    }
+    w.net = lent_environment(base_token(full)?)
+    w.default_branch = string(repo, "default_branch")
+    w.seconds = std.num.max<u64>(900, std.num.min<u64>(kb / 1024, 7200))
+    let _ = work_base(mut w) catch { Kept { reply } => {
+        // Nobody has pushed anything yet, which is no failure.
+        if !no_commits(path, w) { fail Kept { reply: reply.clone() } }
+        put(mut row, "managed", .Bool(true))
+        row = without_field(without_field(row, "error"), "partial")
+        return
+    } }
+    if !w.warning.is_empty() { fail kept("Git fetch of $full failed; its last copy is still used") }
+    let (size, _) = weigh(path)
+    let tenths = size * 10 / 1048576
+    put(mut row, "size_mb", json("${tenths / 10}.${tenths % 10}"))
+    put(mut row, "state", .Str("cloned"))
+    put(mut row, "managed", .Bool(true))
+    set_number(mut row, "fetched_at", now)
+    put(mut row, "last_fetch", .Str(std.time.format_rfc3339(std.time.Timestamp { ns: (now * 1000000000).to_i64() })))
+    for key in ["error", "partial", "failures", "retry_delay"] { row = without_field(row, key) }
+}
+
+// Started by the run loop alone, in the state folder, with the hub's address
+// and token on its input.
+priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ask = json(input())
+    let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
+    let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
+    if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the repositories could not be looked at: $trouble") }
+    // A program of the runner only learns which users there are.
+    let refused = users_begin(workspace, "")
+    if !refused.is_empty() { return give_up(refused) }
+    let listing = registration_request(0, "runners/me/repositories", "", "", false)
+    let wanted = rows(field(listing.body, "repositories"))
+    let clear = success(listing) && field(listing.body, "repositories").is_array()
+    for repo in wanted { if !github_name(string(repo, "full_name")) { clear = false } }
+    // Without a list nothing is said of any repository, and none is removed.
+    if !clear { return if output("{\"repositories\":null,\"more\":false}") { 0 } else { 1 } }
+    let now = wall_s()
+    let root = "$workspace/repos"
+    let list = base_rows(std.sys.Fs.read_text(BASES) ?? "{}")
+    if flag(ask, "fresh") { retry_bases(mut list) }
+    if is_present(root) && !is_folder(root) { return give_up("the repos folder points outside the projects folder; left as it is") }
+    // The clones belong to the agents. What is known of them stays the runner's.
+    let was = Local.act(CHECK_USER)
+    found_bases(mut list, root, now)
+    Local.act_back(was)
+    list_bases(mut list, wanted, now)
+    let due = due_base(list, now)
+    if due is .Some(i) {
+        set_number(mut list[i].row, "attempted_at", now)
+        if !is_present("$root/${repository_folder(list[i].name)}") { put(mut list[i].row, "partial", .Bool(true)) }
+    }
+    if !save_bases(list) { return give_up("could not save the state of this computer's repositories; free disk space and check permissions") }
+    if !output(told_bases(list, false)) { return 1 }
+    for i in 0..list.len() {
+        let left = moment(list[i].row, "left_at")
+        if left == 0 || now < left + BASE_KEPT_FOR || string(list[i].row, "state") == "removed" { continue }
+        let before = Local.act(CHECK_USER)
+        retire_base(mut list[i].row, "$root/${repository_folder(list[i].name)}")
+        Local.act_back(before)
+    }
+    if due is .Some(i) {
+        for repo in wanted {
+            if std.text.ascii_lower_str(string(repo, "full_name")) != list[i].name { continue }
+            let before = Local.act(CHECK_USER)
+            bring_base(mut list[i].row, repo, workspace, now) catch { Kept { reply } => base_failed(mut list[i].row, kept_text(reply), wall_s()) }
+            Local.act_back(before)
+            break
+        }
+    }
+    let _ = save_bases(list)
+    if output(told_bases(list, due_base(list, wall_s()) is .Some(_))) { 0 } else { 1 }
+}
+
+// ---- The run loop's side ----
+
+priv struct RepositoryDesk {
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    root: str = ""
+    workspace: str = ""
+    run: RealRun = RealRun {}
+    busy: bool = false
+    // The first look of this process tries again what had failed.
+    fresh: bool = true
+    // The hub said that the list changed.
+    wanted: bool = false
+    next: u64 = 0
+    reports: str = ""
+    complained: bool = false
+}
+
+priv fn open_repository_desk(config: std.json.Value, base: RealTurn, live: bool) -> RepositoryDesk needs { Local } {
+    // Where every agent has a user of its own it also has clones of its own.
+    if !live || Local.users_on() == 1 || !base.projects.starts_with("/") { return RepositoryDesk {} }
+    RepositoryDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(), workspace: base.projects.clone() }
+}
+
+priv fn repository_desk_shut(mut d: RepositoryDesk) needs { Local } {
+    real_run_stop(mut d.run)
+    d.busy = false
+}
+
+// What the last whole line of the child says, if there is one.
+priv fn told_repositories(text: str) -> std.json.Value {
+    let lines = text.split("\n")
+    if lines.len() < 2 { return .Null }
+    json(lines[lines.len()-2])
+}
+
+priv fn repositories_heard(mut d: RepositoryDesk, said: std.json.Value) -> bool {
+    if !said.is_object() { return false }
+    let listed = field(said, "repositories")
+    let reports = if listed.is_array() { ",\"repositories\":${listed.encode()}" } else { "" }
+    let changed = reports != d.reports
+    d.reports = reports
+    changed
+}
+
+test "only whole lines of the child count" {
+    let d = RepositoryDesk { on: true }
+    assert !repositories_heard(mut d, told_repositories("{\"repositories\":[")) && d.reports.is_empty()
+    assert repositories_heard(mut d, told_repositories("{\"repositories\":[{\"full_name\":\"a/b\"}]}\n{\"repo"))
+    assert d.reports == ",\"repositories\":[{\"full_name\":\"a/b\"}]"
+    assert !repositories_heard(mut d, told_repositories("{\"repositories\":[{\"full_name\":\"a/b\"}]}\n"))
+    assert repositories_heard(mut d, told_repositories("{\"repositories\":null}\n")) && d.reports.is_empty()
+}
+
+// True when the hub should hear of a change now.
+priv fn repository_desk_tick(mut d: RepositoryDesk, open: bool, now: u64) -> bool needs { Local, std.sys.Stdio } {
+    if !d.on { return false }
+    if d.busy {
+        let step = real_run_step(mut d.run, now)
+        let said = told_repositories(real_run_text(d.run))
+        let changed = repositories_heard(mut d, said)
+        if step == "waiting" { return changed }
+        real_run_stop(mut d.run)
+        d.busy = false
+        if step != "done" && !d.complained { std.sys.Stdio.eprintln("Tico runner: could not look at this computer's repositories; trying again") }
+        d.complained = step != "done"
+        d.next = if step == "done" && flag(said, "more") { now } else { now + BASE_LOOK }
+        return changed
+    }
+    // The first turns of a new process come before any clone.
+    if d.next == 0 { d.next = now + PASS_SOON }
+    if !open || now < d.next && !(d.wanted && !d.fresh) { return false }
+    let ask = std.json.object()
+    ask.push("url", .Str(d.url.clone()))
+    ask.push("token", .Str(d.token.clone()))
+    ask.push("workspace", .Str(d.workspace.clone()))
+    ask.push("fresh", .Bool(d.fresh))
+    d.run = RealRun {}
+    d.busy = real_run_open(mut d.run, own_program(), ["repository-pass"], d.root, pass_vars(), ask.finish().encode(), now + BASE_LIMIT)
+    d.wanted = false
+    d.fresh = false
+    d.next = now + BASE_LOOK
+    false
+}

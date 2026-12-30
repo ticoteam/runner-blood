@@ -13,7 +13,19 @@ esac
 python3 - <<'PY'
 from hashlib import sha256
 from pathlib import Path
+import os
 import re
+
+# The build of a release says which one it is. Without this it is a development build.
+version = os.environ.get("RELEASE_VERSION", "")
+if version:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
+        raise SystemExit("RELEASE_VERSION must look like 0.7.1")
+    desk = Path("src/release_desk.blood")
+    text, count = re.subn(r'(?m)^(priv const BUILT_AS: str = "tico-runner )[^"]+"$', rf'\g<1>{version}"', desk.read_text())
+    if count != 1:
+        raise SystemExit("expected a single release declaration")
+    desk.write_text(text)
 
 main = Path("src/main.blood")
 marker = b'priv const BUILD_ID: str = "unstamped"'

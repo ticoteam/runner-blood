@@ -157,6 +157,64 @@ def start_pipe(suite):
         bench.halt()
 
 
+def own_sign_in(suite):
+    """The computer's own Git sign-in, which the hub leaves in use without a GitHub App, is none of an agent's."""
+    with bots(suite) as bench:
+        secret = "synthetic-own-sign-in"
+        helper = bench.root / "bin/sign-in"
+        helper.write_text(f"#!/bin/sh\necho username=person\necho password={secret}\n")
+        helper.chmod(0o755)
+        (bench.root / ".gitconfig").write_text(f'[credential]\n\thelper = "!{helper}"\n')
+        (bench.root / ".gitconfig").chmod(0o644)
+        bench.script("ask", "printf 'protocol=https\\nhost=github.com\\npath=acme/private.git\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill\ntrue\n")
+        bench.start()
+        bench.ready()
+        bench.halt()
+        answer, asked = bench.answer, []
+
+        def without_app(path, body, token):
+            if path == "github/token":
+                asked.append(body)
+                return 200, dict(configured=False)
+            return answer(path, body, token)
+
+        bench.answer = without_app
+        bench.start()
+        done = bench.ended(bench.send("ask"))
+        assert done["outcome"] == "completed", done
+        assert asked, "the hub was not asked, so this proves nothing"
+        holds(secret not in journal(bench, "ask")["out"], "an agent gets the computer's own Git sign-in")
+        bench.halt()
+
+
+def old_commit(suite):
+    """A commit from before the start goes out with the rights of the agent whose it is, and the hub hears its instructions."""
+    with bots(suite) as bench:
+        ran = bench.root / "notes/ran"
+        bench.start()
+        bench.ready()
+        bench.wait(lambda: any((beat.get("agent_instructions") or {}).get("demo") for beat in bench.beats), 60, "the instructions")
+        folder = bench.folder("demo")
+        bench.halt()
+        user = owners(bench)["demo"]
+        root_call("setpriv", "--reuid", user, "--regid", user, "--clear-groups", "/bin/bash", "-ec",
+                  'cd "$1"; export HOME=/nonexistent; echo late > late.md; git add late.md\n'
+                  'git -c user.name=Bot -c user.email=bot.invalid commit --quiet -m Late\n'
+                  'git config credential.helper "!id -u >> $2; true"', "late", folder, ran)
+        head = root_call("git", "-c", f"safe.directory={folder}", "-C", folder, "rev-parse", "HEAD").stdout.strip()
+        remote = SITE.root / "acme/demo.git"
+        assert git(remote, "rev-parse", "main") != head
+        bench.start()
+        end = time.monotonic() + 60
+        while time.monotonic() < end and git(remote, "rev-parse", "main") != head:
+            time.sleep(.2)
+        users = set(root_call("find", folder, "-printf", "%U\n").stdout.split())
+        holds(users == {str(user)}, f"the agent's checkout belongs to {users}")
+        holds(not ran.exists() or "0" not in ran.read_text().split(), "a setting of the agent's checkout ran as root")
+        holds(git(remote, "rev-parse", "main") == head, "the agent's old commit stays here")
+        bench.halt()
+
+
 # Asks nothing and hangs up only when it is thrown out, from many places at once.
 CROWD = r"""
 import os, socket, sys, threading, time
@@ -298,7 +356,7 @@ if __name__ == "__main__":
         raise SystemExit
     hosted()
     unprotected = "--unprotected" in sys.argv
-    checks = [deleted_number, shared_browser, named_pipe, start_pipe, git_crowd]
+    checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, old_commit, git_crowd]
     if INNER not in os.environ:
         # The service manager's units are outside the network namespace.
         failed = os.fork()
