@@ -215,10 +215,12 @@ def never_reaches_the_hub():
 
 def offline_is_no_failure():
     with computer() as this:
-        this.apply(NEW, good(this.root))
+        # Up to 30 seconds lie between two heartbeats after an outage, and the hub answers the old version meanwhile. The
+        # limit is longer than that, as the real one is, and the outage is longer than the limit.
+        this.apply(NEW, good(this.root), limit=35)
         this.hub.down = True
         this.start()
-        time.sleep(20)
+        time.sleep(40)
         assert this.process.poll() is None and this.status()["state"] == "updating", this.status()
         this.hub.down = False
         this.reports(NEW, 90)
