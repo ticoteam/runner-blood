@@ -323,6 +323,9 @@ def room(suite):
             elsewhere = projects.clone(disk.path / "elsewhere")
             (gone / "link").symlink_to(elsewhere)
             stays += [elsewhere, gone / "link"]
+            # A program still reads a file of this one.
+            opened = projects.clone(work / "bot-open.data/published")
+            stays.append(opened)
 
             # Tasks: the dependencies of a finished one go, and nothing else.
             listing = []
@@ -350,13 +353,13 @@ def room(suite):
             main = projects.clone(work / "repos/acme__web")
             sessions = work / "sessions/bot-demo"
             sessions.mkdir(parents=True)
-            for name in ("idle", "fresh", "changed", "saved-here", "other-branch"):
+            for name in ("idle", "fresh", "changed", "saved-here", "other-branch", "used"):
                 branch = "tico-session/" + (name if name != "other-branch" else "another")
                 git(main, "worktree", "add", "--quiet", "-b", branch, str(sessions / name), "origin/main")
             goes.append(sessions / "idle")
             (sessions / "changed/new.txt").write_text("mine\n")
             commit(sessions / "saved-here", "only-here.txt")
-            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch")]
+            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch", "used")]
 
             # Temporary folders: only those of known tools, and only old ones.
             for name in ("pip-build-old", "pip-build-new", "notes-of-a-bot"):
@@ -376,6 +379,9 @@ def room(suite):
                                             "config": dict(readiness_disk_cleanup_details=True)}
             bench.answer = lambda path, body, token: (200, answers[path]) if path in answers else usual(path, body, token)
             disk.fill(leave=30 << 20)
+            with (opened / "app.txt").open() as file:
+                users = [subprocess.Popen(["/usr/bin/sleep", "600"], stdin=file, cwd="/"),
+                         subprocess.Popen(["/usr/bin/sleep", "600"], cwd=sessions / "used")]
             bench.start(TMPDIR=str(temps))
 
             def told():
@@ -386,6 +392,11 @@ def room(suite):
                 report = eventually(told, 120, "the hub to hear of the clean-up")
             finally:
                 print("      ", bench.said()[-1500:], flush=True)
+                alive = [user.poll() is None for user in users]
+                for user in users:
+                    user.kill()
+                    user.wait()
+            assert all(alive), "a program that used a file was stopped"
             print("      ", json.dumps(report), flush=True)
             for path in goes:
                 suite.expect(not os.path.lexists(path), f"{path.relative_to(disk.path)} is still there")
