@@ -37,12 +37,13 @@ GOOD = ("completed", "done", "succeeded")
 CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
+FORGOTTEN = "what a watcher found before its runner was killed never reached the hub"
 LEAKED = "a commit that had to stay on its computer is on the origin"
 UNSEEN = "a commit that nobody looked at has a copy"
 # What the Rust runner of the pinned Tico source gets wrong: a case's name and how its failure begins. With `--reference`
 # such a case has to fail for exactly this reason: any other failure is one, and so is a pass, which says the entry here
 # is out of date.
-RUST_DEFECTS = {}
+RUST_DEFECTS = {"watcher_cut_off_by_a_crash": FORGOTTEN}
 
 
 def case(function):
@@ -99,11 +100,11 @@ class Computer:
     def settings(self):
         return json.loads(self.config.read_text())
 
-    def start(self):
+    def start(self, browser=False):
         assert self.process is None
         # Blood takes no work until its registration says so. Rust ignores the names it does not know.
         kept = self.settings()
-        kept.update(claim_work=True, browser=False, clean_caches=False)
+        kept.update(claim_work=True, browser=browser, clean_caches=False)
         self.config.write_text(json.dumps(kept))
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([self.runner, "--config", self.config, "run"], env=self.env, cwd=self.home,
@@ -124,7 +125,8 @@ class Computer:
 
     def journal(self, what=None, name=None):
         path = self.root / "journal"
-        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        # The last line may be half written.
+        lines = [json.loads(line) for line in path.read_text().split("\n")[:-1]] if path.exists() else []
         return [row for row in lines if (what is None or row["what"] == what) and (name is None or row.get("name") == name)]
 
     def release(self, word):
@@ -438,6 +440,44 @@ def tools_from_inside_a_turn(company):
     message = bot.do("shell", sh=f"tico task show {task}")
     one_answer(hub, message, "shell", "done shell sh=0")
     assert "Count the anvils" in computer.journal("sh", "shell")[0]["out"]
+
+
+@case
+def browser_download(company):
+    """A bot gets the file that its browser downloaded, and is told in words when it cannot have it."""
+    if company.reference:
+        # Rust finds Chrome by itself, and asks it for more than the stand-in knows.
+        print("  not run: the stand-in browser is made for the other runner")
+        return
+    hub, computer, site = company.hub, company.computer("browsing").enrol(), "shop.acme.example"
+    computer.env["TICO_BROWSER_PATH"] = str(HERE / "fake-browser-cdp")
+    computer.start(browser=True)
+    bot = computer.bot("browsing")
+    tool = hub.call("POST", "website-tools", dict(name="Acme shop", sites=[site]))["id"]
+    hub.call("POST", f"website-tools/{tool}/accounts", dict(username="", password="synthetic-shop", holder=None, all_bots=True))
+    eventually(lambda: "browser_v1" in (hub.rows("SELECT capabilities FROM runners_with_state WHERE id=?", computer.id)[0][
+        "capabilities"] or ""), 60, "the hub was never told of a browser")
+
+    def fetch(name, file, size):
+        page = f"https://{site}/files?name={file}&size={size}"
+        message = bot.do(name, sh=f"set -e; tico browser open {site} '{page}'; tico browser read {site}; "
+                                  f"tico browser click {site} e2; tico browser download {site} --out got")
+        answered(hub, message, 120)
+        done = computer.journal("sh", name)
+        assert len(done) == 1, (done, computer.log.read_text(errors="replace")[-2000:])
+        return done[0]
+
+    data, folder = bytes(range(256)) * 4096, computer.projects / "bot-browsing/got"
+    got = fetch("report", "report.csv", 700000)
+    assert got["code"] == 0 and str(folder / "report.csv") in got["out"], got
+    assert (folder / "report.csv").read_bytes() == data[:700000]
+    # Tico takes no request this large, whatever the size it names.
+    large = fetch("large", "large.bin", 30_000_000)
+    assert large["code"] != 0 and "exceeds the size limit" in large["out"] + large["err"], large
+    # The browser is still of use.
+    empty = fetch("small", "small.bin", 1)
+    assert empty["code"] == 0 and (folder / "small.bin").read_bytes() == data[:1], empty
+    assert sorted(path.name for path in folder.iterdir()) == ["report.csv", "small.bin"]
 
 
 @case
@@ -1432,6 +1472,116 @@ def several_turns_of_one_bot(company):
     assert not (Path(main) / ".git/index.lock").exists()
 
 
+def aged(folder, days=2):
+    """This worktree as if nothing had touched it for some days."""
+    kept = Path((folder / ".git").read_text().strip().removeprefix("gitdir: "))
+    when = time.time() - days * 86400
+    for path in folder.iterdir():
+        os.utime(path, (when, when), follow_symlinks=False)
+    # The Rust runner's `git stash create` takes a file with a new time for a changed one, and its folder then stays.
+    git("update-index", "-q", "--refresh", cwd=folder)
+    for path in (kept / "index", kept / "logs/HEAD", folder):
+        os.utime(path, (when, when), follow_symlinks=False)
+
+
+@case
+def old_session_folders(company):
+    """A bot's worktree of a finished task goes when no turn's end takes it, as after a stop. One with work that is
+    nowhere else stays, and so does one that a turn uses. The hub is told how many there are and how large."""
+    hub, computer = company.hub, company.computer("folders").enrol().start()
+    other = company.computer("elsewhere").enrol().start()
+    computer.bot("folders", origin=company.root / "folders.git")
+    computer.bot("leaver", origin=company.root / "leaver.git")
+    computer.bot("crowd", origin=company.root / "crowd.git")
+    git("clone", "-q", str(company.root / "leaver.git"), str(other.projects / "bot-leaver"), cwd=other.projects)
+
+    def task(slug, name, step="true", **more):
+        steps = " ".join(f"{key}={quote(value, safe='')}" for key, value in dict(sh=step, **more).items())
+        made = hub.call("POST", "tasks", dict(title=f"Task {name}", owner="bot:" + slug, message=f"acme-do {name} {steps}"))
+        return made["task"]["id"]
+
+    def folder_of(name):
+        folder = Path(eventually(lambda: computer.journal("start", name), 120, f"task {name} never began")[0]["cwd"])
+        assert folder.parent.parent == computer.projects / "sessions", folder
+        return folder
+
+    def over(task):
+        eventually(lambda: hub.rows("SELECT 1 FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task), 120, "a task never ended")
+
+    def close(task):
+        hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
+
+    made = {name: task("folders", name, step) for name, step in (
+        ("sold", "true"), ("drafted", "echo draft > draft.txt"), ("open", "true"))}
+    made["left"] = task("leaver", "left")
+    for name in made.values():
+        over(name)
+    time.sleep(3)  # what follows a turn: its push and its look at the folder
+    # This turn pushes by itself, so it comes after the others. The Rust runner gives up on a push that meets another
+    # one, and the worktree then stays. For this runner tests/bot_folder.py lets two meet.
+    made["built"] = task("folders", "built", "echo node_modules > .gitignore && git add .gitignore && " + COMMIT.format(".gitignore")
+                         + " && git push -q && mkdir node_modules && echo x > node_modules/a.js")
+    over(made["built"])
+    time.sleep(3)
+    folders = {name: folder_of(name) for name in made}
+    assert computer.stop() == 0
+    assert all(folder.is_dir() for folder in folders.values()), folders
+    for name in ("sold", "drafted", "built"):
+        close(made[name])
+    move(hub, "leaver", other)
+    aged(folders["left"])
+    # More worktrees than a bot may keep. The one that was not used for longest holds a commit that is nowhere else.
+    known = hub.rows("SELECT id FROM bots WHERE slug='crowd'")[0]["id"]
+    main, crowd = computer.projects / "bot-crowd", computer.projects / f"sessions/bot-{known}"
+    for number in range(31):
+        git("worktree", "add", "-q", "-b", f"tico-session/crowd-{number}", str(crowd / f"crowd-{number}"), "origin/main", cwd=main)
+        if number == 0:
+            (crowd / "crowd-0/one.txt").write_text("one\n")
+            git("add", "-A", cwd=crowd / "crowd-0")
+            git("commit", "-q", "-m", "Only here", cwd=crowd / "crowd-0")
+        aged(crowd / f"crowd-{number}", 60 - number)
+    commit = tip(crowd / "crowd-0")
+
+    computer.start()
+
+    def gone(name):
+        return not (folders.get(name) or crowd / name).exists()
+    for name in ("sold", "built", "left", "crowd-0"):
+        eventually(lambda: gone(name), 240, lambda: f"the worktree {name} stays though nobody needs it: {crowd.parent}: "
+                   + ", ".join(sorted(str(path.relative_to(crowd.parent)) for path in crowd.parent.glob("*/*"))))
+    assert (folders["drafted"] / "draft.txt").read_text() == "draft\n" and folders["open"].is_dir(), folders
+    assert git_said(main, "for-each-ref", "--contains", commit), "the commit of a worktree that went is lost"
+    left = sorted(path.name for path in crowd.iterdir() if path.is_dir())
+    assert len(left) >= 29 and "crowd-30" in left, left
+    told = eventually(lambda: (json.loads(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"]
+                                          or "{}").get("session_worktrees") or {}).get("bots"), 120, "the hub was told of no worktree")
+    print("  told", json.dumps(told))
+    assert told[known]["count"] >= 29 and told[known]["bytes"] > 0, told
+
+    # Two turns are at work in their worktrees when their tasks end. The hub lets the turn of a task that is done go on,
+    # and stops the turn of one that is closed. Either way the worktree stays until its turn is over.
+    ended = {name: task("folders", name, hold=name) for name in ("busy", "cut")}
+    for name in ended:
+        folders[name] = folder_of(name)
+        eventually(lambda: computer.journal("hold", name), 120, "the turn never began")
+    hub.call("POST", f"tasks/{ended['busy']}/move", dict(to="done", why="The anvil is ready"))
+    close(ended["cut"])
+    close(made["open"])
+
+    def attempt(name):
+        return hub.rows("SELECT state, finished_at FROM attempts WHERE task_id=?", ended[name])[0]
+    eventually(lambda: gone("cut"), 240, "the worktree of the turn that was stopped stays")
+    assert computer.journal("stopped", "cut"), "a turn lost the folder it worked in before it had stopped"
+    assert attempt("cut")["finished_at"] and attempt("cut")["state"] == "interrupted", attempt("cut")
+    eventually(lambda: gone("open"), 240, "the worktree of the task that ended later stays")
+    assert not attempt("busy")["finished_at"] and folders["busy"].is_dir(), "a turn lost the folder it works in"
+    computer.release("busy")
+    over(ended["busy"])
+    assert attempt("busy")["state"] in GOOD, attempt("busy")
+    eventually(lambda: gone("busy"), 240, "the worktree of the turn that is over stays")
+    assert (folders["drafted"] / "draft.txt").exists()
+
+
 @case
 def a_person_asks_a_quiet_computer(company):
     """A sign-in and a credential import begin at once though the computer asks for neither while its stream is up.
@@ -1487,6 +1637,186 @@ def a_person_asks_a_quiet_computer(company):
     hub.start()
     sign_in(20)
     bring_in(20)
+
+
+# Looks at what is on order, and says each thing once. What it has said is in its state folder.
+STOCK = r'''import json, os, pathlib, sys, time
+state, home = pathlib.Path(os.environ["TICO_WATCHER_STATE"]), pathlib.Path(os.environ["HOME"])
+seen = (state / "seen").read_text().split() if (state / "seen").exists() else []
+wanted = (home / "stock.txt").read_text().split()
+with (home / "stock.log").open("a") as log:
+    log.write(json.dumps(dict(argv=sys.argv[1:], seen=seen, names=sorted(os.environ), cwd=os.getcwd(), at=time.time())) + "\n")
+print("used", os.environ["ACME_KEY"])
+for item in wanted:
+    if item not in seen:
+        print("tico-event " + json.dumps(dict(op="task", key=item, title="Order " + item, body="with " + os.environ["ACME_KEY"])))
+sys.stdout.flush()
+(state / "seen").write_text("\n".join(wanted))
+while (home / "hold").exists():
+    time.sleep(.1)
+'''
+WATCHERS = """display_name: Stock
+watchers:
+  - {name: stock, run: "software/stock.py low 'two words'", every: 1m, timeout: 2m}
+"""
+
+
+class Stock:
+    """A bot whose repository declares one watcher, with a key of the company."""
+
+    def __init__(self, company, label):
+        self.hub, self.computer = company.hub, company.computer(label).enrol().start()
+        self.home, self.folder = self.computer.home, self.computer.projects / f"bot-{label}"
+        self.seen = self.folder / ".state/stock/seen"
+        self.computer.bot(label)
+        key = self.hub.call("POST", "credentials", dict(name=f"Key of {label}", kind="api_key", env="ACME_KEY", secret=KEY))
+        self.hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:" + label))
+        (self.folder / "software").mkdir()
+        (self.folder / "software/stock.py").write_text(STOCK)
+
+    def want(self, *items):
+        (self.home / "stock.txt").write_text("\n".join(items))
+
+    def runs(self):
+        path = self.home / "stock.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def tasks(self, item):
+        return self.hub.rows("SELECT * FROM tasks WHERE title=?", "Order " + item)
+
+    def opened(self, item, seconds=150, why=None):
+        eventually(lambda: self.tasks(item), seconds, why or (lambda: f"no task for {item}: {self.runs()[-2:]} " +
+                                                             self.computer.log.read_text()[-1500:]))
+
+    def held_with(self, *items):
+        """A run that has said and written everything, and does not end."""
+        (self.home / "hold").touch()
+        self.want(*items)
+        eventually(lambda: self.seen.exists() and self.seen.read_text().split() == list(items), 100, "the watcher never ran")
+
+    def let_go(self):
+        (self.home / "hold").unlink()
+
+
+@case
+def watcher_tells_the_hub(company):
+    """A program of a bot runs on its schedule without a model and opens one task for each thing it finds, also when the
+    hub was away while it said so."""
+    stock = Stock(company, "stock")
+    hub, computer = stock.hub, stock.computer
+    stock.want("anvils")
+    (stock.folder / "bot.yaml").write_text(WATCHERS)
+    stock.opened("anvils")
+    run = stock.runs()[0]
+    assert run["argv"] == ["low", "two words"] and run["cwd"] == str(stock.folder.resolve()) and run["seen"] == [], run
+    names = set(run["names"])
+    assert {"TICO_WATCHER", "HUB_BOT", "HUB_API_URL", "HUB_WORKSPACE"} <= names and "HUB_TOKEN" not in names, names
+    row = hub.rows("SELECT * FROM watcher_runs WHERE name='stock' AND runner_id=?", computer.id)[0]
+    assert (row["exit_code"], row["timed_out"], row["every"], row["events"]) == (0, 0, 60, 1) and "used " in row["output"], row
+
+    stock.held_with("anvils", "ropes")
+    hub.kill()
+    stock.let_go()
+    eventually(lambda: "did not take its report" in computer.log.read_text(), 60, "nobody was told of the lost report")
+    assert stock.seen.read_text().split() == ["anvils"], stock.seen.read_text()
+    hub.start()
+    stock.opened("ropes")
+
+    # A person hears of a mistake, and nothing of that bot runs.
+    (stock.folder / "bot.yaml").write_text(WATCHERS.replace("1m", "5s"))
+    eventually(lambda: "watchers ignored: watcher stock: every is between 1m and 24h" in computer.log.read_text(), 60,
+               "nobody was told of the mistake")
+    before = len(stock.runs())
+    time.sleep(70)
+    runs = stock.runs()
+    assert len(runs) == before, runs[before:]
+    gaps = [later["at"] - sooner["at"] for sooner, later in zip(runs, runs[1:])]
+    print("  between two runs", ["%.1f s" % gap for gap in gaps])
+    assert min(gaps) > 55, gaps
+    assert len(stock.tasks("anvils")) == len(stock.tasks("ropes")) == 1
+    kept = json.dumps([stock.tasks("anvils"), stock.tasks("ropes"), hub.rows("SELECT * FROM watcher_runs")], default=str)
+    assert KEY not in kept and KEY not in computer.log.read_text(), "a secret left the computer"
+
+
+@case
+def watcher_cut_off_by_a_crash(company):
+    """The runner is killed while a watcher runs. The next run sees again what the hub never heard."""
+    stock = Stock(company, "crashstock")
+    stock.want("saws")
+    (stock.folder / "bot.yaml").write_text(WATCHERS)
+    stock.opened("saws")
+    stock.held_with("saws", "nails")
+    stock.computer.kill()
+    stock.let_go()
+    time.sleep(2)
+    stock.computer.start()
+    stock.opened("nails", why=FORGOTTEN)
+    assert len(stock.tasks("saws")) == len(stock.tasks("nails")) == 1
+
+
+@case
+def named_account_is_removed(company):
+    """An account beside the computer's own is taken off it from Tico: signed out, unlisted, and its folder deleted. An
+    account that another tool still uses stays for that tool, a folder that Tico did not make stays, and so does an
+    account whose logout did not take. The computer's own login is never removed."""
+    hub, computer = company.hub, company.computer("accounts").enrol()
+    (computer.root / "own-login").touch()
+    del computer.env["OPENAI_API_KEY"]
+    for name in ("own", "team", "shared", "stuck", "elsewhere"):
+        done = computer.command("profile", "add", name)
+        assert done.returncode == 0, done.stdout + done.stderr
+    kept, folders = computer.settings(), computer.config.parent / "profiles"
+    outside = computer.root / "elsewhere"
+    (folders / "elsewhere").rename(outside)
+    kept["profiles"]["elsewhere"]["dir"] = str(outside)
+    kept["bot_profiles"] = dict(old="team", other="stuck")
+    computer.config.write_text(json.dumps(kept))
+    places = {name: Path(entry["dir"]) for name, entry in kept["profiles"].items()}
+    login = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in places.values():
+        (place / "codex/auth.json").write_text(login)
+    (places["team"] / "codex/sessions").mkdir()
+    (places["team"] / "codex/sessions/link").symlink_to(places["own"])
+    claude = places["shared"] / "claude/.claude/.credentials.json"
+    claude.write_text("{}")
+    computer.start()
+
+    def known():
+        rows = hub.rows("SELECT profile, runtimes FROM computer_profiles WHERE runner_id=?", computer.id)
+        return {row["profile"]: json.loads(row["runtimes"]) for row in rows}
+
+    def remove(name):
+        made = hub.call("POST", f"computers/{computer.id}/removals", dict(runtime="codex", profile=name))["id"]
+        path = f"computers/{computer.id}/logins/{made}"
+        return eventually(lambda: (row := hub.call("GET", path))["state"] in ("done", "failed", "expired") and row, 60,
+                          lambda: "the removal never ended: " + json.dumps(hub.call("GET", path)))
+
+    eventually(lambda: set(known()) == set(places), 60, lambda: f"the hub knows {known()}")
+    assert known()["team"]["codex"]["signed_in"] is True, known()
+    row = remove("team")
+    assert row["state"] == "done" and row["message"] == "Removed team", row
+    assert not places["team"].exists() and (places["own"] / "codex/auth.json").read_text() == login
+    now = computer.settings()
+    assert set(now["profiles"]) == set(places) - {"team"} and now["bot_profiles"] == dict(other="stuck"), now
+    assert now["default_profile"] == "own" and now["runner_id"] == computer.id and now["claim_work"] is True, now
+    assert computer.config.stat().st_mode & 0o777 == 0o600
+    eventually(lambda: "team" not in known(), 60, "the hub still lists the removed account")
+    row = remove("shared")
+    assert row["state"] == "done" and "stays on this computer for" in row["message"], row
+    assert claude.read_text() == "{}" and not (places["shared"] / "codex/auth.json").exists()
+    # Its tool cannot delete the login, so nothing else may go either.
+    (places["stuck"] / "codex").chmod(0o500)
+    row = remove("stuck")
+    (places["stuck"] / "codex").chmod(0o700)
+    assert row["state"] == "failed" and "still signed in" in row["message"], row
+    assert (places["stuck"] / "codex/auth.json").read_text() == login
+    row = remove("elsewhere")
+    assert row["state"] == "done" and (outside / "codex").is_dir() and not (outside / "codex/auth.json").exists(), row
+    row = remove("own")
+    assert row["state"] == "failed" and "own login" in row["message"], row
+    assert (places["own"] / "codex/auth.json").read_text() == login
+    assert set(computer.settings()["profiles"]) == {"own", "shared", "stuck"}
+    one_answer(hub, computer.bot("accounts").do("after"), "after")
 
 
 def handed_over(company):
@@ -1545,6 +1875,88 @@ def handed_over_after_a_kill(company):
     print("  runs", [(run["state"], run["outcome"], run["result"]) for run in runs])
     assert len(good) == 1 and len(replies(hub, message, "cut")) == 1, runs
     one_answer(hub, bot.do("after"), "after", seconds=120)
+
+
+def give_key(hub, computer, key):
+    """A key kept for this computer alone, as the ones that Tico's Computers page made. That page makes no more of them,
+    so its rows are put together here. Replacing and removing one is the hub's own work. Returns the provider's id."""
+    made = hub.call("POST", "credentials", dict(name=f"Key of {computer.label}", kind="api_key", env="ACME_KEY", secret=key))["id"]
+    hub.change("UPDATE credentials SET env='OPENAI_API_KEY', source=? WHERE id=?", "computer:" + computer.id, made)
+    sub, now = hashlib.sha256(made.encode()).hexdigest()[:32], hub.rows("SELECT created_at FROM credentials WHERE id=?", made)[0]["created_at"]
+    hub.change("INSERT INTO model_subscriptions(id,name,kind,sealed,added_by,created_at,updated_at,credential_at,credential_id) "
+               "VALUES(?,'OpenAI','openai_key','','human:ana',?,?,?,?)", sub, now, now, now, made)
+    hub.change("INSERT INTO computer_subscriptions(runner_id,runtime,subscription_id,set_by,updated_at) "
+               "VALUES(?,'codex',?,'human:ana',?)", computer.id, sub, now)
+    return sub
+
+
+@case
+def computer_key_signs_codex_in(company):
+    """The key that Tico keeps for a computer is the login of its Codex: added, replaced and removed. The computer is off
+    when it changes, because a runner asks only every ten minutes. A ChatGPT login is the operator's own and stays."""
+    hub, first, second = company.hub, "sk-acme-first-0123456789", "sk-acme-second-0123456789"
+    computer, chat = company.computer("keyed").enrol(), company.computer("chatgpt").enrol()
+    own = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in (computer, chat):
+        (place.root / "own-login").touch()
+        del place.env["OPENAI_API_KEY"]
+        (place.home / ".codex").mkdir()
+    (chat.home / ".codex/auth.json").write_text(own)
+    bot = computer.bot("keyed")
+    keys, others = give_key(hub, computer, first), give_key(hub, chat, first)
+
+    def logins(place):
+        return [row["key"] for row in place.journal("login")]
+
+    def report(place):
+        found = json.loads(hub.rows("SELECT readiness FROM runners_with_state WHERE id=?", place.id)[0]["readiness"] or "{}")
+        return ((found.get("runtimes") or {}).get("codex") or {}).get("authenticated")
+
+    def until(place, made, said):
+        eventually(lambda: logins(place) == made and report(place) == said, 60, lambda: f"{logins(place)} {report(place)}")
+
+    def handed(place):
+        """The hub gave this computer its key."""
+        return hub.rows("SELECT 1 FROM credential_uses u JOIN credentials c ON c.id=u.credential_id WHERE c.source=?", "computer:" + place.id)
+
+    computer.start()
+    until(computer, [first], "ready")
+    one_answer(hub, bot.do("keyed"), "keyed")
+    # The same key again is no reason for another login.
+    computer.stop()
+    computer.start()
+    time.sleep(10)
+    until(computer, [first], "ready")
+    computer.stop()
+    hub.call("POST", "model-subscriptions/" + keys, dict(secret=second, confirm=True))
+    computer.start()
+    until(computer, [first, second], "ready")
+    computer.stop()
+    hub.call("DELETE", f"model-subscriptions/{keys}?confirm=1")
+    computer.start()
+    until(computer, [first, second, ""], "missing")
+    # It is cleared once. The operator may sign in again by hand.
+    computer.stop()
+    (computer.home / ".codex/auth.json").write_text(json.dumps(dict(auth_mode="apikey", OPENAI_API_KEY="sk-acme-by-hand")))
+    computer.start()
+    eventually(lambda: report(computer) == "ready", 60, "the login made by hand was not seen")
+    time.sleep(5)
+    assert logins(computer) == [first, second, ""], logins(computer)
+    computer.stop()
+    chat.start()
+    # The Rust runner does not even ask for the key while such a login is there.
+    eventually(lambda: (company.reference or handed(chat)) and report(chat) == "ready", 60, "the computer was never given its key")
+    time.sleep(5)
+    chat.stop()
+    hub.call("DELETE", f"model-subscriptions/{others}?confirm=1")
+    chat.start()
+    time.sleep(15)
+    assert report(chat) == "ready"
+    chat.stop()
+    assert logins(chat) == [] and (chat.home / ".codex/auth.json").read_text() == own
+    # A key is in no log.
+    for place in (computer, chat):
+        assert not any(key in place.log.read_text(errors="replace") for key in (first, second))
 
 
 class Company:

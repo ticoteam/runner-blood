@@ -3,6 +3,7 @@ from collections import defaultdict, deque
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -15,6 +16,7 @@ import time
 PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
 KIND = "mac" if PLATFORM == "darwin" else PLATFORM
 RUNNER = Path(sys.argv[1]).resolve()
+VERSION = os.environ.get("BUILT_VERSION", "0.5.4")  # the release this runner was built as
 FAKE = Path(__file__).with_name("fake-provider")
 
 
@@ -125,7 +127,7 @@ class Hub(ThreadingHTTPServer):
             assert data == {"bot": "other", "expected_generation": 5}
             return 200, {}
         if path == "runners/heartbeat":
-            assert data["version"] == "0.5.4" and data["platform"] == PLATFORM
+            assert data["version"] == VERSION and data["platform"] == PLATFORM
             self.heartbeat += 1
             return 200, {"turns_at_once": 3}
         if path == "jobs/claim":

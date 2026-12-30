@@ -35,8 +35,8 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     let missing: Vec<str> = [
         // No provider starts through another exit here.
         "model_exit_v1", "model_exit_claude_v1", "model_exit_codex_v1", "browser_exit_v1",
-        // Antigravity plans share one file, and a sign-in is never removed.
-        "antigravity_plan_v1", "model_remove_v1",
+        // Antigravity plans share one file.
+        "antigravity_plan_v1",
         // Jobs run as this runner's own user, and none may use Docker.
         "compute_jobs_v2",
         // Prepared checkouts run in fixtures only.
@@ -51,7 +51,7 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         // No bot's folder is brought up to date for a push until then.
         missing.push("push_hints_v1")
         // Accounts are left alone until the registration takes work.
-        for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
+        for name in ["model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
             "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
             missing.push(name.clone())
         }
@@ -190,11 +190,11 @@ test "a real computer offers only what it can do" {
         "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1", "renew_hints_v1"]
     assert offered("{}") == base
     let working = offered(r#"{"claim_work":true}"#)
-    for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
+    for name in ["model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
         "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1"] {
         assert working.contains(name)
     }
-    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 11 && !working.contains("antigravity_acp_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 12 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     // Each task of one bot has a worktree, so they run side by side.
     assert offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
