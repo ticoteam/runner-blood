@@ -66,8 +66,8 @@ Expect about an hour: about 13 minutes to build, then about 43 for the use cases
 for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
 first two were measured in the small run, which does the same work there. The others
 are worked out from it. The rush runs after `tico` on the same six machines and takes
-about 7 minutes there, so that job stays shorter than the use cases and the whole run
-should take no longer.
+about 10 minutes there, three of them a wait for the hub (below), so that job takes
+about as long as the use cases and the whole run should take little longer.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
@@ -151,9 +151,10 @@ once and in order, no piece twice on a person's stream, one run for each message
 request about a turn refused, and one commit for each turn with its own file alone,
 in the agent's checkout and at its remote.
 
-A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52654837865) of
-this case alone, on one machine with every build, passed all checks. All twenty turns
-ran at once, the hub's processors were 24 to 33 % busy and the runner's 33 to 41 %.
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52663774230) of
+`tico` and then this case, on one machine with every build, passed all checks. All
+twenty turns ran at once, the hub's processors were 18 to 20 % busy and the runner's
+28 to 34 %.
 
 What to know before reading it:
 
@@ -163,10 +164,16 @@ What to know before reading it:
   case then measures the hub.
 - A runner that keeps fewer than twenty providers starts the others again in
   `rush-warm`. The row "providers started" shows it, and is 0 where all were kept.
-- The hub sometimes has work of its own. In that run it used 12 s of processor time in
-  one rush and about 7 in every other, and 19 of 20 requests took up to 151 ms there and
-  not 20 to 31. It was the last build's turn, five minutes after the hub had started.
-  Each build comes last on another machine, so look at the hub's rows beside a surprise.
+- The hub has a job of its own that is no build's doing. Five minutes after its start,
+  and then every hour, it renews its database's statistics (`planner_stats.py` in Tico).
+  That takes about 5 s of processor time, and requests wait meanwhile. In the first
+  small runs it always fell on the last build, whichever that was: 19 of 20 requests
+  took up to 138 to 151 ms there and not 20 to 38. The rushes now begin when the hub is
+  330 s old, and there it took 12 to 18 ms for every build. Each row's `hub` says in `statistics` when the job ran, in seconds from the
+  first message, and has the hub's work by request and by second.
+- A runner renews its hold on a turn by a clock of its own, so a renewal may reach the
+  hub just after the end of the turn and be refused. That is listed and breaks no check.
+  Any other refused request about a turn does.
 - The stand-in does not know some addresses that Codex asks beside the model, for
   plugins, settings and usage, and answers 404. Codex works on, with a few more requests.
 - Processor time is divided between runner and providers by samples 100 ms apart, so
