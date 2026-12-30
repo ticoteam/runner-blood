@@ -36,8 +36,9 @@ from tico import now  # noqa: E402
 from tico_table import rank  # noqa: E402
 
 AGENTS = 20
-# Turns at once, set for every computer so that no runner's own sizing decides. More than the rush needs, because the
-# agent that shows that the runner is up has a provider too.
+# Turns at once, set for every computer so that no runner's own sizing decides: at the hub, which gives out the work, and
+# in the runner's own settings, by which it keeps idle providers. More than the rush needs, because the agent that
+# shows that the runner is up has a provider too.
 PLACES = 24
 PATIENCE = 180
 MS = 1e6
@@ -290,6 +291,7 @@ def main():
             (home / "auth.json").chmod(0o600)
             bots = [agent_with_files(real_hub, computer, f"{build['label']}-{number}") for number in range(AGENTS + 1)]
             company.hub.call("POST", f"computers/{computer.id}/turns-at-once", dict(turns_at_once=PLACES))
+            computer.config.write_text(json.dumps(computer.settings() | dict(capacity=PLACES, capacity_auto=True)))
             computer.start()
             agents = [Agent(models, relay, computer, bot, f"{letter}o{number}x", "far") for number, bot in enumerate(bots)]
             try:

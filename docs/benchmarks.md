@@ -131,7 +131,9 @@ so its start and its memory count. It really runs the commands. Only the model b
 certificate and a ChatGPT sign-in made up for the test. It runs on the hub's processors, as a real
 model runs elsewhere.
 
-Each runner is told to run 24 turns at once, so its own sizing plays no part.
+Each runner is told to run 24 turns at once, by the hub and in its own settings, so
+its own sizing plays no part. By themselves both runners would take ten turns on two
+processors, and keep ten idle providers.
 
 | Row | What it is |
 | --- | --- |
@@ -154,7 +156,7 @@ What to know before reading it:
 - If the hub's processors are more than 80 % busy the front page says so, because the
   case then measures the hub.
 - A runner that keeps fewer than twenty providers starts the others again in
-  `rush-warm`. The row "providers started" shows it.
+  `rush-warm`. The row "providers started" shows it, and is 0 where all were kept.
 - Processor time is divided between runner and providers by samples 100 ms apart, so
   what a provider used in its last moment may count for the runner. The sum of the
   two is exact.
