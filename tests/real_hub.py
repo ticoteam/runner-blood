@@ -1446,11 +1446,17 @@ def a_person_asks_a_quiet_computer(company):
     def bring_in(limit):
         asked = time.time()
         made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
+        # The hub writes the hint for an import but wakes no stream for it: its five-second look finds the hint, or the
+        # next write that does wake this computer's stream takes it along. A sign-in is such a write, so what is
+        # measured here is the runner and not where in those five seconds the import fell.
+        path = f"computers/{computer.id}/logins"
+        login = hub.call("POST", path, dict(runtime="codex"))["id"]
         done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
                           "the import never ended")
         took = time.time() - asked
         print("  the import took %.2f s" % took, done["state"], done["message"])
         assert done["state"] == "done" and (company.reference or took < limit), (done, took)
+        eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
 
     # Past the first round of questions after a connection, only a hint is this quick.
     time.sleep(45)
