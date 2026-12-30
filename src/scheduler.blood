@@ -642,6 +642,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer checkup_stop(mut checkup)
     let trees = open_worktree_desk(config, checkup.base, live)
     defer worktree_desk_shut(mut trees)
+    let repositories = open_repository_desk(config, checkup.base, live)
+    defer repository_desk_shut(mut repositories)
     let clones = CheckoutDesk {}
     defer clones_stop(mut clones)
     // A registration can only make this shorter, which costs fetches and no work.
@@ -723,7 +725,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
             if feed.wake.contains("config") { browsers.asks.wake = true }
-            if feed.wake.contains("sync") { checkup.asks.wake = true }
+            if feed.wake.contains("sync") { checkup.asks.wake = true; repositories.wanted = true }
             feed_taken(mut feed, at / 1000)
             feed.bots.clear()
             feed.renew_bots.clear()
@@ -770,6 +772,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
             if worktree_desk_tick(mut trees, active, open, chores.level == "low", at / 1000) { beat_at = 0 }
+            if repository_desk_tick(mut repositories, open, at / 1000) { beat_at = 0 }
             if fetch_tick(mut fetches, mut desk, pool.tools.socket, stop_at == 0, at / 1000) { idle_since = at }
         }
         if stop_at == 0 {
@@ -933,6 +936,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if live { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"), host_env("TICO_FIXTURE_RELEASE"))) }
                 reports.push(restart_field(restart))
                 reports.push(trees.reports.clone())
+                reports.push(repositories.reports.clone())
                 let kept = kept_working(pool)
                 if !kept.is_empty() { reports.push(",\"kept_sessions\":${std.json.encode(kept)}") }
                 round.readiness = ready
