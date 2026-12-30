@@ -151,7 +151,7 @@ class World:
         self.github.socket = context.wrap_socket(self.github.socket, server_side=True)
         proxy = serve(Proxy, behind=self.github.server_port)
         self.hub = serve(API, listed=[], lends=None, beats=[], bots=[])
-        self.env = dict(HOME=str(root / "home"), PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="tester", LOGNAME="tester",
+        self.env = dict(HOME=str(root / "home"), PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9",
                         HTTPS_PROXY=f"http://127.0.0.1:{proxy.server_port}", https_proxy=f"http://127.0.0.1:{proxy.server_port}",
                         GIT_SSL_CAINFO=str(root / "tls.pem"))
         self.url = f"http://127.0.0.1:{self.hub.server_port}"

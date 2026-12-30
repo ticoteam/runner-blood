@@ -1587,6 +1587,29 @@ int64_t dev_environment(uint8_t *out, size_t cap) {
     return (int64_t)used;
 }
 
+/* What the run loop said since it last looked, one line each. A burst that does
+ * not fit keeps its first lines, which name the cause. */
+static struct { size_t used; uint8_t text[65536]; } notes;
+
+void dev_note_line(const uint8_t *text, size_t n) {
+    if (n > 4096) n = 4096;
+    if (!n || n + 1 > sizeof notes.text - notes.used) return;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = text[i];
+        notes.text[notes.used++] = c < 32 || c == 127 ? ' ' : c;
+    }
+    notes.text[notes.used++] = '\n';
+}
+
+uint64_t dev_noted_size(void) { return notes.used; }
+
+uint64_t dev_noted(uint8_t *out, size_t cap) {
+    size_t n = notes.used < cap ? notes.used : cap;
+    memcpy(out, notes.text, n);
+    notes.used = 0;
+    return n;
+}
+
 /* What this process's own input holds now: its size, 0 for nothing yet, or -1
  * once whoever held the other end is gone. */
 int32_t dev_heard(uint8_t *out, size_t cap) {

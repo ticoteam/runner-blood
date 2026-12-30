@@ -378,7 +378,7 @@ def authority(root):
 
 
 def environment(root, **extra):
-    return dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", LANG="C.UTF-8",
+    return dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9", LANG="C.UTF-8",
                 GH_TOKEN="operator-gh-token", **extra)
 
 

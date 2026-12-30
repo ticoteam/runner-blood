@@ -1,0 +1,199 @@
+// The runner's own last lines that say something went wrong, for the hub's
+// Check health. Only this process's own words are kept, never what a program or
+// an agent printed. Secrets, folders, addresses and commit titles are hidden
+// before a line is stored, and one that still looks like a key is dropped.
+namespace runner
+
+priv const ERROR_LINES: u64 = 50
+priv const ERROR_BYTES: u64 = 300
+priv const ERROR_MASKS: u64 = 256
+priv const ERROR_LEARN: u64 = 250
+
+// Everything the run loop says also goes into a small buffer of this process.
+layer KeptLines: std.sys.Stdio needs { std.sys.Stdio, Local } {
+    fn eprintln(text: str) {
+        Local.note_line(text)
+        std.sys.Stdio.eprintln(text)
+    }
+    ..
+}
+
+priv struct ErrorLog {
+    on: bool = false
+    lines: Vec<str> = []
+    masks: Vec<str> = []
+    forms: Vec<str> = []
+    learn_at: u64 = 0
+    // Whether the event stream was there at the last look, and since when not.
+    streaming: bool = false
+    lost_at: u64 = 0
+    // The hub refuses this computer's heartbeat, which was said.
+    forbidden: bool = false
+}
+
+priv fn open_error_log(token: str, live: bool) -> ErrorLog {
+    let log = ErrorLog { on: live }
+    if live { errors_learn(mut log, [token.clone()]) }
+    log
+}
+
+priv fn errors_learn(mut log: ErrorLog, masks: Vec<str>) {
+    let more = false
+    for mask in masks {
+        if mask.len() < VEIL_BYTES || log.masks.contains(mask) { continue }
+        log.masks.push(mask.clone())
+        more = true
+    }
+    if !more { return }
+    // The first is the registration's own token. The oldest of the rest go.
+    while log.masks.len() > ERROR_MASKS { let _ = log.masks.try_remove(1) }
+    log.forms = veil_forms(log.masks)
+}
+
+// The lead of the runner's own lines, or nothing for anybody else's.
+priv fn own_lead(line: str) -> str {
+    for lead in ["Tico runner: ", "tico-runner: ", "Tico side jobs: ", "Antigravity plan usage: "] { if line.starts_with(lead) { return lead.clone() } }
+    ""
+}
+
+priv fn tells_trouble(line: str) -> bool {
+    let text = std.text.ascii_lower_str(line)
+    for word in ["error", "fail", "unavailable", "refused", "rejected", "interrupted", "cannot", "could not", "not updating", "exception", "limit",
+        "event stream lost", "event stream back"] { if text.contains(word) { return true } }
+    false
+}
+
+// A word with a folder, an address or an email in it, without them. A name
+// such as owner/repo stays, because the hub needs it to say what failed.
+priv fn plain_word(word: str) -> str {
+    if word.contains("://") { return "[url]" }
+    if word.contains("@") { return "[email]" }
+    let bytes: [u8] = word
+    for i in 0..bytes.len() {
+        if bytes[i] != '/' && bytes[i] != 92 { continue }
+        if i > 0 && bytes[i] == '/' && (std.text.is_ascii_alnum(bytes[i-1]) || bytes[i-1] == '_' || bytes[i-1] == '-') { continue }
+        let end = bytes.len()
+        while end > i + 1 && (bytes[end-1] == ')' || bytes[end-1] == ':' || bytes[end-1] == ',' || bytes[end-1] == ';' || bytes[end-1] == '.' ||
+            bytes[end-1] == 39 || bytes[end-1] == 34) { end -= 1 }
+        if end - i < 2 { continue }
+        return "${word[0..i]}[path]${word[end..word.len()]}"
+    }
+    word.clone()
+}
+
+// What may be kept of one line, or nothing.
+priv fn trouble_line(raw: str, forms: Vec<str>) -> str {
+    if own_lead(raw).is_empty() || !tells_trouble(raw) { return "" }
+    let line = signed_token_mask(capture_text(raw, forms))
+    // Git names the commit it stopped at with that commit's title.
+    let (before, after) = cut_at(line, "could not apply ")
+    if !after.is_empty() {
+        let (commit, _) = cut_at(after, " ")
+        line = "${before}could not apply $commit"
+    }
+    let words: Vec<str> = []
+    let path = false
+    for word in line.split(" ") {
+        let shown = plain_word(word)
+        // The rest of a folder whose name has a space in it.
+        if path && shown == word && word.contains("/") { continue }
+        path = shown.contains("[path]")
+        words.push(shown)
+    }
+    let shown = std.text.join(words, " ")
+    if looks_secret(shown, forms) { return "" }
+    short_line(shown, ERROR_BYTES - 21)
+}
+
+priv fn errors_keep(mut log: ErrorLog, raw: str, now_s: u64) {
+    let shown = trouble_line(raw, log.forms)
+    if shown.is_empty() { return }
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: now_s.to_i64() * 1000000000 })
+    log.lines.push("$at $shown")
+    while log.lines.len() > ERROR_LINES { let _ = log.lines.try_remove(0) }
+}
+
+// The hub counts these two lines to find a computer that keeps losing it.
+priv fn stream_said(mut log: ErrorLog, streaming: bool, now: u64) needs { std.sys.Stdio } {
+    if streaming == log.streaming { return }
+    log.streaming = streaming
+    if !streaming {
+        log.lost_at = now
+        std.sys.Stdio.eprintln("Tico runner: event stream lost; polling until it is back")
+    } else if log.lost_at != 0 { std.sys.Stdio.eprintln("Tico runner: event stream back after ${(now - log.lost_at) / 1000} s; polling stops") }
+}
+
+priv fn heartbeat_said(mut log: ErrorLog, status: u64) needs { std.sys.Stdio } {
+    if status == 403 && !log.forbidden { std.sys.Stdio.eprintln("Tico runner: the hub refused the heartbeat with status 403") }
+    if status != 0 { log.forbidden = status == 403 }
+}
+
+priv fn errors_tick(mut log: ErrorLog, active: Vec<Turn>, streaming: bool, now: u64) needs { Local, std.sys.Clock, std.sys.Stdio } {
+    if !log.on { return }
+    stream_said(mut log, streaming, now)
+    let waiting = Local.noted_size()
+    if waiting == 0 && now < log.learn_at { return }
+    log.learn_at = now + ERROR_LEARN
+    for t in active { errors_learn(mut log, t.real.masks) }
+    if waiting == 0 { return }
+    let room = std.bytes.Bytes.zeroed(waiting)
+    let size = Local.noted(mut room.slice_mut(0, waiting))
+    let text = errors_text(room.view_of()[0..size])
+    let at = wall_s()
+    for line in text.split("\n") { errors_keep(mut log, line, at) }
+}
+
+priv fn errors_readiness(log: ErrorLog, ready: std.json.Value) -> std.json.Value {
+    if log.lines.is_empty() { return ready.clone() }
+    command_row(ready, "recent_errors", json(std.json.encode(log.lines)))
+}
+
+test "a kept line holds no secret, folder, address or commit title" {
+    let log = open_error_log("registration-secret", true)
+    errors_learn(mut log, ["turn secret/9", "short"])
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let said: Vec<str> = [
+        "Tico runner: could not use registration-secret or turn secret/9 in /Users/quinn/My Work/plan.md: permission denied",
+        "Tico runner: failed to reach https://user:pass@host.example/x for quinn@example.com, Bearer abcdefgh12345678",
+        "Tico runner: rebase failed: could not apply 12ab34c... Salary table for quinn",
+        "Tico runner: an error with ghp_$letters",
+        "Tico runner: demo runs in the bot's checkout (/srv/demo): permission denied, which is an error",
+        "Tico runner: demo: Cannot fetch acme/web onto this computer: no access",
+    ]
+    for line in said { errors_keep(mut log, line, 1800000000) }
+    let all = std.text.join(log.lines, "\n")
+    assert log.lines.len() == 5
+    for word in ["registration-secret", "turn secret/9", "quinn", "My Work", "Work/", "plan.md", "host.example", "abcdefgh1", "Salary", "ghp_", "srv"] { assert !all.contains(word) }
+    assert log.lines[0].starts_with("2027-01-15T08:00:00Z Tico runner: could not use [redacted] or [redacted] in [path]")
+    assert all.contains("could not apply 12ab34c...") && all.contains("runs in the bot's checkout ([path]): permission denied")
+    assert all.contains("Cannot fetch acme/web onto this computer")
+}
+
+test "only the runner's own trouble is kept, at most fifty short lines of it" {
+    let log = open_error_log("registration-secret", true)
+    errors_keep(mut log, "error: an agent's program failed", 5)
+    errors_keep(mut log, "Tico runner: connected", 5)
+    assert log.lines.is_empty() && field(errors_readiness(log, json("{}")), "recent_errors").is_null()
+    for i in 0..60 { errors_keep(mut log, "Tico runner: failed $i", 5) }
+    assert log.lines.len() == ERROR_LINES && log.lines[0].ends_with("failed 10") && field(errors_readiness(log, json("{}")), "recent_errors").len() == 50
+    let long = "é"
+    for _ in 0..9 { long = "$long$long" }
+    errors_keep(mut log, "Tico runner: failed $long", 5)
+    assert log.lines[49].len() <= ERROR_BYTES && log.lines[49].len() > 290
+}
+
+test "what the run loop says is buffered and comes back once" {
+    provide { Local, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let log = open_error_log("registration-secret", true)
+        provide { KeptLines } {
+            stream_said(mut log, true, 1000)
+            stream_said(mut log, false, 2000)
+            stream_said(mut log, true, 9500)
+            heartbeat_said(mut log, 403)
+            heartbeat_said(mut log, 403)
+        }
+        errors_tick(mut log, [], true, 10000)
+        assert log.lines.len() == 3 && log.lines[0].contains("event stream lost") && log.lines[1].contains("event stream back after 7 s")
+        assert log.lines[2].contains("heartbeat with status 403") && Local.noted_size() == 0
+    }
+}

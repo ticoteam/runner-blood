@@ -251,7 +251,9 @@ class Bench:
 
     def environment(self, **extra):
         env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
-                   SHELL="/bin/bash", LANG="C.UTF-8" if LINUX else "en_US.UTF-8")
+                   SHELL="/bin/bash", LANG="C.UTF-8" if LINUX else "en_US.UTF-8",
+                   # No test token leaves this computer, not even to be refused.
+                   TICO_FIXTURE_GITHUB="http://127.0.0.1:9")
         if self.tico:
             env.update(TICO_ROOT=str(self.tico), TICO_RUNNER_PYTHON="/usr/bin/python3")
         return {**env, **extra}

@@ -228,7 +228,7 @@ class Bench:
     # The runner.
 
     def start(self):
-        env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
+        env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9",
                    SHELL="/bin/bash", LANG="C.UTF-8", SSL_CERT_FILE=str(self.vendors.ca))
         if self.options.tico:
             env.update(TICO_ROOT=str(self.options.tico), TICO_RUNNER_PYTHON="/usr/bin/python3")
