@@ -125,7 +125,8 @@ class Computer:
 
     def journal(self, what=None, name=None):
         path = self.root / "journal"
-        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        # The last line may be half written.
+        lines = [json.loads(line) for line in path.read_text().split("\n")[:-1]] if path.exists() else []
         return [row for row in lines if (what is None or row["what"] == what) and (name is None or row.get("name") == name)]
 
     def release(self, word):
