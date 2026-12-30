@@ -1663,6 +1663,88 @@ def handed_over_after_a_kill(company):
     one_answer(hub, bot.do("after"), "after", seconds=120)
 
 
+def give_key(hub, computer, key):
+    """A key kept for this computer alone, as the ones that Tico's Computers page made. That page makes no more of them,
+    so its rows are put together here. Replacing and removing one is the hub's own work. Returns the provider's id."""
+    made = hub.call("POST", "credentials", dict(name=f"Key of {computer.label}", kind="api_key", env="ACME_KEY", secret=key))["id"]
+    hub.change("UPDATE credentials SET env='OPENAI_API_KEY', source=? WHERE id=?", "computer:" + computer.id, made)
+    sub, now = hashlib.sha256(made.encode()).hexdigest()[:32], hub.rows("SELECT created_at FROM credentials WHERE id=?", made)[0]["created_at"]
+    hub.change("INSERT INTO model_subscriptions(id,name,kind,sealed,added_by,created_at,updated_at,credential_at,credential_id) "
+               "VALUES(?,'OpenAI','openai_key','','human:ana',?,?,?,?)", sub, now, now, now, made)
+    hub.change("INSERT INTO computer_subscriptions(runner_id,runtime,subscription_id,set_by,updated_at) "
+               "VALUES(?,'codex',?,'human:ana',?)", computer.id, sub, now)
+    return sub
+
+
+@case
+def computer_key_signs_codex_in(company):
+    """The key that Tico keeps for a computer is the login of its Codex: added, replaced and removed. The computer is off
+    when it changes, because a runner asks only every ten minutes. A ChatGPT login is the operator's own and stays."""
+    hub, first, second = company.hub, "sk-acme-first-0123456789", "sk-acme-second-0123456789"
+    computer, chat = company.computer("keyed").enrol(), company.computer("chatgpt").enrol()
+    own = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in (computer, chat):
+        (place.root / "own-login").touch()
+        del place.env["OPENAI_API_KEY"]
+        (place.home / ".codex").mkdir()
+    (chat.home / ".codex/auth.json").write_text(own)
+    bot = computer.bot("keyed")
+    keys, others = give_key(hub, computer, first), give_key(hub, chat, first)
+
+    def logins(place):
+        return [row["key"] for row in place.journal("login")]
+
+    def report(place):
+        found = json.loads(hub.rows("SELECT readiness FROM runners_with_state WHERE id=?", place.id)[0]["readiness"] or "{}")
+        return ((found.get("runtimes") or {}).get("codex") or {}).get("authenticated")
+
+    def until(place, made, said):
+        eventually(lambda: logins(place) == made and report(place) == said, 60, lambda: f"{logins(place)} {report(place)}")
+
+    def handed(place):
+        """The hub gave this computer its key."""
+        return hub.rows("SELECT 1 FROM credential_uses u JOIN credentials c ON c.id=u.credential_id WHERE c.source=?", "computer:" + place.id)
+
+    computer.start()
+    until(computer, [first], "ready")
+    one_answer(hub, bot.do("keyed"), "keyed")
+    # The same key again is no reason for another login.
+    computer.stop()
+    computer.start()
+    time.sleep(10)
+    until(computer, [first], "ready")
+    computer.stop()
+    hub.call("POST", "model-subscriptions/" + keys, dict(secret=second, confirm=True))
+    computer.start()
+    until(computer, [first, second], "ready")
+    computer.stop()
+    hub.call("DELETE", f"model-subscriptions/{keys}?confirm=1")
+    computer.start()
+    until(computer, [first, second, ""], "missing")
+    # It is cleared once. The operator may sign in again by hand.
+    computer.stop()
+    (computer.home / ".codex/auth.json").write_text(json.dumps(dict(auth_mode="apikey", OPENAI_API_KEY="sk-acme-by-hand")))
+    computer.start()
+    eventually(lambda: report(computer) == "ready", 60, "the login made by hand was not seen")
+    time.sleep(5)
+    assert logins(computer) == [first, second, ""], logins(computer)
+    computer.stop()
+    chat.start()
+    # The Rust runner does not even ask for the key while such a login is there.
+    eventually(lambda: (company.reference or handed(chat)) and report(chat) == "ready", 60, "the computer was never given its key")
+    time.sleep(5)
+    chat.stop()
+    hub.call("DELETE", f"model-subscriptions/{others}?confirm=1")
+    chat.start()
+    time.sleep(15)
+    assert report(chat) == "ready"
+    chat.stop()
+    assert logins(chat) == [] and (chat.home / ".codex/auth.json").read_text() == own
+    # A key is in no log.
+    for place in (computer, chat):
+        assert not any(key in place.log.read_text(errors="replace") for key in (first, second))
+
+
 class Company:
     def __init__(self, root, runner, other, reference):
         self.root, self.runner, self.other, self.reference = Path(root), runner, other, reference
