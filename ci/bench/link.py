@@ -22,6 +22,7 @@ import time
 SPACE, OUTSIDE, INSIDE = "bench", "bench-hub", "bench-run"
 HERE, THERE, NAME = "10.203.0.1", "10.203.0.2", "hub"  # a runner takes plain HTTP only from loopback or a one-word name
 PORT, ECHO = 8400, 8401
+PERSON = "127.0.0.9"  # where a person sits who is as far from the hub as the runner
 # Milliseconds each way, megabits a second up and down, milliseconds of jitter, and the percentage of packets lost.
 # `far` is an office line to a hub in the same part of the world: 40 ms there and back. `home` is a home line that
 # others in the house use too.
@@ -66,6 +67,17 @@ def choose(road):
     if ROADS[road]:
         root("tc", "-n", SPACE, "qdisc", "add", "dev", INSIDE, *shape(road, "up").split())
         root("tc", "qdisc", "add", "dev", OUTSIDE, *shape(road, "down").split())
+
+
+def person(there):
+    """Put whoever reads the hub from the address PERSON on a line of its own, as long as `far`, or take that line away.
+    It lies on the loopback cable, and nothing but that address is on it. How long it is, is measured by who uses it."""
+    root("tc", "qdisc", "del", "dev", "lo", "root", check=False)
+    if there:
+        root("tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", 4)
+        root("tc", "qdisc", "add", "dev", "lo", "parent", "1:4", "netem", "delay", f"{ROADS['far'][0]}ms", "limit", 20000)
+        for way in ("src", "dst"):
+            root("tc", "filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", way, PERSON + "/32", "flowid", "1:4")
 
 
 def packets():
@@ -215,6 +227,7 @@ class Half:
     def __init__(self, answer):
         self.answer, self.rest, self.message, self.left, self.raw = answer, b"", None, None, False
         self.first = 0
+        self.stream = []  # (when, bytes) of an event stream, which may stay open for hours
 
     def feed(self, at, data, asked):
         """Every message that ended with these bytes. `asked` has the methods still waiting for an answer."""
@@ -265,7 +278,10 @@ class Half:
                 length = int(size.split(b";")[0], 16)
                 if len(rest) < length + 2:
                     return done
-                self.message["body"] += rest[:length]
+                if self.answer and self.message["headers"].get("content-type", "").startswith("text/event-stream"):
+                    self.stream.append((at, rest[:length]))
+                else:
+                    self.message["body"] += rest[:length]
                 self.rest = rest[length + 2:]
                 if length:
                     continue
@@ -279,10 +295,20 @@ class Half:
 
 
 class Reader:
-    """Turns what the relay saw into requests, each with the answer it got."""
+    """Turns what the relay saw into requests, each with the answer it got. What the hub said on event streams is in
+    `told`, as (when, event, data), until somebody takes it from there."""
 
     def __init__(self):
-        self.lines = {}
+        self.lines, self.told = {}, []
+
+    def listen(self, line):
+        for at, data in line["down"].stream:
+            *frames, line["said"] = (line["said"] + data).split(b"\n\n")
+            for frame in frames:
+                fields = dict(part.split(b": ", 1) for part in frame.split(b"\n") if b": " in part and part[:1] != b":")
+                if b"event" in fields:
+                    self.told.append((at, fields[b"event"].decode(), json.loads(fields[b"data"])))
+        line["down"].stream.clear()
 
     def read(self, rows):
         """(finished requests, connections opened, bytes up, bytes down) of these rows. A request counts once its
@@ -291,7 +317,7 @@ class Reader:
         for at, number, what, data in rows:
             if what == "open":
                 opened += 1
-                self.lines[number] = dict(up=Half(False), down=Half(True), asked=[], waiting=[])
+                self.lines[number] = dict(up=Half(False), down=Half(True), asked=[], waiting=[], said=b"")
                 continue
             line = self.lines[number]
             if what == "up":
@@ -304,7 +330,11 @@ class Reader:
             elif what == "down":
                 down += len(data)
                 for message in line["down"].feed(at, data, line["asked"]):
-                    finished.append(line["waiting"].pop(0) | dict(answered=message["ended"], status=message["status"]))
+                    one = line["waiting"].pop(0) | dict(answered=message["ended"], status=message["status"])
+                    if one["path"].endswith("/jobs/claim"):
+                        one["answer"] = bytes(message["body"])  # it names the turn that was given out
+                    finished.append(one)
+                self.listen(line)
         return finished, opened, up, down
 
 

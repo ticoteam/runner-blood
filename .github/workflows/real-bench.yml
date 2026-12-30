@@ -159,8 +159,9 @@ jobs:
             sudo apt-get update -q
             sudo apt-get install -qy libzstd1 libbrotli1
           fi
-          # The delay on the road is a kernel module that a small image may leave out.
-          sudo modprobe sch_netem || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+          # The delays on the road and on the person's line are kernel modules that a small image may leave out.
+          shape="sch_netem sch_prio cls_u32"
+          sudo modprobe -a $shape || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe -a $shape; }
       - name: Install the published Codex
         if: contains(matrix.parts, 'rush')
         run: |

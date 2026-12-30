@@ -9,7 +9,8 @@ is a script (model.py), on the hub's side of the machine, as a real model is som
 commands of each turn in the agent's own checkout, the last of which commits.
 
 Each build has two rushes: `rush` right after the runner started, when no provider is kept, and `rush-warm`, the same
-twenty agents again. A rush that breaks a check has no time at all."""
+twenty agents again. A rush that breaks a check has no time at all. After the rushes of all builds come their pings
+(pings.py), on the same hub and with computers of their own."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -100,6 +101,27 @@ def agent_with_files(real_hub, computer, slug):
     return bot
 
 
+def with_codex(real_hub, company, build, root, places):
+    """A computer of this build with the published Codex, signed in to the model of this machine."""
+    clis, node = Path(os.environ["CODEX_FOLDER"]).resolve(), Path(shutil.which("node")).resolve()
+    # npm's `codex` is a small Node program that starts the real one, and both are the provider.
+    codex = [path.resolve() for path in clis.rglob("codex") if path.is_file() and path.open("rb").read(4) == b"\x7fELF"]
+    assert codex, "npm brought no Codex program"
+    computer = tico.computer_of(real_hub, company, build, None, [node, *codex]).enrol()
+    (computer.bin / "codex").unlink()
+    (computer.bin / "codex").symlink_to(clis / "node_modules/.bin/codex")
+    (computer.bin / "node").symlink_to(node)
+    computer.env.pop("OPENAI_API_KEY")
+    computer.env["SSL_CERT_FILE"] = str(root / "model/authority/ca.pem")
+    home = computer.home / ".codex"
+    home.mkdir(mode=0o700)
+    (home / "auth.json").write_text(sign_in())
+    (home / "auth.json").chmod(0o600)
+    company.hub.call("POST", f"computers/{computer.id}/turns-at-once", dict(turns_at_once=places))
+    computer.config.write_text(json.dumps(computer.settings() | dict(capacity=places, capacity_auto=True)))
+    return computer
+
+
 def busy(processors):
     """(ticks at work, all ticks) of these processors, from the kernel."""
     rows = [list(map(int, line.split()[1:9])) for line in Path("/proc/stat").read_text().splitlines()
@@ -145,7 +167,7 @@ def committed(agent, name, names, head, pushed):
 def checked(hub, agents, agent, row, model):
     """What is wrong with the words of this turn, in the hub's database, on the person's stream and in the reply."""
     name, said = row["name"], list(model["wrong"])
-    whole = {int(detail[1][:4]) for _, what, detail in script.parts("rush", name) if what == "piece"}
+    whole = {int(detail[1][:4]) for _, what, detail in script.parts(row["work"], name) if what == "piece"}
     if sorted(int(number) for number, _ in model["stamps"]) != sorted(whole):
         said.append(f"the model wrote {len(model['stamps'])} pieces and not its {len(whole)}, once each")
     words, lines = agent.kept(row["run"])
@@ -156,7 +178,7 @@ def checked(hub, agents, agent, row, model):
         said.append(f"{twice} pieces reached the person twice or out of order")
     marks = ",".join("?" * len(agents))
     found = hub.rows(f"SELECT conversation_id FROM messages WHERE conversation_id IN ({marks}) AND trim(body)=? AND sender_id LIKE 'bot:%'",
-                     *(one.conversation for one in agents), script.answer("rush", name).strip())
+                     *(one.conversation for one in agents), script.answer(row["work"], name).strip())
     if [one["conversation_id"] for one in found] != [agent.conversation]:
         said.append(f"the finished reply is there {len(found)} times, "
                     f"{sum(one['conversation_id'] != agent.conversation for one in found)} of them in another conversation")
@@ -307,10 +329,6 @@ def main():
     worker, folder, out = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
     config = json.loads((HERE.parent / "bench.json").read_text())
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
-    clis, node = Path(os.environ["CODEX_FOLDER"]).resolve(), Path(shutil.which("node")).resolve()
-    # npm's `codex` is a small Node program that starts the real one, and both are the provider.
-    codex = [path.resolve() for path in clis.rglob("codex") if path.is_file() and path.open("rb").read(4) == b"\x7fELF"]
-    assert codex, "npm brought no Codex program"
     hub_side, link.CPUS = cases.halves()
     os.sched_setaffinity(0, hub_side)
     import real_hub  # it reads TICO_SOURCE and TICO_PYTHON as it is imported
@@ -348,19 +366,8 @@ def main():
         link.choose("near")
         for index, build in enumerate(builds):
             began, letter = time.monotonic(), chr(ord("a") + index)
-            computer = tico.computer_of(real_hub, company, build, None, [node, *codex]).enrol()
-            (computer.bin / "codex").unlink()
-            (computer.bin / "codex").symlink_to(clis / "node_modules/.bin/codex")
-            (computer.bin / "node").symlink_to(node)
-            computer.env.pop("OPENAI_API_KEY")
-            computer.env["SSL_CERT_FILE"] = str(models / "authority/ca.pem")
-            home = computer.home / ".codex"
-            home.mkdir(mode=0o700)
-            (home / "auth.json").write_text(sign_in())
-            (home / "auth.json").chmod(0o600)
+            computer = with_codex(real_hub, company, build, root, PLACES)
             bots = [agent_with_files(real_hub, computer, f"{build['label']}-{number}") for number in range(AGENTS + 1)]
-            company.hub.call("POST", f"computers/{computer.id}/turns-at-once", dict(turns_at_once=PLACES))
-            computer.config.write_text(json.dumps(computer.settings() | dict(capacity=PLACES, capacity_auto=True)))
             computer.start()
             agents = [Agent(models, relay, computer, bot, f"{letter}o{number}x", "far") for number, bot in enumerate(bots)]
             try:
@@ -377,6 +384,8 @@ def main():
             sessions[build["label"]] = dict(hub=company.hub, relay=relay, computer=computer, letter=letter, worker=worker,
                                             hub_side=hub_side, agents=agents[:AGENTS], ready=agents[AGENTS])
             print(f"set up {build['label']} {time.monotonic() - began:.0f} s", flush=True)
+        # The hub makes everyone wait here in any case, so the pings' computers cost no time.
+        pinged = pings.Pings(config["pings"], real_hub, company, relay, builds, root, worker, hub_side) if config.get("pings") else None
         time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
@@ -412,6 +421,15 @@ def main():
                 print("    the hub", json.dumps({name: value for name, value in row["hub"].items() if name != "asked"}), flush=True)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
             print(f"rush {label} {time.monotonic() - began:.0f} s", flush=True)
+        for place, index in enumerate(places[worker % len(places)] if pinged else ()):
+            where = dict(worker=worker, build=builds[index]["label"], kind="ping", place=place, cpu=cpu and cpu[1])
+            made, error = pinged.of(builds[index]["label"])
+            rows += [where | row for row in made]
+            if error:
+                explain(pinged.computers[builds[index]["label"]])
+                rows.append(where | dict(failed=error))
+            failed += sum("failed" in row for row in made) + bool(error)
+            (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
     finally:
         company.close_computers()
         relay.close()
@@ -422,4 +440,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # pings.py takes what it shares with the rush from here, by this module's own name.
+    sys.modules["rush"] = sys.modules["__main__"]
+    import pings
     main()

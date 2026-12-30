@@ -6,7 +6,7 @@ import random
 import re
 
 THINK = 500  # before the first word, about as long as a fast model takes
-ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build|rush)")
+ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build|rush|ping)")
 WORD = re.compile(r"(?<!\d)(\d{4})-")
 WORDS = ("the of and to in is that for it was on are as with they be at one have this from by hot but some what there we "
          "can out other were all your when up use word how said an each she which their time if will way about many then "
@@ -95,7 +95,11 @@ def parts(work, name):
         made.append((at + takes, "told", (number, size)))
         at += every
 
-    if work == "short":
+    if work == "ping":
+        # The model answers at once with a few words, which are this agent's own.
+        text = pieces(0, 3, name[1:])
+        made += [(0, "piece", (0, piece)) for piece in text] + [(0, "said", (0, "".join(text), "final_answer"))]
+    elif work == "short":
         say(0, 12, 25, "final_answer")
     elif work in ("long", "cut"):
         say(0, 500, 20, "final_answer")

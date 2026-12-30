@@ -55,9 +55,10 @@ class Watch:
 
     TOPICS = "bots,needs,threads,calendar,setup,screen,messages,runs"
 
-    def __init__(self, hub, conversation):
+    def __init__(self, hub, conversation, source=None):
+        """`source` is the address the person has, if that matters."""
         self.events, self.news, self.over = [], threading.Condition(), False
-        self.line = http.client.HTTPConnection("127.0.0.1", hub.port, timeout=PATIENCE)
+        self.line = http.client.HTTPConnection("127.0.0.1", hub.port, timeout=PATIENCE, source_address=source and (source, 0))
         self.line.request("GET", f"/api/v2/events?topics={self.TOPICS}&needs=changes&output=compact&client=bench"
                           f"&conversation={conversation}", headers={"Authorization": "Bearer " + hub.owner, "Accept": "text/event-stream"})
         self.answer = self.line.getresponse()
@@ -176,6 +177,12 @@ def computer_of(real_hub, company, build, python, providers=None):
         def seen(self):
             """What the probe has seen so far."""
             self.probe.stdin.write("seen\n")
+            self.probe.stdin.flush()
+            return json.loads(self.probe.stdout.readline())
+
+        def starts(self):
+            """Every provider this runner has started so far: its folder, when it began and when it was last seen."""
+            self.probe.stdin.write("starts\n")
             self.probe.stdin.flush()
             return json.loads(self.probe.stdout.readline())
 

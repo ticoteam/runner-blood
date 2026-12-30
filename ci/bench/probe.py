@@ -5,7 +5,8 @@ The stand-in provider is recognised by its program file and kept apart, with
 everything it starts: its memory and its processor time are numbers of their own.
 PROVIDER_EXE may be several files. One
 command a line on stdin: `mark` answers with a full reading, `seen` with
-every sample taken since the start, and `stop` does the same and ends."""
+every sample taken since the start, `starts` with every provider the runner
+started, and `stop` answers like `seen` and ends."""
 import json
 import os
 from pathlib import Path
@@ -42,12 +43,25 @@ def stat(pid):
     return int(fields[1]), int(fields[11]) + int(fields[12]), int(fields[13]) + int(fields[14])
 
 
+def born(pid):
+    try:
+        folder = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        folder = ""
+    text = read(f"/proc/{pid}/stat")
+    ticks = int(text.rsplit(")", 1)[1].split()[19]) if text else 0
+    apart = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns()
+    return dict(folder=folder, began=ticks * 10 ** 9 // TICK - apart)
+
+
 class Tree:
     def __init__(self, root, provider):
         self.root, self.provider = root, provider
         self.own, self.providers, self.tids, self.names = [root], [], set(), set()
         # Each provider the runner started, with what it and all it started had used when last seen, and those that ended.
         self.heads, self.started, self.ended_ms = {}, set(), 0
+        # Where each of `started` works, when it began on the clock everyone here uses (to a tick), and when it was last seen.
+        self.starts = {}
 
     def scan(self):
         children, heads = {}, {}
@@ -71,6 +85,9 @@ class Tree:
         for pid in heads.keys() - self.started:
             if "app-server" in read(f"/proc/{pid}/cmdline"):
                 self.started.add(pid)
+                self.starts[pid] = born(pid)
+        for pid in heads.keys() & self.starts.keys():
+            self.starts[pid]["seen"] = time.monotonic_ns()
         self.heads = {pid: (those, self.heads.get(pid, (None, 0))[1]) for pid, those in heads.items()} | {
             pid: held for pid, held in self.heads.items() if pid not in heads}
         self.lent()
@@ -157,6 +174,10 @@ def main():
         while True:
             if select.select([sys.stdin], [], [], .1)[0]:
                 word = sys.stdin.readline().strip()
+                if word == "starts":
+                    tree.scan()
+                    print(json.dumps(list(tree.starts.values())), flush=True)
+                    continue
                 if word not in ("mark", "seen"):
                     break
                 print(json.dumps(tree.full() if word == "mark" else samples), flush=True)

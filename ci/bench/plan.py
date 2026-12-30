@@ -5,7 +5,8 @@ must tell the hub: the Tico release that a Rust build is stamped and tagged with
 of it. How far the two copies differ is the noise that table.py allows for.
 `tico` is the part through a real hub, `cases` the use cases through the same hub, `rush` the headline case, and
 `workers` that of the runner alone; each may be left out or have 0 workers. A rush is short, so it runs after `tico` on
-the same machine, and takes one of its own only where `tico` has fewer."""
+the same machine, and takes one of its own only where `tico` has fewer. `pings` come after the rushes there: `count`
+messages in the steady stream, which lasts as long as `turns` coding turns."""
 import json
 from pathlib import Path
 import re
@@ -32,6 +33,9 @@ assert config["workers"] + max(tico["workers"], rush["workers"]) + cases["worker
 if cases["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]), "the use cases run on the hub of `tico`"
     assert 20 <= cases["turns"] <= 60 and 40 <= cases["seconds"] <= 180 and 1 <= cases["things"] <= 5, cases
+if pings := config.get("pings"):
+    assert rush["workers"] and pings.keys() == {"count", "turns"}, "the pings follow the rush, on its machines"
+    assert 20 <= pings["count"] <= 240 and 1 <= pings["turns"] <= 6, pings
 if rush["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]), "the rush runs on the hub of `tico`"
 if tico["workers"]:

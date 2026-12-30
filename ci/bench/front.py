@@ -7,6 +7,7 @@ marked, and nothing is judged against them."""
 from statistics import mean, median
 
 from compare import compared, number, spread, worse
+import ping_table
 from tico_table import rank
 
 # How a number is shown: digits, the word for a higher and for a lower one, and the text around it.
@@ -171,7 +172,7 @@ def page(config, rows):
     names = {build["label"]: {"rust": "New Rust", "blood": "Blood"}[build["kind"]] if kinds.count(build["kind"]) == 1 else build["label"]
              for build in judged}
     invalid, notes = config.get("invalid", {}), []
-    workers = len({row["worker"] for row in rows if row["kind"] in ("case", "tico")})
+    workers = len({row["worker"] for row in rows if row["kind"] in ("case", "tico", "ping")})
     print("# What people would notice\n")
     print("Each line is one question about daily work. **Old Rust** is the runner Tico ships today, measured twice in every round: "
           "how far its two copies differ is the noise. The last column names a build only where its difference is larger than that "
@@ -181,10 +182,12 @@ def page(config, rows):
     if workers < 2:
         print("**This run had one machine, so it proves that the harness works and says nothing about which runner is better.**\n")
     for row in rows:
-        if "failed" in row and row["kind"] in ("case", "tico"):
-            what = row.get("case") or f"one turn at a time, {row['road']} road"
+        if "failed" in row and row["kind"] in ("case", "tico", "ping"):
+            what = f"short messages, {row.get('case', 'all')} {row.get('load', '')}".strip() if row["kind"] == "ping" else (
+                row.get("case") or f"one turn at a time, {row['road']} road")
             how = "broke a check, so it has no time," if row.get("wrong") else "did not finish"
             print(f"**{names.get(row['build'], 'Old Rust')} {how} on machine {row['worker']} ({what}). See the end of the tables.**\n")
+    ping_table.page(config, rows, names, verdict)
     totals = {label: ([], []) for label in names}
     for place, title, story, lines in PAGE:
         shown, less_done = [], left_out(rows, place)
@@ -251,6 +254,7 @@ def page(config, rows):
 
 def details(config, rows):
     """Every number of the use cases, per kind of turn."""
+    ping_table.details(config, rows)
     rows = [row for row in rows if row["kind"] == "case"]
     if not rows:
         return
