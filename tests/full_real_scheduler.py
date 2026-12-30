@@ -340,6 +340,7 @@ class Hub(base.Hub):
         self.settled = defaultdict(list)   # when each completion arrived
         self.started, self.refused = [], []
         self.threads = defaultdict(list)   # the provider threads the hub was told, in order
+        self.withheld = set()              # attempts whose credentials are refused for good
         self.unready = set()               # attempts whose credentials cannot be read yet
         self.models = []                   # who each call to the model gateway said it was
         self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
@@ -391,6 +392,8 @@ class Hub(base.Hub):
             return 200, dict(stored=True, revision=body["revision"] + 1)
         if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
             return 503, {}
+        if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.withheld:
+            return 403, dict(error="forbidden", detail="Not for this turn")
         if path == "github/token":
             # No GitHub App, so Git reaches a remote with the computer's own access.
             return 200, dict(configured=False)
@@ -621,16 +624,22 @@ def handed_back():
     with fixture() as hub:
         (hub.root / "bin/codex").unlink()
         hub.unready.add("unread")
+        hub.withheld.add("withheld")
         hub.turns = [attempt(hub, "unread", "pi", "hello"),
+                     attempt(hub, "withheld", "pi", "hello"),
                      attempt(hub, "covered", "codex", "hello", dict(model="gpt-test", fallback=fallback)),
                      attempt(hub, "missing", "codex", "hello", dict(model="gpt-test"))]
         for row in hub.turns:
             row["start_reservation_seconds"] = 30
         # A bot runs one turn at a time, and the first asks for its grants for a minute.
-        base.runs(hub, lambda: len(hub.completions) == 3, 120)
+        base.runs(hub, lambda: len(hub.completions) == 4, 120)
         assert not hub.refused, hub.refused
         assert hub.completions["unread"]["outcome"] == "interrupted" and "unread" not in hub.started, hub.completions
         assert "HTTP 503" in json.dumps(hub.events["unread"]), hub.events
+        assert hub.completions["withheld"]["outcome"] == "interrupted" and "withheld" not in hub.started, hub.completions
+        # Tico ends a turn that comes back three times in a row with the same reason, so the reason is told apart.
+        reasons = [dict(row, **(row.get("payload") or {})).get("runner_error") for row in hub.events["withheld"]]
+        assert [why for why in reasons if why] == ["credential-runtime: HTTP 403 (Not for this turn)"], hub.events["withheld"]
         assert hub.completions["covered"]["outcome"] == "completed", hub.completions
         assert "hello from the fallback" in json.dumps(hub.completions["covered"])
         assert hub.completions["missing"]["outcome"] == "failed", hub.completions

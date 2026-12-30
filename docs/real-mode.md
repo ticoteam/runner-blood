@@ -118,7 +118,6 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * Inbox summaries are not answered with Antigravity. The Codex path is covered by unit tests only.
 * A file of a turn whose runner was killed before the scan is published with the bot's next turn.
 * A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.
-* A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * As many idle providers are kept for their next turn as this computer runs turns at once, eight at least. The Rust runner counts Pi apart from the others, this one counts them together. It also goes back to eight on Linux while 85% of the memory is in use, or when the open file limit leaves no room.
 * One frame to a provider is at most four million bytes.

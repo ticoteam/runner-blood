@@ -138,9 +138,10 @@ priv fn running_turns(notes: str) -> Vec<str> needs { std.sys.Fs } {
     runs
 }
 
-// Before a checkout that a turn makes or takes up is given to it. Outside of a
-// turn there is nothing to mark.
-priv fn mark_checkout(full: str, since: str) needs { Local, std.sys.Fs } fails { Kept } {
+// Before a checkout that a turn makes or takes up is given to it, or listed at
+// the hub. Every unpushed commit counts, because some may be this turn's work
+// already. Outside of a turn there is nothing to mark.
+priv fn mark_checkout(full: str) needs { Local, std.sys.Fs } fails { Kept } {
     let notes = host_env("TICO_TURN_NOTES")
     let bot = host_env("HUB_BOT")
     let place = digest_bytes(full)
@@ -148,7 +149,7 @@ priv fn mark_checkout(full: str, since: str) needs { Local, std.sys.Fs } fails {
         let note = json(std.sys.Fs.read_text("$notes/turn-$run") ?? "")
         if string(note, "bot") != bot { continue }
         let told = (try std.sys.write_text("$notes/made-$run-${place[0..16]}", full)) is .Ok(_)
-        if !told || !write_mark(full, run, since, texts(field(note, "granted"))) {
+        if !told || !write_mark(full, run, "", texts(field(note, "granted"))) {
             fail kept("This turn's work in the checkout could not be marked for its check for secrets; free some disk space and try again")
         }
     }

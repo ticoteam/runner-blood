@@ -350,7 +350,11 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             // The hub refuses a failure before the start, and the turn would
             // wait for its lease to lapse. An interrupted one goes back at once.
             let why = std.json.encode("Turn returned before start: ${t.text}")
-            record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"text\":$why}"], now_us())?
+            // The hub ends a job that comes back three times in a row with the
+            // same reason. Without one it would try for half an hour.
+            let cause = std.json.encode(short_line(t.text, 300))
+            record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"runner_error\":$cause}",
+                "{\"kind\":\"diagnostic\",\"text\":$why}"], now_us())?
             t.outcome = "interrupted"
         }
         // The last read of a closing child can have left a piece waiting.
@@ -924,7 +928,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
-                if live { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"))) }
+                if live { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"), host_env("TICO_FIXTURE_RELEASE"))) }
                 reports.push(restart_field(restart))
                 reports.push(trees.reports.clone())
                 let kept = kept_working(pool)

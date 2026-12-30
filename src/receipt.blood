@@ -60,19 +60,21 @@ priv fn accept_features(mut r: Reporting, reply: Reply) {
 // What a real heartbeat says of the program, once the hub has named a release.
 // This build has no release number of its own, and "dev" is the name for that.
 // An invented number would be compared with Tico's releases and could pause
-// the computer.
-priv fn release_fields(r: Reporting, kind: str) -> str {
+// the computer. The benchmark names one, to be given work as in production.
+priv fn release_fields(r: Reporting, kind: str, named: str) -> str {
     if !r.answered { return "" }
-    ",\"release\":\"dev\",\"kind\":${std.json.encode(kind)}"
+    let release = if named.is_empty() { "dev" } else { named }
+    ",\"release\":${std.json.encode(release)},\"kind\":${std.json.encode(kind)}"
 }
 
 test "a build without a release number says so, and only to a hub that names a release" {
     let r = Reporting {}
-    assert release_fields(r, "linux") == ""
+    assert release_fields(r, "linux", "0.7.0") == ""
     accept_features(mut r, Reply { status: 404 })
-    assert release_fields(r, "linux") == ""
+    assert release_fields(r, "linux", "0.7.0") == ""
     accept_features(mut r, Reply { status: 200, body: json("{}") })
-    assert release_fields(r, "docker") == ",\"release\":\"dev\",\"kind\":\"docker\""
+    assert release_fields(r, "docker", "") == ",\"release\":\"dev\",\"kind\":\"docker\""
+    assert release_fields(r, "linux", "0.7.0") == ",\"release\":\"0.7.0\",\"kind\":\"linux\""
 }
 
 priv fn discover(mut r: Reporting, mut pending: Flight, port: u64, config: std.json.Value, at: u64,

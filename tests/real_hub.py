@@ -39,11 +39,10 @@ OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
 LEAKED = "a commit that had to stay on its computer is on the origin"
 UNSEEN = "a commit that nobody looked at has a copy"
-# What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
-# reason: any other failure is one, and so is a pass, which says the entry here is out of date. It copies what a turn
-# commits in a checkout made in that same turn without a look. Its copies come up to five minutes apart, so either of the
-# two bots in the second case can show it first.
-RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": (LEAKED, UNSEEN)}
+# What the Rust runner of the pinned Tico source gets wrong: a case's name and how its failure begins. With `--reference`
+# such a case has to fail for exactly this reason: any other failure is one, and so is a pass, which says the entry here
+# is out of date.
+RUST_DEFECTS = {}
 
 
 def case(function):
@@ -323,6 +322,32 @@ def failed_turn(company):
 
 
 @case
+def refused_credentials_end(company):
+    """A hub that refuses a turn's credentials for good gets the turn back unstarted, with its own words for why. It
+    waits longer before each new try, and the same reason three times ends it, so it does not go round for ever."""
+    hub, computer = company.hub, company.computer("refused").enrol().start()
+    bot = computer.bot("refused")
+    one_answer(hub, bot.do("before"), "before")
+    key = hub.call("POST", "credentials", dict(name="Acme project", kind="api_key", env="ACME_KEY", secret="acme42"))["id"]
+    hub.call("POST", f"credentials/{key}/grants", dict(subject="bot:refused"))
+    # The hub gives a sign-in to no turn. One that is kept as the id of a tool behind its proxy is refused each time.
+    now = hub.rows("SELECT created_at FROM credentials WHERE id=?", key)[0]["created_at"]
+    hub.change("INSERT INTO tools(id,name,delivery,created_by,created_at,updated_at) VALUES('acme-tool','Acme','proxy','human:ana',?,?)", now, now)
+    hub.change("UPDATE credentials SET kind='oauth', env='ACME_PROJECT_ID', tool_id='acme-tool' WHERE id=?", key)
+    message = bot.do("locked")
+    runs = sorted(answered(hub, message, 240), key=lambda run: run["created_at"])
+    told = [[json.loads(row["payload"]).get("runner_error") for row in events(hub, run) if row["kind"] == "diagnostic"] for run in runs]
+    print("  runs", [(run["state"], run["started_at"], (run["final_text"] or "")[:200]) for run in runs], told)
+    assert len(runs) == 3 and not any(run["started_at"] for run in runs), runs
+    assert all(any("never shown" in (why or "") for why in said) for said in told), told
+    assert [run["state"] for run in runs] == ["expired", "expired", "failed"] and "couldn't start" in runs[-1]["final_text"], runs
+    assert not computer.journal("start", "locked")
+    # Once the hub gives the credentials again, the next message is answered.
+    hub.change("UPDATE credentials SET kind='api_key' WHERE id=?", key)
+    one_answer(hub, bot.do("after"), "after")
+
+
+@case
 def follow_up_and_resume(company):
     hub, computer = company.hub, company.computer("resume").enrol().start()
     bot = computer.bot("resume")
@@ -516,11 +541,11 @@ def saved_branch(task, link):
     return f"wip/{task[:8]}-{link['id'][:6]}"
 
 
-def copied(origin, task, link, head):
+def copied(origin, task, link, head, limit=420):
     """Waits for the copy itself. An idle Rust runner makes it at its next pass, up to five minutes later, and tells
     the hub about it only at the pass after that."""
     began, copy = time.monotonic(), saved_branch(task, link)
-    eventually(lambda: tip(origin, copy) == head, 420, lambda: f"the commit has no copy, {copy} is at {tip(origin, copy)!r}")
+    eventually(lambda: tip(origin, copy) == head, limit, lambda: f"the commit has no copy, {copy} is at {tip(origin, copy)!r}")
     print(f"  {time.monotonic() - began:5.1f} s until the commit had a copy")
 
 
@@ -749,7 +774,8 @@ class Held:
             return rows if all(why in (row["detail"].get(what) or "") for row in rows.values()) else None
         began = time.monotonic()
         rows = eventually(told, 420, lambda: f"{self.slug}: no word on {why!r} " + json.dumps(self.links(), default=str))
-        print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, {rows['clean']['detail'][what]}")
+        print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, " + "; ".join(
+            f"{name}: {row['detail'][what]}" for name, row in sorted(rows.items())))
         for name, folder in self.folders.items():
             assert rows[name]["state"] == "present" and tip(folder) == self.heads[name], rows[name]
         assert (self.folders["drafted"] / "draft.txt").read_text() == "draft\n"
@@ -770,6 +796,16 @@ def held_places(company, first, hold=""):
         hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:" + slug))
         made.append(Held(hub, first, slug, again, hold))
     return made
+
+
+def stop_all(hub, *slugs, wait=0):
+    """Ends what these bots run now. The hub wakes a bot again, some minutes after a stop, for a task still its own."""
+    running = lambda: [(slug, row["id"]) for slug in slugs for row in hub.rows(
+        "SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug)]
+    for slug, run in running():
+        hub.call("POST", f"bots/{slug}/stop", dict(run_id=run))
+    if wait:
+        eventually(lambda: not running(), wait, lambda: f"still running: {running()}")
 
 
 def closed_and_moved(company, first, second, closes, moves, why):
@@ -815,10 +851,12 @@ def commit_nobody_looked_at_stays_here(company):
     link = worktree_of(hub, task)
     head = tip(first.projects / link["path"])
     first.kill()
-    # Nobody gives the work out again, so no later turn looks at it.
-    for slug in (closes.slug, moves.slug, "harmless"):
-        for run in hub.rows("SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug):
-            hub.call("POST", f"bots/{slug}/stop", dict(run_id=run["id"]))
+    if company.reference:
+        for folder in (*closes.folders.values(), *moves.folders.values(), first.projects / link["path"]):
+            shared = folder / git_said(folder, "rev-parse", "--git-common-dir")
+            assert list(shared.glob("tico-unchecked-*")), f"the killed turn left no mark in {folder}"
+    slugs = (closes.slug, moves.slug, "harmless")
+    stop_all(hub, *slugs)
     first.start()
     # The Rust runner may have tried its copy while the turn still ran. It then knew the secret, and goes on saying that
     # the commit holds one, which is as true.
@@ -826,9 +864,13 @@ def commit_nobody_looked_at_stays_here(company):
     closes.until_told("backup_error", why)
     moves.until_told("backup_error", why)
     assert not tip(origin, saved_branch(task, link)), UNSEEN
+    # The copies of a Rust runner take longer than the hub waits before it gives the work out again, and those turns hold.
+    stop_all(hub, *slugs, wait=60)
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
-    copied(origin, task, link, head)
+    # Held back once, it is tried again at the first pass that comes a whole interval after the last try.
+    copied(origin, task, link, head, 720)
+    stop_all(hub, *slugs, wait=60)
     closed_and_moved(company, first, second, closes, moves, why)
 
 
@@ -1420,11 +1462,17 @@ def a_person_asks_a_quiet_computer(company):
     def bring_in(limit):
         asked = time.time()
         made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
+        # The hub writes the hint for an import but wakes no stream for it: its five-second look finds the hint, or the
+        # next write that does wake this computer's stream takes it along. A sign-in is such a write, so what is
+        # measured here is the runner and not where in those five seconds the import fell.
+        path = f"computers/{computer.id}/logins"
+        login = hub.call("POST", path, dict(runtime="codex"))["id"]
         done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
                           "the import never ended")
         took = time.time() - asked
         print("  the import took %.2f s" % took, done["state"], done["message"])
         assert done["state"] == "done" and (company.reference or took < limit), (done, took)
+        eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
 
     # Past the first round of questions after a connection, only a hint is this quick.
     time.sleep(45)
