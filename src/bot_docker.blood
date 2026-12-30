@@ -19,6 +19,11 @@ priv const DOCKER_START: str = r#"set -eu
 umask 022
 n=$1 home=$2 first=$3 place=/run/tico-docker
 run=$place/$n
+# Docker looks for the slice that a person who signs in would have. There it
+# also outlives the runner's service for as long as its containers need to stop.
+if [ "${4:-}" != inside ] && [ -d /run/systemd/system ]; then
+  exec systemd-run --quiet --scope --collect --slice="user-$n.slice" /bin/sh "$0" "$n" "$home" "$first" inside
+fi
 for need in dockerd-rootless.sh newuidmap setpriv; do
   command -v "$need" >/dev/null || { echo "$need is not installed"; exit 3; }
 done
@@ -26,23 +31,22 @@ if awk -F: -v from="$first" '$2 + $3 > from && $2 < from + 65536 { found = 1 } E
   echo "the numbers from $first on belong to another account"; exit 3
 fi
 install -d -m 0711 "$place"
+exec 9>"$place/$n.lock"
+flock -w 25 9 || { echo "an earlier one has not ended"; exit 3; }
 install -d -m 0700 -o "$n" -g "$n" "$run"
 rm -f "$run/docker.sock" "$run/docker.pid"
 { cat /etc/passwd; echo "tico-$n:x:$n:$n::$home:/bin/sh"; } > "$place/$n.passwd"
 { cat /etc/group; echo "tico-$n:x:$n:"; } > "$place/$n.group"
 for list in subuid subgid; do echo "$n:$first:65536" > "$place/$n.$list"; [ -e "/etc/$list" ] || { echo "/etc/$list is missing"; exit 3; }; done
 for list in passwd group subuid subgid; do mount --bind "$place/$n.$list" "/etc/$list"; done
-# Docker looks for the slice that a person who signs in would have.
-systemctl start "user-$n.slice" >/dev/null 2>&1 || true
 exec 3<&0
 HOME=$home USER=tico-$n LOGNAME=tico-$n XDG_RUNTIME_DIR=$run setpriv --reuid "$n" --regid "$n" --clear-groups \
-  sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- &
+  sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- 9>&- &
 daemon=$!
-( cat <&3 >/dev/null; kill -TERM "$daemon" ) >/dev/null 2>&1 &
+( cat <&3 >/dev/null; kill -TERM "$daemon"; while kill -0 "$daemon"; do sleep .2; done ) >/dev/null 2>&1 &
 exec 3<&-
 code=0
 wait "$daemon" || code=$?
-systemctl stop "user-$n.slice" >/dev/null 2>&1 || true
 echo "it ended with $code; see .docker-daemon.log in its home"
 exit 4
 "#
