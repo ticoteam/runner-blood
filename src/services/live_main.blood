@@ -45,6 +45,7 @@ priv struct Running {
     settings: Settings = Settings {}
     browser: Launched = Launched {}
     tab: Tab = Tab {}
+    held: Held = Held {}
 }
 
 priv fn running_index(list: Vec<Running>, profile: str) -> Option<u64> {
@@ -76,6 +77,7 @@ priv fn browser_start(mut list: Vec<Running>, command: std.json.Value) -> Verdic
         end_browser(mut one.browser, s.port, false)
         return faulted("launch_failed", "The browser showed no page")
     }
+    uploads_cleared(std.path.join(s.root, s.profile))
     let fields = "\"pid\":${one.browser.pid},\"version\":${quote(one.browser.version)}"
     list.push(move one)
     Verdict { fields }
@@ -84,7 +86,7 @@ priv fn browser_start(mut list: Vec<Running>, command: std.json.Value) -> Verdic
 // The verbs that need the page itself, and not only its browser.
 priv fn page_verb(op: str) -> bool {
     match op {
-        "read" | "click" | "point" | "type" | "key" | "scroll" | "back" | "screenshot" | "fill" => true,
+        "read" | "click" | "point" | "type" | "key" | "scroll" | "back" | "screenshot" | "fill" | "upload" => true,
         _ => false,
     }
 }
@@ -135,10 +137,17 @@ priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verd
             element: text(command, "element"),
             sites: texts(command, "sites"),
         }),
+        "upload" => page_upload(mut one.tab, mut one.browser.cdp, mut one.held,
+            std.path.join(one.settings.root, one.settings.profile), text(command, "element"), text(command, "name")),
         "download" => page_download(mut one.browser.cdp, std.path.join(one.settings.root, one.settings.profile)),
         "state" => tab_shown(mut one.tab, mut one.browser.cdp),
         _ => faulted("bad_request", "Unknown command"),
     }
+}
+
+priv fn browser_over(mut one: Running, polite: bool) needs { Sys, std.sys.Fs } {
+    end_browser(mut one.browser, one.settings.port, polite)
+    uploads_cleared(std.path.join(one.settings.root, one.settings.profile))
 }
 
 priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verdict needs { Sys, std.sys.Env, std.sys.Fs } {
@@ -148,12 +157,17 @@ priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verd
     let .Some(i) = running_index(list, text(command, "profile")) else { return faulted("not_running", "This profile's browser is not running") }
     let .Some(one) = list.try_remove(i) else { return faulted("not_running", "This profile's browser is not running") }
     if op == "close" {
-        end_browser(mut one.browser, one.settings.port, true)
+        browser_over(mut one, true)
         return Verdict {}
+    }
+    if op == "hold" {
+        let kept = upload_hold(mut one.held, command)
+        list.push(move one)
+        return kept
     }
     let result = browser_timed(mut one, op, command)
     if one.browser.cdp.stopped {
-        end_browser(mut one.browser, one.settings.port, false)
+        browser_over(mut one, false)
         return faulted("browser_stopped", "The browser stopped. Launch it again")
     }
     list.push(move one)
@@ -161,7 +175,7 @@ priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verd
 }
 
 // Read what the browsers say by themselves, and clear away one that is gone.
-priv fn browsers_step(mut list: Vec<Running>) -> bool needs { Sys } {
+priv fn browsers_step(mut list: Vec<Running>) -> bool needs { Sys, std.sys.Fs } {
     let any = false
     let count = list.len()
     for _ in 0..count {
@@ -170,7 +184,7 @@ priv fn browsers_step(mut list: Vec<Running>) -> bool needs { Sys } {
         let gone = one.browser.cdp.stopped
         if one.browser.child is .Some(child) { if Sys.exited(child) == 1 { gone = true } }
         if gone {
-            end_browser(mut one.browser, one.settings.port, false)
+            browser_over(mut one, false)
             any = true
         } else { list.push(move one) }
     }
@@ -192,7 +206,7 @@ priv fn serve_browsers(mut console: Stream) needs { Sys, std.sys.Env, std.sys.Fs
     }
     while list.len() > 0 {
         let .Some(one) = list.try_remove(0) else { break }
-        end_browser(mut one.browser, one.settings.port, true)
+        browser_over(mut one, true)
     }
 }
 

@@ -1,0 +1,96 @@
+namespace runner.providers;
+
+// Codex starts every tool server in its settings file, and merges the ones a
+// thread names over them. The settings of the person who owns this computer
+// are for that person: a bot's thread turns each of their servers off. Codex
+// itself reads the names, so its own rules for the file apply.
+priv fn codex_reads_own(mut s: Session, mut b: Batch) -> bool {
+    if !s.own_settings { return false }
+    rpc(mut s, mut b, "config/read", r#"{"includeLayers":false}"#)
+    true
+}
+
+priv fn codex_own_read(mut s: Session, result: std.json.Value) {
+    s.own_servers = value(value(result, "config"), "mcp_servers")
+}
+
+// The servers a thread is given. One of the bot's that shares a name with one
+// of the person's gets the next free `bot_` name, or Codex would mix the two.
+priv fn codex_servers(s: Session) -> str {
+    let .Object { keys, values } = s.own_servers else { return s.mcp.clone() }
+    if keys.is_empty() { return s.mcp.clone() }
+    let taken: Set<str> = Set.new()
+    for name in keys { let _ = taken.insert(name.clone()) }
+    let given = own_entries(s.mcp)
+    for entry in given { let _ = taken.insert(entry.name.clone()) }
+    let out = std.json.object()
+    let ours: Set<str> = Set.new()
+    for entry in given {
+        let name = entry.name.clone()
+        let theirs = value(s.own_servers, name)
+        // A program of theirs called tico is replaced whole by ours.
+        if !theirs.is_null() && (name != "tico" || !field(theirs, "url").is_empty()) {
+            let base = "bot_$name"
+            name = base.clone()
+            let next: u64 = 2
+            while taken.contains(name) {
+                name = "${base}_$next"
+                next += 1
+            }
+            let _ = taken.insert(name.clone())
+        }
+        let _ = ours.insert(name.clone())
+        out.push(name, entry.settings.clone())
+    }
+    for name in keys {
+        if ours.contains(name) { continue }
+        let off = std.json.object()
+        off.push("enabled", .Bool(false))
+        out.push(name, off.finish())
+    }
+    out.finish().encode()
+}
+
+priv struct OwnEntry {
+    name: str
+    settings: std.json.Value
+}
+
+priv fn own_entries(text: str) -> Vec<OwnEntry> {
+    let found: Vec<OwnEntry> = []
+    let given = std.json.Value.parse(text) ?? .Null
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() { found.push(OwnEntry { name: keys[i].clone(), settings: values[i].clone() }) }
+    }
+    found
+}
+
+test "the tool servers of this computer's owner are off in a bot's thread" {
+    let s = Session { harness: "codex", now_ms: 7, own_settings: true,
+        mcp: r#"{"tico":{"command":"/opt/runner"},"docs":{"url":"https://docs.example/mcp"}}"# }
+    let _ = start(mut s, "ask")
+    let asked = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert s.stage == "config/read" && asked.frames.len() == 2
+    let opened = receive(mut s, r#"{"id":2,"result":{"config":{"mcp_servers":{"docs":{"command":"mine"},"bot_docs":{"url":"https://a.example"},"my mail":{"command":"mail"}}}}}"#)
+    assert s.stage == "thread/start" && opened.frames.len() == 1
+    let sent = value(value(value(std.json.Value.parse(opened.frames[0])?, "params"), "config"), "mcp_servers")
+    assert sent.encode() == r#"{"tico":{"command":"/opt/runner"},"bot_docs_2":{"url":"https://docs.example/mcp"},"docs":{"enabled":false},"bot_docs":{"enabled":false},"my mail":{"enabled":false}}"#
+}
+
+test "a server of the owner called tico never mixes with Tico's own" {
+    let s = Session { harness: "codex", mcp: r#"{"tico":{"command":"/opt/runner"}}"# }
+    assert codex_servers(s) == s.mcp
+    s.own_servers = std.json.Value.parse(r#"{"tico":{"url":"https://a.example/mcp"}}"#)?
+    assert codex_servers(s) == r#"{"bot_tico":{"command":"/opt/runner"},"tico":{"enabled":false}}"#
+    s.own_servers = std.json.Value.parse(r#"{"tico":{"command":"theirs"}}"#)?
+    assert codex_servers(s) == s.mcp
+    s.mcp = ""
+    assert codex_servers(s) == r#"{"tico":{"enabled":false}}"#
+}
+
+test "a computer without tool servers of its own is not asked" {
+    let s = Session { harness: "codex", now_ms: 7 }
+    let _ = start(mut s, "ask")
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert s.stage == "thread/start"
+}

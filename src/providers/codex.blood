@@ -70,7 +70,8 @@ priv fn codex_ready(mut s: Session, mut b: Batch) {
     let limit = if s.compact_at == 0 { 250000u64 } else { s.compact_at }
     let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":$limit"
     if !s.verbosity.is_empty() { config.push(",\"model_verbosity\":${q(s.verbosity)}") }
-    if !s.mcp.is_empty() { config.push(",\"mcp_servers\":${s.mcp}") }
+    let servers = codex_servers(s)
+    if !servers.is_empty() { config.push(",\"mcp_servers\":$servers") }
     if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
     let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
     if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
@@ -164,6 +165,10 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         return
     }
     if stage == "initialize" || stage == "account/login/start" {
+        if codex_reads_own(mut s, mut b) { return }
+    }
+    if stage == "config/read" { codex_own_read(mut s, result) }
+    if stage == "initialize" || stage == "account/login/start" || stage == "config/read" {
         if skill_roots(s.told_skills, s.skills) is .Some(params) {
             rpc(mut s, mut b, "skills/extraRoots/set", params)
             s.deadline = s.now_ms + 60000
@@ -173,7 +178,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if stage == "skills/extraRoots/set" {
         if err.is_null() { s.told_skills = s.skills.clone() }
     }
-    if stage == "initialize" || stage == "account/login/start" || stage == "skills/extraRoots/set" {
+    if stage == "initialize" || stage == "account/login/start" || stage == "config/read" || stage == "skills/extraRoots/set" {
         codex_ready(mut s, mut b)
     } else if stage == "thread/unarchive" {
         let named = field(value(result, "thread"), "id")

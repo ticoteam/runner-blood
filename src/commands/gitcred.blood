@@ -1,8 +1,8 @@
 namespace runner.commands
 
-// Repository credentials for Git and gh. A turn never receives a stored
-// GitHub token. Git and gh ask over a private socket, name the repository and
-// get a token that covers it, or the reason there is none. The synthetic
+// Repository credentials for Git and gh. They ask over a private socket, name
+// the repository and get a token that covers it, or the reason there is none.
+// The token a turn starts with is for tools that ask nobody. The synthetic
 // reply in profile.blood stays the default. A runner.json with
 // "git_credentials": "socket" selects this path.
 
@@ -281,7 +281,7 @@ priv struct Credential {
 }
 
 // A token must be one plain word. Anything else could add protocol lines.
-priv fn plain_token(token: str) -> bool { !token.is_empty() && token.len() <= 4096 && printable(token) }
+pub fn plain_token(token: str) -> bool { !token.is_empty() && token.len() <= 4096 && printable(token) }
 
 // A warm process names a file instead, so it never holds an ended bearer.
 priv fn bearer(value: str) -> str needs { runner.isolation.Probe } {
@@ -296,7 +296,8 @@ priv fn bearer(value: str) -> str needs { runner.isolation.Probe } {
 
 // In order: the bot's own token outside this company, a token the turn holds
 // with ten minutes left, a fresh one from the socket, and last the token the
-// turn started with. A refusal is kept for the line a person reads.
+// turn started with. That one says nothing of its repositories, so it never
+// overrules a refusal, which is kept for the line a person reads.
 priv fn credential(socket: str, repository: str, now: u64) -> Credential needs { runner.isolation.Probe } {
     let company = std.text.ascii_lower_str(setting("TICO_GITHUB_REPOSITORY").split("/")[0])
     let owner = std.text.ascii_lower_str(repository.split("/")[0])
@@ -328,6 +329,8 @@ priv fn credential(socket: str, repository: str, now: u64) -> Credential needs {
             if reason.is_empty() { reason = "refused" }
         }
     }
+    let refused = !reason.is_empty() && reason != "the runner did not answer"
+    if refused && !groups.is_array() { return Credential { reason, own } }
     let start = CredentialGrant { token: setting("GH_TOKEN"), tokens: turn_groups(groups, 0) }
     let last = select_token(start, repository)
     if plain_token(last) { return Credential { token: last } }

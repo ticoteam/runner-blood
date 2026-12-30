@@ -146,6 +146,13 @@ class Site(BaseHTTPRequestHandler):
     def at_closing(self, asked):
         self.reply(page("Closing", "<h1>Closing soon</h1><button onclick=window.close()>Finish</button>"))
 
+    def at_upload(self, asked):
+        """The page itself says what it was given."""
+        self.reply(page("Upload", "<h1>Send a file</h1><input type=file aria-label='Your file'><input aria-label=Plain><p id=got>nothing yet</p>",
+                        "document.querySelector('[type=file]').onchange=async e=>{const f=e.target.files[0],b=new Uint8Array(await f.arrayBuffer());"
+                        "const h=new Uint8Array(await crypto.subtle.digest('SHA-256',b));"
+                        "got.textContent='got '+f.name+' '+b.length+' '+[...h].map(x=>x.toString(16).padStart(2,'0')).join('')}"))
+
     def at_downloads(self, asked):
         self.reply(page("Downloads", "<h1>Files</h1><a href='/file?n=300000'>Get the file</a>"))
 

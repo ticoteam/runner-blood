@@ -113,7 +113,7 @@ def credentials(root):
 
     configure(root, git_credentials="socket")
     one = {"HUB_TOKEN": "bearer-one"}
-    with Service(root, 9, grants()) as service:
+    with Service(root, 10, grants()) as service:
         assert stat.S_IMODE(service.path.lstat().st_mode) == 0o600
         assert service.ask('{"token":"bearer-one","repository":"fixture/project"}') == {"token": "t-project"}
         assert service.ask("[1]") == {"error": "bad request"}
@@ -124,6 +124,9 @@ def credentials(root):
         assert found.stdout == "username=x-access-token\npassword=t-project\n" and not found.stderr
         other = run(root, *arguments, stdin=request.replace("project", "other"), env=one)
         assert other.stdout == "quit=true\n" and other.stderr.startswith(MISSING + ": fixture/other is not in")
+        # The token a turn started with does not overrule that, because it says nothing of its repositories.
+        kept = run(root, *arguments, stdin=request.replace("project", "other"), env=dict(one, GH_TOKEN="t-start"))
+        assert kept.stdout == "quit=true\n" and kept.stderr == other.stderr
         withheld = run(root, *arguments, stdin=request, env={"HUB_TOKEN": "bearer-two"})
         assert withheld.stdout == "quit=true\n" and "Bot history is off" in withheld.stderr
         # Git itself speaks the protocol through the same kind of helper line.
@@ -132,7 +135,7 @@ def credentials(root):
             ["/usr/bin/git", "-c", f"credential.helper={helper}", "-c", "credential.useHttpPath=true", "credential", "fill"],
             cwd=root, env=dict(ENV, **one), input=request, capture_output=True, text=True, timeout=20)
         assert "password=t-project" in filled.stdout, filled.returncode
-    assert service.served == 9
+    assert service.served == 10
 
     # A company without the GitHub App leaves this computer its own sign-in.
     home = root / "home"
@@ -160,6 +163,9 @@ def credentials(root):
         assert run(root, *arguments[:-1], verb, stdin=request, env=one).stdout == ""
     gone = run(root, *arguments, stdin=request, env=one)
     assert gone.stdout == "quit=true\n" and "did not answer" in gone.stderr
+    # Without the runner it is all there is.
+    start = run(root, *arguments, stdin=request, env=dict(one, GH_TOKEN="t-start"))
+    assert start.stdout.endswith("password=t-start\n")
     # A held token needs ten minutes. The start-of-turn one is the last resort.
     rows = [dict(token="t-held", repositories=["fixture/project"], expires_at="2999-01-01T00:00:00Z")]
     held = run(root, *arguments, stdin=request, env={"TICO_GITHUB_TOKENS": json.dumps(rows)})

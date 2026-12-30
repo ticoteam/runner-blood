@@ -177,6 +177,11 @@ class Browser:
             raise Fault("Could not compute content quads.")
         return {"quads": [[1, 1, 1, 1, 1, 1, 1, 1], [10, 10, 30, 10, 30, 20, 10, 20]]}
 
+    def do_DOM_setFileInputFiles(self, params, target):
+        assert params["objectId"].startswith("file"), params
+        note("attached", files=[[path, hashlib.sha256(Path(path).read_bytes()).hexdigest()] for path in params["files"]])
+        return {}
+
     def do_Input_insertText(self, params, target):
         note("typed", text=params["text"], session=target)
         return {}
@@ -203,7 +208,7 @@ class Browser:
         if "__runnerRefs = refs" in script:
             return self.value({"text": '# Sign in\n[e1] textbox "Password" (filled)\n[e2] button "Go"\n[e3] textbox "Name"', "more": False})
         if found:
-            kind = {1: "password", 2: "button", 3: "name"}.get(int(found.group(1)))
+            kind = {1: "password", 2: "button", 3: "name", 4: "file"}.get(int(found.group(1)))
             return self.object(kind, number)
         if "__runnerCovered = [...covered]" in script:
             note("cover", target=target)
@@ -241,6 +246,8 @@ class Browser:
         if "this.click()" in script:
             note("press", kind_of=kind)
             return self.value(True)
+        if "=== 'file'" in script and "selectAllChildren" not in script:
+            return self.value(kind == "file")
         assert "selectAllChildren" in script, script
         return self.value(kind != "button")
 

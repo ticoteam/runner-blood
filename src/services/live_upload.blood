@@ -1,0 +1,91 @@
+namespace runner.live
+
+// A file for a page's file field. Its bytes come in on stdin with the command,
+// so no path in a command is ever opened. Chrome reads the file when the page
+// sends it, which can be long after, so it lies in the browser's own profile
+// until the session ends.
+priv const UPLOAD_LIMIT: u64 = 25000000
+
+priv const TAKES_FILE: str = r#"function () { return this.isConnected && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file' && !this.disabled; }"#
+
+priv struct Held {
+    bytes: Vec<u8> = []
+    count: u64 = 0
+}
+
+// One piece of the file. A command line is far shorter than a file may be.
+priv fn upload_hold(mut held: Held, command: std.json.Value) -> Verdict {
+    if flag(command, "first") { held.bytes = [] }
+    let piece = std.enc.base64_decode_vec(text(command, "data"), .Standard) catch { _ => return faulted("bad_request", "The file is not base64") }
+    if held.bytes.len() + piece.len() > UPLOAD_LIMIT {
+        held.bytes = []
+        return faulted("too_large", "The file is over 25 MB")
+    }
+    for byte in piece { held.bytes.push(byte) }
+    Verdict {}
+}
+
+priv fn upload_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(".") { return false }
+    let bytes: [u8] = name
+    for c in bytes { if c < 32 || c == '/' || c == 127 { return false } }
+    true
+}
+
+priv fn uploads_folder(profile: str) -> str { std.path.join(profile, "uploads") }
+
+priv fn uploads_cleared(profile: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(uploads_folder(profile))) is .Ok(_) { let _ = try std.sys.Fs.remove_tree(uploads_folder(profile)) }
+}
+
+// Where the held file lies now, or nothing.
+priv fn upload_kept(mut held: Held, profile: str, name: str) -> str needs { Sys, std.sys.Fs } {
+    let bytes = std.mem.take(mut held.bytes)
+    if !upload_name(name) { return "" }
+    held.count += 1
+    let root = uploads_folder(profile)
+    let folder = std.path.join(root, "${held.count}")
+    if Sys.private_dir(root) != 1 || Sys.private_dir(folder) != 1 { return "" }
+    let path = std.path.join(folder, name)
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return "" }
+    path
+}
+
+priv fn page_upload(mut t: Tab, mut c: Cdp, mut held: Held, profile: str, element: str, name: str) -> Verdict needs { Sys, std.sys.Fs } {
+    let object = element_object(mut t, mut c, element)
+    if object.is_empty() { return faulted("stale_ref", "Read the page again: this reference is no longer valid") }
+    if call_on(mut c, t.session, object, TAKES_FILE) != .Bool(true) { return faulted("no_field", "This element does not take a file") }
+    let path = upload_kept(mut held, profile, name)
+    if path.is_empty() { return faulted("upload_failed", "The file could not be kept") }
+    let before = tab_mark(mut t, mut c)
+    let set = page_call(mut c, "DOM.setFileInputFiles", "{\"files\":[${quote(path)}],\"objectId\":${quote(object)}}", t.session)
+    if !set.ok { return faulted("upload_failed", "The page did not take the file") }
+    page_settled(mut t, mut c, before, false)
+    page_after(mut t, mut c, before)
+}
+
+test "a file arrives in pieces and stays within its limit" {
+    let held = Held {}
+    assert upload_hold(mut held, json(r#"{"first":true,"data":"YWJj"}"#)).code.is_empty()
+    assert upload_hold(mut held, json(r#"{"data":"ZGU="}"#)).code.is_empty() && held.bytes.len() == 5
+    assert upload_hold(mut held, json(r#"{"data":"?"}"#)).code == "bad_request"
+    assert upload_hold(mut held, json(r#"{"first":true,"data":"eg=="}"#)).code.is_empty() && held.bytes.len() == 1
+    held.bytes = Vec.filled(UPLOAD_LIMIT, 0)
+    assert upload_hold(mut held, json(r#"{"data":"eg=="}"#)).code == "too_large" && held.bytes.is_empty()
+}
+
+test "an upload never leaves its own folder" {
+    for bad in ["", "..", ".hidden", "a/b", "/etc/passwd", "a\nb"] { assert !upload_name(bad) }
+    assert upload_name("Invoice 3.pdf")
+    provide { Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let held = Held { bytes: [1, 2] }
+        assert upload_kept(mut held, dir.path(), "../x").is_empty() && held.bytes.is_empty()
+        held.bytes = [1, 2]
+        let path = upload_kept(mut held, dir.path(), "x.bin")
+        assert path == std.path.join(dir.path(), "uploads/1/x.bin") && std.sys.Fs.read(path)?.len() == 2
+        uploads_cleared(dir.path())
+        assert !std.sys.Fs.exists(uploads_folder(dir.path()))
+    }
+}
