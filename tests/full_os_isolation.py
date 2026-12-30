@@ -106,8 +106,10 @@ def sweeping(root):
     mine = [escaped(mark, "a", "polite"), escaped(mark, "b", "stubborn")]
     theirs = escaped(other, "c", "polite")
     plain = subprocess.Popen(["/bin/sleep", "120"])
+    # Any computer can have a process that ended and was never collected.
+    ended = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
     try:
-        assert all(alive(pid) for pid in [*mine, theirs])
+        assert gone(ended.pid) and all(alive(pid) for pid in [*mine, theirs])
         report, again = operations(root, dict(op="sweep_turn", turn_mark=mark), dict(op="sweep_turn", turn_mark=mark))
         assert report["stopped"] == 2 and report["left"] == 0, report
         assert report["text"].startswith("Turn ended: stopped 2 processes it left running: ")
@@ -116,7 +118,7 @@ def sweeping(root):
         assert all(gone(pid) for pid in mine)
         assert alive(theirs) and plain.poll() is None
         kept, = operations(root, dict(op="sweep_turn", turn_mark=other, keep=[theirs]))
-        assert kept == {"stopped": 0, "left": 0} and alive(theirs)
+        assert kept == {"stopped": 0, "left": 0} and alive(theirs), kept
         assert operations(root, dict(op="sweep_turn", turn_mark="x")) == [{"error": "invalid_mark"}]
         # One request can name several turns and still spares every other one.
         third, fourth = uuid.uuid4().hex, uuid.uuid4().hex
@@ -125,6 +127,7 @@ def sweeping(root):
         assert both["stopped"] == 2 and both["left"] == 0, both
         assert all(gone(pid) for pid in mine) and alive(theirs) and plain.poll() is None
     finally:
+        ended.wait()
         plain.kill()
         plain.wait()
         for pid in [*mine, theirs]:

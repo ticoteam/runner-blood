@@ -744,8 +744,11 @@ static char *task_environment(pid_t pid, size_t *size) {
 #elif defined(__APPLE__)
 static void fill_task(const struct kinfo_proc *row, struct task *t) {
     pid_t pid = row->kp_proc.p_pid;
+    /* The system names no session for a process that has ended but that its
+     * parent has not collected yet. One such process must not spoil the table. */
+    pid_t session = getsid(pid);
     *t = (struct task){.pid = pid, .parent = row->kp_eproc.e_ppid, .group = row->kp_eproc.e_pgid,
-        .session = getsid(pid), .uid = row->kp_eproc.e_ucred.cr_uid, .zombie = row->kp_proc.p_stat == SZOMB,
+        .session = session < 0 ? 0 : session, .uid = row->kp_eproc.e_ucred.cr_uid, .zombie = row->kp_proc.p_stat == SZOMB,
         .start = (uint64_t)row->kp_proc.p_starttime.tv_sec * 1000000 + (uint64_t)row->kp_proc.p_starttime.tv_usec};
     plain_name(t->name, sizeof t->name, row->kp_proc.p_comm);
 }
@@ -878,10 +881,20 @@ static int write_table(FILE *out, const char *mark, const char *group, uint64_t 
 #elif defined(__APPLE__)
     int key[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
     size_t size = 0;
-    if (sysctl(key, 3, NULL, &size, NULL, 0)) return 0;
-    size += size / 4;
-    struct kinfo_proc *rows = malloc(size);
-    if (!rows || sysctl(key, 3, rows, &size, NULL, 0)) { free(rows); return 0; }
+    struct kinfo_proc *rows = NULL;
+    /* Processes that start between the two calls can outgrow the room. */
+    for (int tries = 0; !rows && tries < 5; ++tries) {
+        if (sysctl(key, 3, NULL, &size, NULL, 0)) return 0;
+        size += size / 4;
+        rows = malloc(size);
+        if (!rows) return 0;
+        if (!sysctl(key, 3, rows, &size, NULL, 0)) break;
+        int full = errno == ENOMEM;
+        free(rows);
+        rows = NULL;
+        if (!full) return 0;
+    }
+    if (!rows) return 0;
     for (size_t i = 0; ok && i < size / sizeof *rows; ++i) {
         struct task t;
         size_t before = 0;
