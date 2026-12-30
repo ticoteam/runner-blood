@@ -107,6 +107,14 @@ test "a checkout's commit is read from its branch, loose or packed" {
         let marks = folder_marks("$root/tasks/t1/web")
         assert marks.len() == 1 && marks[0].run == "run-1" && marks[0].since == first && marks[0].granted == ["key-1"]
         assert folder_marks("$root/tasks/t1").is_empty() && write_mark("$root/tasks", "run-1", "", [])
+        // A repository that lies elsewhere has its marks there. One that is not
+        // to be found can take none, and is never taken for one without marks.
+        std.sys.Fs.make_dir_all("$root/apart")?
+        std.sys.Fs.make_dir_all("$root/tasks/t2")?
+        std.sys.Fs.write_durable("$root/tasks/t2/.git", "gitdir: $root/apart\n", .Stable)?
+        assert write_mark("$root/tasks/t2", "run-2", "", []) && folder_marks("$root/tasks/t2").len() == 1 && guard_readable("$root/tasks/t2")
+        std.sys.Fs.write_durable("$root/tasks/t2/.git", "gitdir: $root/gone\n", .Stable)?
+        assert !write_mark("$root/tasks/t2", "run-2", "", []) && !guard_readable("$root/tasks/t2") && guard_readable("$root/tasks")
     }
 }
 
