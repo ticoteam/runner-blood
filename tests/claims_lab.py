@@ -3,10 +3,12 @@
 
 No turn runs here: this is the hub and the road alone. `ways` are (asks open at once, turns in one answer). More than one
 turn in an answer is a trial patch of the hub (`serve`), one ordinary claim after another in the same request."""
+import cProfile
 import http.client
 import json
 import os
 from pathlib import Path
+import pstats
 import secrets
 import statistics
 import sys
@@ -16,7 +18,7 @@ import time
 
 sys.dont_write_bytecode = True
 WAY, COUNT = .020, 20
-WAYS = [(1, 1), (2, 1), (3, 1), (4, 1), (1, 4), (1, 8), (2, 4)]
+WAYS = [(1, 1)]
 
 
 def serve():
@@ -25,7 +27,7 @@ def serve():
     from starlette.requests import Request
     book, lock, here = open(os.environ["LAB_BOOK"], "a", buffering=1), threading.Lock(), threading.local()
     acquire, release, claim = store.WriterGate.acquire, store.WriterGate.release, routes._claim
-    writes = [0]
+    writes, profile = [0], cProfile.Profile()
 
     def acquired(self):
         began = time.monotonic()
@@ -38,6 +40,8 @@ def serve():
         here.held = getattr(here, "held", 0) + time.monotonic() - self.since
         release(self)
 
+    given = [0]
+
     def claimed(request, body, deps):
         here.waited = here.held = here.writes = 0
         began, own = time.monotonic(), time.thread_time()
@@ -45,10 +49,14 @@ def serve():
         key, answers = request.headers.get("idempotency-key"), []
         for number in range(turns):
             headers = [pair for pair in request.scope["headers"] if pair[0] != b"idempotency-key"]
-            answer = claim(Request({**request.scope, "headers": [*headers, (b"idempotency-key", f"{key}{number}".encode())]}), body, deps)
+            answer = profile.runcall(claim, Request({**request.scope, "headers": [*headers, (b"idempotency-key", f"{key}{number}".encode())]}), body, deps)
             if not answer.get("attempt"):
                 break
             answers.append(answer["attempt"])
+        if answers:
+            given[0] += 1
+            if given[0] % 20 == 0:
+                profile.dump_stats(os.environ["LAB_BOOK"] + ".profile")
         with lock:
             book.write(json.dumps(dict(turns=len(answers), ms=1000 * (time.monotonic() - began), own=1000 * (time.thread_time() - own),
                                        waited=1000 * here.waited, held=1000 * here.held, writes=here.writes, all_writes=writes[0])) + "\n")
@@ -154,7 +162,7 @@ def main(runner):
         settle()
         table = {}
         for turn in range(4):
-            for count in (1, 5, 20):
+            for count in (20,):
                 for way in WAYS[turn % len(WAYS):] + WAYS[:turn % len(WAYS)]:
                     if count < 20 and way[1] > 1 and turn > 1:
                         continue
@@ -173,6 +181,9 @@ def main(runner):
                     settle()
         for (count, way), rows in sorted(table.items()):
             print(count, "turns", way, len(rows), "x", json.dumps({name: round(statistics.median(row[name] for row in rows), 1) for name in rows[0]}), flush=True)
+        for order in ("cumulative", "tottime"):
+            pstats.Stats(str(book) + ".profile").sort_stats(order).print_stats(70)
+        pstats.Stats(str(book) + ".profile").print_callers("method 'execute' of")
     except BaseException:
         print("\n".join(line[:300] for line in computer.log.read_text(errors="replace").splitlines()[-30:]))
         print(hub.tail(40))
