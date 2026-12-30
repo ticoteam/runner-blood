@@ -42,15 +42,21 @@ jobs:
       - name: Break its network
         if: matrix.part == 'network'
         run: python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 120
+      # The clock is a library loaded into the runner, and a static program loads none.
+      - id: dynamic
+        uses: ./.github/actions/rust-runner
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network' && matrix.runner == 'rust'"
+        with:
+          dynamic: 'true'
       - name: Break its network and move its clock
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && steps.dynamic.outcome != 'failure' && matrix.part == 'network'"
         run: |
-          python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 60 --rate .05 \
+          python3 -B tests/real_network_faults.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --seconds 60 --rate .05 \
             --clock /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
-      # Rust's threads and memory still rise in its first minutes under load, so it needs a longer run to be judged.
+      # Rust makes its last threads after five minutes under load, and the first fifth of a soak is not judged.
       - name: Show that the soak measures
         if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
-        run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 40 --connection-files 1' || '--minutes 2' }}
+        run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 32 --connection-files 1' || '--minutes 2' }}
   # Half an hour of load on every push to the main branch of this work, and elsewhere when a commit asks for it.
   soak:
     if: >-
@@ -73,9 +79,9 @@ jobs:
         if: matrix.runner == 'blood'
       - uses: ./.github/actions/rust-runner
         if: matrix.runner == 'rust'
-      # Rust's allocator keeps a heap for each thread and takes about half an hour to have made them all, so it runs
-      # for long enough to show that they stop.
-      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 90 --connection-files 1' || '--minutes 32' }}
+      # The released Rust runner has one heap for all threads, as musl does it, and its memory is level after eight
+      # minutes. A build for glibc has a heap for each thread and needs an hour and a half to show the same.
+      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --minutes 32 ${{ matrix.runner == 'rust' && '--connection-files 1' || '' }}
   sanitizers:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
     concurrency:
