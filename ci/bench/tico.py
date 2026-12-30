@@ -213,9 +213,20 @@ def computer_of(real_hub, company, build, python, providers=None):
         (made.bin / "codex").write_text(f"#!{python} -IS\nimport runpy, sys\nsys.argv.insert(1, {str(made.root)!r})\n"
                                         f"runpy.run_path({str(HERE / 'codex.py')!r}, run_name='__main__')\n")
     if build["kind"] == "rust":
-        # The Rust runner reads files of its own revision's checkout.
+        # The Rust runner reads files of its own revision's checkout, and the release it reports is the tag there.
         made.env["TICO_ROOT"] = str(build["folder"] / "source")
     return made
+
+
+def reported(hub, computer, build, seconds=60):
+    """Wait until the hub has the release that this build must report. Tico gives work that a restart cut off out again
+    at once only to a runner of 0.7.0 or later, so a wrong release would measure another hub."""
+    end = time.monotonic() + seconds
+    while not (rows := hub.rows("SELECT release, kind FROM runner_versions WHERE runner_id=? AND release<>''", computer.id)):
+        assert time.monotonic() < end, f"{build['label']} told the hub no release"
+        time.sleep(.2)
+    print("the hub has", build["label"], "as release", rows[0]["release"], rows[0]["kind"], flush=True)
+    assert rows[0]["release"] == build["release"], f"{build['label']} is release {rows[0]['release']} to the hub, not {build['release']}"
 
 
 def kind_of(request):
@@ -513,6 +524,7 @@ def main():
             first = Session(relay, computer, bots[build["label"]][1], "p")
             first.turn("short")
             first.watch.close()
+            reported(company.hub, computer, build)
             assert computer.stop() == 0, "the runner did not stop cleanly"
         places = orders(len(builds))
         for number in range(plan["rounds"]):

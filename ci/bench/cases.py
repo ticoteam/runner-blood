@@ -477,6 +477,7 @@ def main():
             computer.env["TICO_STOP_DRAIN"] = "1"  # a stop lets running turns end, as an update does
             computer.start()
             computers[build["label"]] = computer, [computer.bot(f"{build['label']}-{index}") for index in range(AGENTS + 1)]
+            tico.reported(company.hub, computer, build)
             assert computer.stop() == 0, "the runner did not stop cleanly"
         places = orders(len(builds))
         for step, case in enumerate([*MIXES, "things"]):

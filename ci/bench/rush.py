@@ -367,6 +367,7 @@ def main():
                 # Everyone has written to their agent before, so there is a conversation to go on with.
                 with ThreadPoolExecutor(7) as pool:
                     list(pool.map(Agent.open, agents))
+                tico.reported(company.hub, computer, build)
                 assert computer.stop() == 0, "the runner did not stop cleanly"
             except Exception:
                 explain(computer)

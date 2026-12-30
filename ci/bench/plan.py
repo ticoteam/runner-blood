@@ -1,4 +1,5 @@
-"""Turns ci/bench.json into the job lists of the workflow. A build is named by its full commit.
+"""Turns ci/bench.json into the job lists of the workflow. A build is named by its full commit, and `release` is what it
+must tell the hub: the Tico release that a Rust build is stamped and tagged with, or what Blood says of itself.
 
 `old` names the build that no other may be worse than, and `again` a second copy
 of it. How far the two copies differ is the noise that table.py allows for.
@@ -15,11 +16,12 @@ assert len(set(labels)) == len(labels) and 2 <= len(labels) <= 8, "two to eight 
 for build in config["builds"]:
     assert re.fullmatch(r"[a-z0-9-]{1,20}", build["label"]), build
     assert re.fullmatch(r"[0-9a-f]{40}", build["sha"]) and build["kind"] in ("rust", "blood"), build
+    assert re.fullmatch(r"\d+\.\d+\.\d+", build["release"]) or build["kind"] == "blood" and build["release"] == "dev", build
 assert all(pair[0] in labels and pair[1] in labels for pair in config["compare"]), "a comparison names an unknown build"
 if "old" in config or "again" in config:
     old, again = (next((build for build in config["builds"] if build["label"] == config.get(key)), None) for key in ("old", "again"))
     assert old and again, "`old` and `again` name two of the builds, both or neither"
-    assert old is not again and (old["kind"], old["sha"]) == (again["kind"], again["sha"]), "`again` is a second copy of `old`"
+    assert old is not again and all(old[key] == again[key] for key in ("kind", "sha", "release")), "`again` is a second copy of `old`"
 # Its bootstrap sets the compiler for the whole build job.
 assert len({build["sha"] for build in config["builds"] if build["kind"] == "blood"}) <= 1, "one Blood revision at a time"
 # Other branches need the hosted machines too.
@@ -38,7 +40,7 @@ if tico["workers"]:
     assert tico["turns"].get("back", 1) <= 12, "`back` has twelve agents, and each has one turn that counts"
 assert 0 <= config["workers"] <= 10 and 1 <= config["passes"] <= 2 and 1 <= config["build_repeats"] <= 5
 sources = " ".join(sorted({f"{build['kind']}={build['sha']}" for build in config["builds"]}))
-rust = " ".join(f"{build['label']}={build['sha']}" for build in config["builds"] if build["kind"] == "rust")
+rust = " ".join(f"{build['label']}={build['sha']}={build['release']}" for build in config["builds"] if build["kind"] == "rust")
 print("repeats=" + json.dumps(list(range(1, config["build_repeats"] + 1))))
 print("sources=" + sources)
 print("workers=" + json.dumps(list(range(config["workers"]))))

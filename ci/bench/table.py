@@ -92,7 +92,7 @@ def main():
         return
     # Also with --short: a build for another C library is another runner.
     for label in labels:
-        for what in sorted({f"{row['target']}, {'static' if row['linked'] == 'static' else 'dynamic'}, {row['tool']}" for row in built if row["label"] == label}):
+        for what in sorted({f"{row['target']}, {'static' if row['linked'] == 'static' else 'dynamic'}, {row['tool']}; the hub has it as release {row['release']}" for row in built if row["label"] == label}):
             print(f"- Built: {label} for {what}")
     print("\n## The runner alone, against a stand-in hub\n")
     head = ["Measure", "Turns", *labels, *(f"{a} minus {b}" for a, b in pairs), *(["Worse than the old runner"] if old else [])]

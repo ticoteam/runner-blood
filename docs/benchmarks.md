@@ -44,10 +44,10 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
 ```json
 {
   "builds": [
-    {"label": "rust-base", "kind": "rust", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"},
-    {"label": "rust-final", "kind": "rust", "sha": "FULL COMMIT OF TICO"},
-    {"label": "blood-final", "kind": "blood", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
-    {"label": "rust-again", "kind": "rust", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"}
+    {"label": "rust-base", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"},
+    {"label": "rust-final", "kind": "rust", "release": "0.7.0", "sha": "FULL COMMIT OF TICO"},
+    {"label": "blood-final", "kind": "blood", "release": "dev", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
+    {"label": "rust-again", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"}
   ],
   "old": "rust-base",
   "again": "rust-again",
@@ -61,6 +61,19 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "rush": {"workers": 6}
 }
 ```
+
+`release` is the release that the hub must have on record for a build. A Rust build is
+stamped with it, as Tico's release job does, and its checkout gets that tag, which is
+where a runner on Linux reads what it reports. Blood reports `dev`, as it has no release
+number. Before anything is measured, each part checks the hub's own record.
+
+**The restart case differs by release on purpose.** From
+[Tico #58](https://github.com/ticoteam/tico/pull/58) the hub gives work that a killed
+runner had out again at once, but only to a runner of 0.7.0 or later, because an older
+one may leave the old turn running. All others wait for the hub's pass every 10 seconds.
+So with a hub that has #58 the old Rust runner waits, as it does for people who have it,
+and so does Blood as long as it reports `dev`. That wait is the hub's answer to a
+version, not the speed of the runner.
 
 Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
 for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
@@ -355,7 +368,14 @@ which is the smallest difference it can show.
 
 ## The runner alone
 
-Every build is an optimized build of its own commit on `ubuntu-24.04` x64. Both
+Every build is an optimized build of its own commit on `ubuntu-24.04` x64. Rust is
+built as Tico's `native-linux` job releases it: Rust 1.99, `--release --locked`, for
+`x86_64-unknown-linux-musl` with `musl-gcc`, one static program with the C library and
+allocator of musl. The settings are the same at `975f354` and today. A build made here
+of `8a33aaa` has the size of the one Tico's CI made, to the byte and in every section.
+They differ in the paths of the source.
+Blood is linked to the system's libraries, as it ships. The table names target, linking
+and compiler of every build. Both
 runners talk plain HTTP on loopback to one hub stand-in (`ci/bench/hub.py`) and
 start one stand-in Pi written in C (`ci/bench/pi.c`). No model, account or live
 hub is involved.
@@ -401,12 +421,18 @@ busy the machine is.
   favours Blood after many conversations. Kept providers have a row, and fewer
   counts as worse, because those conversations start cold. The stand-in Pi is
   tiny. A real one takes far more memory than the row with providers shows.
-- Blood uses the system's SQLite and libcurl. Rust carries its own. The row
+- Blood uses the system's SQLite, libcurl and C library. Rust carries its own. The row
   "binary and the shared libraries it needs" covers the same code for both.
 - Bots are plain folders. Refreshing a Git checkout, isolation between bots, TLS
   and other providers than Pi are not measured.
 
 ## First run, 29 December 2026
+
+**No number of Rust in this run, or in any run before 30 December 2026, is of the runner
+Tico ships.** Those builds had glibc and Rust 1.100, not musl and Rust 1.99. Memory,
+processor time, build time and size differ for sure, and times may. Differences to Blood
+are as wrong. The two small runs above are concerned too. What they proved of the harness
+stands.
 
 This run is of the runner alone, before the second old copy, the paired build
 times and the readiness rule. **Rust's cold start to first claim and to a provider

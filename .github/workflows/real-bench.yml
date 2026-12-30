@@ -5,7 +5,7 @@ name: Real benchmark
 # it, for a merge. docs/benchmarks.md says how to read it.
 on:
   push:
-    branches: [mchusma/prod-next-musl-bench]
+    branches: [mchusma/prod-bench, mchusma/runner-blood]
     paths: [ci/bench.json]
 permissions:
   contents: read
@@ -144,7 +144,12 @@ jobs:
             git -C "$1" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$2"
             git -C "$1" checkout -q FETCH_HEAD
           }
-          for pair in $RUST; do fetch "$RUNNER_TEMP/builds/${pair%%=*}/source" "${pair#*=}"; done
+          # LABEL=COMMIT=RELEASE. A runner on Linux reports the tag of its checkout as its release.
+          for build in $RUST; do
+            IFS== read -r label commit release <<< "$build"
+            fetch "$RUNNER_TEMP/builds/$label/source" "$commit"
+            git -C "$RUNNER_TEMP/builds/$label/source" tag "v$release"
+          done
           fetch "$RUNNER_TEMP/hub" "$HUB"
           python3 -m venv "$RUNNER_TEMP/hub-venv"
           python3 -m pip install --disable-pip-version-check -q uv==0.13.9
@@ -206,11 +211,13 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP"/builds/*/runner
           # The Rust runner reads files of its own revision's checkout.
-          for pair in $RUST; do
-            source="$RUNNER_TEMP/builds/${pair%%=*}/source"
+          for build in $RUST; do
+            IFS== read -r label commit release <<< "$build"
+            source="$RUNNER_TEMP/builds/$label/source"
             git init -q "$source"
-            git -C "$source" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "${pair#*=}"
+            git -C "$source" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$commit"
             git -C "$source" checkout -q FETCH_HEAD
+            git -C "$source" tag "v$release"
           done
           if ! ldconfig -p | grep -q 'libcurl\.so\.4 '; then exit 1; fi
       - run: python3 -B ci/bench/trial.py "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results"

@@ -5,7 +5,8 @@ version, so none is always first. Every build uses the same target path and each
 of one commit then give the same file.
 
 Rust is built as Tico releases it for Linux (native-linux in its ci.yml): the newest Rust 1.99, a static program for
-musl, and musl-gcc for the C in it. So its C library and its allocator are those of production."""
+musl, and musl-gcc for the C in it. So its C library and its allocator are those of production. TICO_VERSION stamps the
+release into it, as there."""
 import hashlib
 import json
 import os
@@ -74,20 +75,24 @@ def make(build, place):
         target.mkdir()
         command = ["blood", "build", "--release", "runner.main", "-o", binary]
         tool, triple = "blood " + said("blood", "--version", cwd=where), "x86_64-unknown-linux-gnu"
+    env = dict(released, TICO_VERSION="v" + build["release"]) if kind == "rust" else None
     # What the build before this one wrote is on the disk before the clock starts.
     os.sync()
     begin = time.monotonic()
-    subprocess.run(command, cwd=where, check=True, env=released if kind == "rust" else None)
+    subprocess.run(command, cwd=where, check=True, env=env)
     seconds = time.monotonic() - begin
     shutil.copy(binary, kept / "runner")
     stripped = kept / "stripped"
     subprocess.run(["strip", "-o", stripped, binary], check=True)
     link = linked(binary)
     assert (link == "static") == (kind == "rust"), f"{label} is linked with {link}"
+    if kind == "rust":
+        stamp = said(kept / "runner", "--release")
+        assert stamp == build["release"], f"{label} says it is release {stamp}"
     libraries = {} if link == "static" else {
         Path(path).name: Path(path).stat().st_size
         for path in re.findall(r"(/\S+) \(0x", said("ldd", kept / "runner")) if not BASE.search(path)}
-    row = dict(label=label, kind=kind, sha=build["sha"], repeat=repeat, place=place, build_seconds=seconds,
+    row = dict(label=label, kind=kind, sha=build["sha"], release=build["release"], repeat=repeat, place=place, build_seconds=seconds,
                size=binary.stat().st_size, stripped_size=stripped.stat().st_size,
                size_with_libraries=stripped.stat().st_size + sum(libraries.values()),
                sha256=hashlib.sha256(binary.read_bytes()).hexdigest(), tool=tool, target=triple, linked=link,
