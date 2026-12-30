@@ -1376,6 +1376,99 @@ def several_turns_of_one_bot(company):
     assert not (Path(main) / ".git/index.lock").exists()
 
 
+def aged(folder, days=2):
+    """This worktree as if nothing had touched it for some days."""
+    kept = Path((folder / ".git").read_text().strip().removeprefix("gitdir: "))
+    when = time.time() - days * 86400
+    for path in (*folder.iterdir(), kept / "index", kept / "logs/HEAD", folder):
+        os.utime(path, (when, when), follow_symlinks=False)
+
+
+@case
+def old_session_folders(company):
+    """A bot's worktree of a finished task goes when no turn's end takes it, as after a stop. One with work that is
+    nowhere else stays, and so does one that a turn uses. The hub is told how many there are and how large."""
+    hub, computer = company.hub, company.computer("folders").enrol().start()
+    other = company.computer("elsewhere").enrol().start()
+    computer.bot("folders", origin=company.root / "folders.git")
+    computer.bot("leaver", origin=company.root / "leaver.git")
+    computer.bot("crowd", origin=company.root / "crowd.git")
+    git("clone", "-q", str(company.root / "leaver.git"), str(other.projects / "bot-leaver"), cwd=other.projects)
+
+    def task(slug, name, step="true", **more):
+        steps = " ".join(f"{key}={quote(value, safe='')}" for key, value in dict(sh=step, **more).items())
+        made = hub.call("POST", "tasks", dict(title=f"Task {name}", owner="bot:" + slug, message=f"acme-do {name} {steps}"))
+        return made["task"]["id"]
+
+    def folder_of(name):
+        folder = Path(eventually(lambda: computer.journal("start", name), 120, f"task {name} never began")[0]["cwd"])
+        assert folder.parent.parent == computer.projects / "sessions", folder
+        return folder
+
+    def over(task):
+        eventually(lambda: hub.rows("SELECT 1 FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task), 120, "a task never ended")
+
+    def close(task):
+        hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
+
+    made = {name: task("folders", name, step) for name, step in (
+        ("sold", "true"), ("drafted", "echo draft > draft.txt"), ("open", "true"),
+        ("built", "echo node_modules > .gitignore && git add .gitignore && " + COMMIT.format(".gitignore") + " && git push -q && "
+                  "mkdir node_modules && echo x > node_modules/a.js"))}
+    made["left"] = task("leaver", "left")
+    folders = {name: folder_of(name) for name in made}
+    for name in made.values():
+        over(name)
+    time.sleep(3)  # what follows a turn: its push and its look at the folder
+    assert computer.stop() == 0
+    assert all(folder.is_dir() for folder in folders.values()), folders
+    for name in ("sold", "drafted", "built"):
+        close(made[name])
+    move(hub, "leaver", other)
+    aged(folders["left"])
+    # More worktrees than a bot may keep. The one that was not used for longest holds a commit that is nowhere else.
+    known = hub.rows("SELECT id FROM bots WHERE slug='crowd'")[0]["id"]
+    main, crowd = computer.projects / "bot-crowd", computer.projects / f"sessions/bot-{known}"
+    for number in range(31):
+        git("worktree", "add", "-q", "-b", f"tico-session/crowd-{number}", str(crowd / f"crowd-{number}"), "origin/main", cwd=main)
+        if number == 0:
+            (crowd / "crowd-0/one.txt").write_text("one\n")
+            git("add", "-A", cwd=crowd / "crowd-0")
+            git("commit", "-q", "-m", "Only here", cwd=crowd / "crowd-0")
+        aged(crowd / f"crowd-{number}", 60 - number)
+    commit = tip(crowd / "crowd-0")
+
+    computer.start()
+
+    def gone(name):
+        return not (folders.get(name) or crowd / name).exists()
+    for name in ("sold", "built", "left", "crowd-0"):
+        eventually(lambda: gone(name), 240, lambda: f"the worktree {name} stays though nobody needs it: {crowd.parent}: "
+                   + ", ".join(sorted(str(path.relative_to(crowd.parent)) for path in crowd.parent.glob("*/*"))))
+    assert (folders["drafted"] / "draft.txt").read_text() == "draft\n" and folders["open"].is_dir(), folders
+    assert git_said(main, "for-each-ref", "--contains", commit), "the commit of a worktree that went is lost"
+    left = sorted(path.name for path in crowd.iterdir() if path.is_dir())
+    assert len(left) >= 29 and "crowd-30" in left, left
+    told = eventually(lambda: (json.loads(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"]
+                                          or "{}").get("session_worktrees") or {}).get("bots"), 120, "the hub was told of no worktree")
+    print("  told", json.dumps(told))
+    assert told[known]["count"] >= 29 and told[known]["bytes"] > 0, told
+
+    # A turn is at work in its worktree when its task ends. That one stays until the turn is over.
+    busy = task("folders", "busy", hold="busy")
+    folder = folder_of("busy")
+    eventually(lambda: computer.journal("hold", "busy"), 120, "the turn never began")
+    hub.change("UPDATE tasks SET status='closed' WHERE id=?", busy)
+    hub.change("UPDATE tasks SET status='closed' WHERE id=?", made["open"])
+    eventually(lambda: gone("open"), 240, "the worktree of the task that ended later stays")
+    assert folder.is_dir(), "a turn lost the folder it works in"
+    computer.release("busy")
+    over(busy)
+    assert hub.rows("SELECT state FROM attempts WHERE task_id=?", busy)[0]["state"] in GOOD
+    eventually(lambda: not folder.exists(), 240, "the worktree of the turn that is over stays")
+    assert (folders["drafted"] / "draft.txt").exists()
+
+
 @case
 def a_person_asks_a_quiet_computer(company):
     """A sign-in and a credential import begin at once though the computer asks for neither while its stream is up.

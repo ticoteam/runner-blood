@@ -618,14 +618,23 @@ def publish_task(place):
     assert said["finished"] and not remove() and (path / "work.txt").exists(), said
     (path / "work.txt").unlink(), (path / "memory/large.bin").unlink()
     # An ignored file is as much a person's as any other.
-    (place.main / ".git/info/exclude").write_text("*.local\n")
+    (place.main / ".git/info/exclude").write_text("*.local\nnode_modules\n")
     (path / "mine.local").write_text("mine")
     assert ask(closed=True)["finished"] and not remove() and (path / "mine.local").exists()
     (path / "mine.local").unlink()
+    # Git says nothing about an edit of a file that somebody marked as unchanged.
+    place.git("update-index", "--assume-unchanged", "AGENTS.md", cwd=path)
+    (path / "AGENTS.md").write_text("mine\n")
+    assert not remove() and (path / "AGENTS.md").read_text() == "mine\n"
+    place.git("update-index", "--no-assume-unchanged", "AGENTS.md", cwd=path)
+    place.git("checkout", "-q", "AGENTS.md", cwd=path)
+    # What a build made can be made again.
+    (path / "node_modules").mkdir()
+    (path / "node_modules/a.js").write_text("built\n")
     assert not ask()["finished"]
     # The push alone removes nothing, because the reports in it are still to be listed.
     assert ask(closed=True)["finished"] and path.exists()
-    assert remove() and not path.exists()
+    assert remove() and not path.exists() and not list(path.parent.iterdir())
     assert "tico-session/t-1" not in place.git("branch", "--list")
 
 
