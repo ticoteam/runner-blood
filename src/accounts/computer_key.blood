@@ -35,7 +35,7 @@ priv fn key_mark(key: str) -> str {
 priv fn key_given(body: std.json.Value) -> str {
     let shared = ""
     for item in rows(field(body, "credentials")) {
-        let value = string(item, "value").trim().to_owned()
+        let value = string(item, "value").trim()
         if string(item, "env") != "OPENAI_API_KEY" || value.is_empty() { continue }
         if value.contains("\n") || value.contains("\r") || value.contains("\0") { continue }
         if string(item, "source") == "computer" { return value }
@@ -78,7 +78,7 @@ priv fn key_stop(mut k: ComputerKey) needs { Local } {
 // Codex as this computer's own login finds it. False when there is none, or
 // when the registration keeps its logins in a folder of its own: a key of the
 // computer never goes into those.
-priv fn key_program(mut k: ComputerKey, base: RealTurn) -> bool needs { std.sys.Fs } {
+priv fn key_program(mut k: ComputerKey, base: RealTurn) -> bool needs { Local, std.sys.Fs } {
     let vars = real_inherited()
     k.program = account_program(base, "codex", mut vars)
     let home = vars.lookup("CODEX_HOME") ?? ""
@@ -188,7 +188,7 @@ test "only a login that a key made follows the key in Tico" {
     let old = key_mark("sk-old")
     assert key_step("sk-new", "", "out", false) == "login" && key_step("sk-new", old, "in", true) == "login"
     assert key_step("sk-old", old, "in", true).is_empty()
-    for done in ["", old, KEY_CLEARED] { assert key_step("sk-new", done, "in", false).is_empty() }
+    for done in ["", old.clone(), KEY_CLEARED] { assert key_step("sk-new", done, "in", false).is_empty() }
     assert key_step("", old, "in", true) == "logout" && key_step("", old, "in", false) == "keep"
     assert key_step("", old, "out", false) == "keep" && key_step("", old, "", false).is_empty()
     assert !key_mark("sk-old").contains("sk-old") && key_mark("") == KEY_CLEARED
