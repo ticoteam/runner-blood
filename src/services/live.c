@@ -42,6 +42,8 @@
 #include <sys/random.h>
 #endif
 
+void dev_files_back(void); /* src/host.c */
+
 enum { STDIO, LISTENER, SOCKET, UPSTREAM, CHILD, HOLD };
 enum { TAIL = 4096, RECORD = 16384 };
 
@@ -592,6 +594,7 @@ void *dev_live_spawn(const char *args, size_t an, const char *vars, size_t vn) {
         if (dup2(null, 0) >= 0 && dup2(null, 1) >= 0 && dup2(err[1], 2) >= 0 &&
             dup2(to[0], 3) >= 0 && dup2(from[1], 4) >= 0) {
             for (int fd = 5; fd < 16; ++fd) close(fd);
+            dev_files_back();
             execve(argv[0], argv, envp);
         }
         int code = errno;
