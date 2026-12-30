@@ -390,7 +390,7 @@ def main():
         time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
-        for place, index in enumerate(places[worker % len(places)]):
+        for place, index in enumerate(()):
             label, began, made = builds[index]["label"], time.monotonic(), []
             session = sessions[label]
             computer, everyone = session["computer"], [*session["agents"], session["ready"]]

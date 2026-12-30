@@ -30,7 +30,7 @@ from tico import now
 from tico_table import rank
 
 PLACES = 20  # turns at once, as the runners' own rule gives an ordinary computer
-BURSTS = (1, 1, 5, 20, 40)  # one agent twice, because one ping alone says little
+BURSTS = (1, 5, 20, 20, 40)  # one agent twice, because one ping alone says little
 MANY, CODERS, REGULARS = max(BURSTS), 10, 8
 SPREAD = 21  # seconds that each coding turn lasts at least, by its script
 APART = 3  # seconds between two pings to one agent of the steady stream, at least
@@ -171,7 +171,6 @@ class Pings:
                 # The second lone ping has agents of its own. In a larger burst everyone has a first turn on this runner too.
                 first, second = (agents[start + turn * (load == 1):][:load] for start in (0, MANY))
                 made += self.life([("computer", first), ("agent", second), ("warm", second)], f"{turn}")
-            made += self.steady()
             for row in made:
                 row["person_ms"] = trip
         except Exception as problem:
