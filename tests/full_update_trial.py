@@ -182,7 +182,7 @@ def crashes_at_once():
     with computer() as this:
         this.apply("9.9.1", script("9.9.1", CRASHES))
         this.start()
-        this.undone("9.9.1", "ended")
+        this.undone("9.9.1", "did not last")
         assert this.starts() == 3
         this.stop()
 
