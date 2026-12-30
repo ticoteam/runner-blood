@@ -28,7 +28,7 @@ priv fn codex_servers(s: Session) -> str {
     for entry in given {
         let name = entry.name.clone()
         let theirs = value(s.own_servers, name)
-        // A program of theirs called tico is replaced whole by ours.
+        // Ours takes the place of a program of theirs called tico.
         if !theirs.is_null() && (name != "tico" || !field(theirs, "url").is_empty()) {
             let base = "bot_$name"
             name = base.clone()
@@ -40,7 +40,7 @@ priv fn codex_servers(s: Session) -> str {
             let _ = taken.insert(name.clone())
         }
         let _ = ours.insert(name.clone())
-        out.push(name, entry.settings.clone())
+        out.push(name, if value(s.own_servers, name).is_null() { entry.settings.clone() } else { turned_on(entry.settings) })
     }
     for i in 0..keys.len() {
         let name = keys[i].clone()
@@ -50,6 +50,14 @@ priv fn codex_servers(s: Session) -> str {
         out.push(name, off.finish())
     }
     out.finish().encode()
+}
+
+// Theirs may be switched off in the file, which would hold for ours as well.
+priv fn turned_on(settings: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    if settings is .Object { keys, values } { for i in 0..keys.len() { row.push(keys[i], values[i]) } }
+    row.push("enabled", .Bool(true))
+    row.finish()
 }
 
 priv struct OwnEntry {
@@ -83,8 +91,8 @@ test "a server of the owner called tico never mixes with Tico's own" {
     assert codex_servers(s) == s.mcp
     s.own_servers = std.json.Value.parse(r#"{"tico":{"url":"https://a.example/mcp"}}"#)?
     assert codex_servers(s) == r#"{"bot_tico":{"command":"/opt/runner"},"tico":{"enabled":false}}"#
-    s.own_servers = std.json.Value.parse(r#"{"tico":{"command":"theirs"}}"#)?
-    assert codex_servers(s) == s.mcp
+    s.own_servers = std.json.Value.parse(r#"{"tico":{"command":"theirs","enabled":false}}"#)?
+    assert codex_servers(s) == r#"{"tico":{"command":"/opt/runner","enabled":true}}"#
     s.mcp = ""
     assert codex_servers(s) == r#"{"tico":{"enabled":false}}"#
 }
