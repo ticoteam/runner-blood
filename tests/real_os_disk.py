@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import resource
 import sqlite3
 import subprocess
 import tempfile
@@ -166,8 +167,15 @@ def taken(suite):
         with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
             bench.script("say", "echo fine\n")
             bench.script("slow", "sleep 12\necho fine\n")
-            bench.start()
+            bench.script("files", "ulimit -Sn\n")
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+            try:
+                bench.start()
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
             assert bench.ran("say")["out"] == "fine\n"
+            before = bench.ran("files")["out"]
             running = bench.send("slow")
             bench.wait(lambda: running in bench.started, 60, "the turn to start")
             end = time.monotonic() + 45
@@ -179,6 +187,8 @@ def taken(suite):
             disk.drain()
             assert bench.ended(waiting, 120)["outcome"] == "completed"
             print(f"       the turn that ran is {bench.ended(running, 120)['outcome']}", flush=True)
+            files = bench.ran("files")["out"]
+            suite.expect(files == before, f"after its own restart the runner gives turns {files.strip()} open files, not {before.strip()}")
             bench.stop()
             one_story(bench)
             databases(bench.state)

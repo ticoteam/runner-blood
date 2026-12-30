@@ -9,12 +9,15 @@ import json
 import os
 from pathlib import Path
 import platform
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+from real_os_disk import volume
 
 RUNNER = Path(sys.argv[1]).resolve()
 MAC = sys.platform == "darwin"
@@ -35,7 +38,12 @@ class Handler(BaseHTTPRequestHandler):
             data = server.files.get(self.path)
             status, data = (404, b"") if data is None else (200, data)
         elif server.down:
+            if self.path.endswith("runners/heartbeat"):
+                server.unheard.append(body)
             status, data = 503, b"{}"
+        elif self.path.endswith("runners/errors"):
+            server.crashes.append(body)
+            data = b"{}"
         else:
             route = self.path[8:]
             if route == "runners/heartbeat":
@@ -78,9 +86,9 @@ def until(check, seconds, what):
 
 
 class Computer:
-    def __init__(self, root, hub):
+    def __init__(self, root, hub, folder=None):
         self.root, self.hub = root, hub
-        folder = root / "registration"
+        folder = folder or root / "registration"
         self.state = folder / "state-live-1"
         self.state.mkdir(parents=True, mode=0o700)
         folder.chmod(0o700)
@@ -121,6 +129,14 @@ class Computer:
             self.process = subprocess.Popen([self.installed, "--config", self.path, "run"], env=self.env, cwd=self.root,
                                             stdout=log, stderr=log, start_new_session=True)
 
+    def child(self):
+        """The version on trial."""
+        found = subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split()
+        return int(found[0]) if found else None
+
+    def said(self):
+        return (self.root / "run.log").read_text()
+
     def cut(self):
         """Everything ends at once, as when the power fails."""
         try:
@@ -158,13 +174,13 @@ class Computer:
 
 
 @contextmanager
-def computer():
+def computer(folder=None):
     hub = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    hub.beats, hub.files, hub.down = [], {}, False
+    hub.beats, hub.unheard, hub.crashes, hub.files, hub.down = [], [], [], {}, False
     hub.url = f"http://127.0.0.1:{hub.server_port}"
     threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="runner-trial-", ignore_cleanup_errors=True) as scratch:
-        this = Computer(Path(scratch).resolve(), hub)
+        this = Computer(Path(scratch).resolve(), hub, folder)
         try:
             yield this
         except BaseException:
@@ -255,8 +271,144 @@ def operator_takes_it_back():
         this.undone("9.9.5", "operator")
 
 
+def crash_is_told_after_the_undo():
+    """The version that crashed is named, though the one before it does the telling."""
+    with computer() as this:
+        this.apply(NEW, good(this.root), settles=60, limit=180)
+        this.hub.down = True
+        this.start()
+        for count in (1, 2, 3):
+            until(lambda: this.hub.unheard and this.hub.unheard[-1]["version"] == NEW, 30, f"start {count} of the new version")
+            victim = this.child()
+            this.hub.unheard.clear()
+            os.kill(victim, signal.SIGSEGV)
+            until(lambda: this.child() != victim, 20, "its end")
+            this.hub.unheard.clear()
+        until(lambda: this.status()["state"] == "rolled_back", 30, "the undo")
+        assert this.hub.crashes == []
+        this.hub.down = False
+        this.undone(NEW, "3 times", 90)
+        until(lambda: this.hub.crashes, 90, "the report of the crash")
+        time.sleep(3)
+        assert this.hub.crashes == [dict(version=NEW, panics=[dict(file="", line=0)])], this.hub.crashes
+
+
+def open_files_stay_as_given():
+    """The version before raises its own limit, and the new one must not take that for the service's."""
+    with computer() as this:
+        this.apply("9.9.6", script("9.9.6", "ulimit -Sn >> \"$HOME/limits\"\n" + CRASHES))
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        try:
+            this.start()
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        this.undone("9.9.6", "did not last")
+        assert (this.root / "limits").read_text().split() == ["256"] * 3, (this.root / "limits").read_text()
+
+
+@contextmanager
+def small_disk():
+    """A computer whose registration lies on a disk of 64 MB."""
+    with volume("trial-disk-", 64) as disk, computer(disk.path / "registration") as this:
+        def fill(reserve=False):
+            if not reserve:
+                (this.state / "reserve").unlink(missing_ok=True)
+            disk.fill()
+        this.fill = fill
+        this.drain = disk.drain
+        yield this
+
+
+# Waits for a sign before it does anything, so that the disk can fill up first.
+GATED = "echo $$ >> \"$HOME/starts\"\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.1; done\n"
+
+
+def full_disk_is_no_bad_version():
+    """A new version that finds the disk full waits, starts itself afresh when there is room and is kept."""
+    with small_disk() as this:
+        good(this.root)
+        this.apply("9.9.7", script("9.9.7", GATED + "exec \"$HOME/good\" \"$@\""))
+        this.hub.down = True
+        this.start()
+        until(lambda: this.starts() == 1, 20, "the new version starts")
+        this.fill()
+        (this.root / "go").touch()
+        until(lambda: "waiting for room" in this.said(), 30, "it waits for room")
+        pid = this.child()
+        this.hub.down = False
+        # Three times as long as a silent version is given here.
+        time.sleep(20)
+        assert "was undone" not in this.said() and this.child() == pid, "a full disk counted against the new version"
+        this.drain()
+        this.reports(NEW, 60)
+        assert "there is room again" in this.said() and this.child() == pid and this.starts() == 1
+        assert not [beat for beat in this.hub.beats if beat["version"] == OLD]
+        until(lambda: this.status()["state"] == "healthy", 90, "the new version is kept")
+        assert this.installed.read_bytes() != this.old and this.hub.crashes == []
+
+
+def full_disk_while_it_runs():
+    """The disk fills up after the new version has opened its store and before the hub has heard of it."""
+    with small_disk() as this:
+        this.apply(NEW, good(this.root))
+        this.hub.down = True
+        this.start()
+        until(lambda: this.hub.unheard and this.hub.unheard[-1]["version"] == NEW, 30, "the new version runs")
+        this.fill()
+        this.hub.down = False
+        time.sleep(20)
+        assert "was undone" not in this.said(), "a full disk counted against the new version"
+        this.drain()
+        this.reports(NEW, 90)
+        until(lambda: this.status()["state"] == "healthy", 100, "the new version is kept")
+
+
+def ends_on_a_full_disk():
+    """A version that ends for want of room is not tried again, and not counted, until there is room."""
+    with small_disk() as this:
+        this.apply("9.9.8", script("9.9.8", GATED + "exit 3"), settles=60, limit=180)
+        # What the version before keeps for itself, and leaves when it stops.
+        (this.state / "reserve").write_bytes(bytes(16 << 20))
+        this.start()
+        until(lambda: this.starts() == 1, 20, "the new version starts")
+        this.fill(reserve=True)
+        (this.root / "go").touch()
+        until(lambda: "ended with 3" in this.said(), 20, "its end")
+        time.sleep(8)
+        assert this.starts() == 1 and "was undone" not in this.said(), "a full disk counted against the new version"
+        this.reports(OLD)
+        this.cut()
+        this.drain()
+        this.start()
+        this.undone("9.9.8", "3 times")
+        assert this.starts() == 4, this.starts()
+
+
+def crash_on_a_full_disk():
+    """The runner's own room holds the line that a crash leaves."""
+    with small_disk() as this:
+        this.start()
+        this.reports(OLD)
+        until(lambda: (this.state / "reserve").exists(), 20, "the room it keeps")
+        this.fill(reserve=True)
+        this.process.send_signal(signal.SIGSEGV)
+        this.process.wait(20)
+        assert (this.state / "crash.txt").read_text() == f"{OLD}\nsignal 11\n", (this.state / "crash.txt").read_text()
+        this.start()
+        this.drain()
+        until(lambda: this.hub.crashes, 90, "the report of the crash")
+        assert this.hub.crashes == [dict(version=OLD, panics=[dict(file="", line=0)])], this.hub.crashes
+
+
+checks = [crashes_at_once, never_reaches_the_hub, offline_is_no_failure, power_cuts, operator_takes_it_back,
+          crash_is_told_after_the_undo, open_files_stay_as_given]
+if MAC:
+    print("a full disk is tried on Linux only")
+else:
+    checks += [full_disk_is_no_bad_version, full_disk_while_it_runs, ends_on_a_full_disk, crash_on_a_full_disk]
 failed = 0
-for check in (crashes_at_once, never_reaches_the_hub, offline_is_no_failure, power_cuts, operator_takes_it_back):
+for check in checks:
     try:
         check()
         print("ok", check.__name__, flush=True)
