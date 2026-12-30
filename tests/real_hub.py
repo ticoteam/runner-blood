@@ -767,13 +767,14 @@ class Held:
             assert KEY not in git_said(origin, "log", "--all", "-p"), f"{LEAKED}: {self.slug}, {name}, in another commit"
 
     def until_told(self, what, why):
-        """Waits until the hub was told of each checkout why it stays."""
+        """Waits until the hub was told of each checkout why it stays. A Rust runner tries a copy at one pass and
+        tells of it at the next, five minutes later, and the commit may just have missed a pass: twice that and more."""
         def told():
             self.here()
             rows = self.links()
             return rows if all(why in (row["detail"].get(what) or "") for row in rows.values()) else None
         began = time.monotonic()
-        rows = eventually(told, 420, lambda: f"{self.slug}: no word on {why!r} " + json.dumps(self.links(), default=str))
+        rows = eventually(told, 720, lambda: f"{self.slug}: no word on {why!r} " + json.dumps(self.links(), default=str))
         print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, " + "; ".join(
             f"{name}: {row['detail'][what]}" for name, row in sorted(rows.items())))
         for name, folder in self.folders.items():
