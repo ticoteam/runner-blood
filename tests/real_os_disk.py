@@ -261,6 +261,151 @@ def low(suite):
             bench.stop()
 
 
+class Projects:
+    """Repositories with a published history, whose address is on a computer that nothing here can reach."""
+
+    def __init__(self, outside):
+        self.source = outside / "published"
+        self.source.mkdir()
+        git(self.source, "init", "--quiet", "--initial-branch=main")
+        (self.source / ".gitignore").write_text("node_modules/\nprivate.txt\n")
+        (self.source / "package.json").write_text("{}\n")
+        (self.source / "package-lock.json").write_text("{}\n")
+        git(self.source, "add", ".")
+        commit(self.source, "app.txt")
+
+    def clone(self, place, *words):
+        place.parent.mkdir(parents=True, exist_ok=True)
+        call("/usr/bin/git", "clone", "--quiet", *words, self.source, place, env=GIT)
+        git(place, "remote", "set-url", "origin", "https://example.invalid/acme/web.git")
+        return place
+
+    def built(self, place):
+        """Beside its files it has a dependency folder, as `npm ci` leaves it."""
+        self.clone(place)
+        modules = place / "node_modules"
+        (modules / "left").mkdir(parents=True)
+        (modules / ".package-lock.json").write_text("{}\n")
+        (modules / "left/index.js").write_bytes(b"x" * 200000)
+        return place
+
+
+def room(suite):
+    """On the projects' own low disk goes what can be made again. The hub hears what went and why the rest stays."""
+    with volume("real-os-room-", 256) as disk, tempfile.TemporaryDirectory(prefix="real-os-outside-") as outside:
+        projects = Projects(Path(outside))
+        with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
+            work, temps = bench.work, disk.path / "temps"
+            goes, stays = [], []
+
+            # What bots left behind that work on another computer now.
+            gone = work / "bot-gone.data"
+            goes.append(projects.clone(gone / "published"))
+            goes.append(projects.clone(work / "emp-away.data/published"))
+            stays.append(projects.clone(work / "bot-demo.data/published"))
+            commit(projects.clone(gone / "ahead"), "only-here.txt")
+            (projects.clone(gone / "untracked") / "new.txt").write_text("mine\n")
+            (projects.clone(gone / "edited") / "app.txt").write_text("changed\n")
+            (projects.clone(gone / "ignored") / "private.txt").write_text("mine\n")
+            stashed = projects.built(gone / "stashed")
+            (stashed / "app.txt").write_text("for later\n")
+            git(stashed, "stash", "--quiet")
+            goes.append(stashed / "node_modules")
+            stays += [gone / name for name in ("ahead", "untracked", "edited", "ignored", "stashed/app.txt", "stashed/.git")]
+            (gone / "notes.txt").write_text("mine\n")
+            stays.append(gone / "notes.txt")
+            # One that borrows the objects of its neighbour keeps both.
+            lent = work / "bot-lent.data"
+            stays.append(projects.clone(lent / "lender"))
+            call("/usr/bin/git", "clone", "--quiet", "--shared", lent / "lender", lent / "borrower", env=GIT)
+            stays.append(lent / "borrower")
+            # A link leads out of the folder.
+            elsewhere = projects.clone(disk.path / "elsewhere")
+            (gone / "link").symlink_to(elsewhere)
+            stays += [elsewhere, gone / "link"]
+
+            # Tasks: the dependencies of a finished one go, and nothing else.
+            listing = []
+
+            def task(name, owner="bot:demo", **more):
+                place = projects.built(work / "tasks" / name / "acme__web")
+                listing.append(dict(id=f"link-{name}", path=f"tasks/{name}/acme__web", owner=owner, task_id=name,
+                                    repository="acme/web", branch="main", state="ready", **more))
+                return place
+
+            done = task("done", task_closed=True)
+            goes.append(done / "node_modules")
+            stays.append(done / "app.txt")
+            stays.append(task("open", task_status="todo") / "node_modules/left/index.js")
+            stays.append(task("person", owner="chris", task_closed=True) / "node_modules/left/index.js")
+            stays.append(task("stuck", task_closed=True, detail_json='{"cleanup_gave_up":true}') / "node_modules/left/index.js")
+            unsaved = task("unsaved", task_closed=True)
+            (unsaved / "new.txt").write_text("mine\n")
+            ahead = task("ahead", task_closed=True)
+            commit(ahead, "only-here.txt")
+            stays += [unsaved / "node_modules/left/index.js", ahead / "node_modules/left/index.js"]
+            stays.append(projects.built(work / "tasks/unlisted/acme__web") / "node_modules/left/index.js")
+
+            # Worktrees of a bot's tasks that nobody used for days.
+            main = projects.clone(work / "repos/acme__web")
+            sessions = work / "sessions/bot-demo"
+            sessions.mkdir(parents=True)
+            for name in ("idle", "fresh", "changed", "saved-here", "other-branch"):
+                branch = "tico-session/" + (name if name != "other-branch" else "another")
+                git(main, "worktree", "add", "--quiet", "-b", branch, str(sessions / name), "origin/main")
+            goes.append(sessions / "idle")
+            (sessions / "changed/new.txt").write_text("mine\n")
+            commit(sessions / "saved-here", "only-here.txt")
+            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch")]
+
+            # Temporary folders: only those of known tools, and only old ones.
+            for name in ("pip-build-old", "pip-build-new", "notes-of-a-bot"):
+                (temps / name).mkdir(parents=True)
+                (temps / name / "blob").write_bytes(b"x" * 100000)
+            goes.append(temps / "pip-build-old")
+            stays += [temps / "pip-build-new/blob", temps / "notes-of-a-bot/blob"]
+
+            for place in (work, elsewhere, temps):
+                age(place, 3 * DAY)
+            age(temps / "pip-build-new", 0)
+            age(sessions / "fresh", 0)
+            assert all(os.path.lexists(path) for path in goes + stays)
+            before = {path: contents(path) for path in stays if path.is_dir() and not path.is_symlink() and path != stashed / ".git"}
+
+            usual = bench.answer
+            bench.answer = lambda path, body, token: (200, dict(worktrees=listing)) if path == "runners/me/worktrees" else usual(path, body, token)
+            disk.fill(leave=30 << 20)
+            bench.start(TMPDIR=str(temps))
+
+            def told():
+                return next((beat["readiness"]["disk_cleanup"] for beat in reversed(bench.beats)
+                             if beat.get("readiness", {}).get("disk_cleanup")), None)
+
+            try:
+                report = eventually(told, 120, "the hub to hear of the clean-up")
+            finally:
+                print("      ", bench.said()[-1500:], flush=True)
+            print("      ", json.dumps(report), flush=True)
+            for path in goes:
+                suite.expect(not os.path.lexists(path), f"{path.relative_to(disk.path)} is still there")
+            for path in stays:
+                assert os.path.lexists(path), f"{path.relative_to(disk.path)} was removed"
+            assert all(contents(path) == held for path, held in before.items()), "something that had to stay was changed"
+            assert git(stashed, "stash", "list"), "a stash is gone"
+            assert not (work / "emp-away.data").exists() and disk.filler.exists()
+
+            kinds = {row["kind"]: row["count"] for row in report["classes"]}
+            assert kinds == dict(tmp=1, finished_task_cache=1, orphaned_bot_data=2, migrated_cache=1, idle_session_worktree=1), kinds
+            blocked = {(row["kind"], row["cause"]) for row in report["blocked"]}
+            assert blocked and all(cause for _, cause in blocked), report
+            assert report["still_low"] and report["freed_bytes"] > 0 and report["free_after_bytes"] > report["free_before_bytes"]
+            assert report["volumes"][0]["name"] == "workspace"
+            words = json.dumps(report)
+            for private in (str(disk.path), "bot-gone", "acme", "notes", "only-here"):
+                assert private not in words, f"the hub was told {private}"
+            bench.stop()
+
+
 def worktrees(suite):
     """A worktree that does not fit is refused whole, the others keep their unsaved work, and it fits later."""
     with volume("blood-runner-", 96) as disk:
@@ -301,4 +446,4 @@ if __name__ == "__main__":
     this = suite()
     eventually(lambda: Path("/dev/loop-control").exists(), 5, "loop devices")
     # Worktrees are asked for by a command of Blood's own.
-    this.run(*[full, restarted, makes_room, low], *([] if this.rust else [worktrees]))
+    this.run(*[full, restarted, makes_room, low], *([] if this.rust else [room, worktrees]))

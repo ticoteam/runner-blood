@@ -190,12 +190,14 @@ test "only the runner's own trouble is kept, at most fifty short lines of it" {
 test "what the run loop says is buffered and comes back once" {
     provide { Local, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         let log = open_error_log("registration-secret", true)
-        provide { Notes, KeptLines } {
-            stream_said(mut log, true, 1000)
-            stream_said(mut log, false, 2000)
-            stream_said(mut log, true, 9500)
-            heartbeat_said(mut log, 403)
-            heartbeat_said(mut log, 403)
+        provide { Notes } {
+            provide { KeptLines } {
+                stream_said(mut log, true, 1000)
+                stream_said(mut log, false, 2000)
+                stream_said(mut log, true, 9500)
+                heartbeat_said(mut log, 403)
+                heartbeat_said(mut log, 403)
+            }
         }
         errors_tick(mut log, [], true, 10000)
         assert log.lines.len() == 3 && log.lines[0].contains("event stream lost") && log.lines[1].contains("event stream back after 7 s")

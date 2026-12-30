@@ -1,0 +1,165 @@
+// The run loop's side of a low disk. It watches the volume that holds the
+// projects, which need not be the home folder's, starts the pass that makes
+// room on it, and tells the hub what went and what had to stay.
+namespace runner
+
+priv const ROOM_LOOK: u64 = 600000
+priv const ROOM_AGAIN: u64 = 1800000
+priv const ROOM_DAILY: u64 = 86400000
+priv const ROOM_LIMIT: u64 = 1200000
+// The hub's word on which bots work here comes soon after a start.
+priv const ROOM_PATIENCE: u64 = 60000
+
+priv struct RoomDesk {
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    runner: str = ""
+    workspace: str = ""
+    cloud: bool = false
+    run: RealRun = RealRun {}
+    busy: bool = false
+    low: bool = false
+    look_at: u64 = 0
+    pass_at: u64 = 0
+    daily_at: u64 = 0
+    // The other cleaner took caches that the hub has not heard of.
+    caches: bool = false
+    complained: bool = false
+}
+
+priv fn open_room_desk(config: std.json.Value, base: RealTurn, chores: Chores, cloud: bool) -> RoomDesk {
+    if !chores.caches || !base.projects.starts_with("/") { return RoomDesk {} }
+    RoomDesk { on: true, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"),
+        workspace: base.projects.clone(), cloud }
+}
+
+priv fn room_desk_shut(mut d: RoomDesk) needs { Local } {
+    real_run_stop(mut d.run)
+    d.busy = false
+}
+
+// Everything that a running turn may call its own, as "bot/task".
+priv fn tasks_at_work(active: Vec<Turn>) -> Vec<str> {
+    let found: Vec<str> = []
+    for t in active {
+        let own = field(t.attempt, "task")
+        for name in [place_task(t.attempt), t.place.task.clone(), string(own, "id"), string(own, "session_task_id")] {
+            if !name.is_empty() && !found.contains("${t.bot}/$name") { found.push("${t.bot}/$name") }
+        }
+    }
+    found
+}
+
+// When the oldest turn began, `now` without any, and 0 when one does not say
+// or when work outlived its turn.
+priv fn oldest_turn(active: Vec<Turn>, left: LeftWork, now: u64) -> u64 {
+    if !left.runs.is_empty() { return 0 }
+    let oldest = now
+    for t in active {
+        if t.claimed_wall < 1.0 { return 0 }
+        oldest = std.num.min<u64>(oldest, t.claimed_wall.to_u64())
+    }
+    oldest
+}
+
+test "running turns name their tasks and hold the age of temporary files back" {
+    let turn = real_sample("codex")
+    turn.bot = "one"
+    turn.place.task = "t1"
+    turn.claimed_wall = 500.0
+    let active: Vec<Turn> = [turn]
+    assert tasks_at_work(active).contains("one/t1")
+    assert oldest_turn(active, LeftWork {}, 900) == 500 && oldest_turn([], LeftWork {}, 900) == 900
+    active[0].claimed_wall = 0.0
+    assert oldest_turn(active, LeftWork {}, 900) == 0
+}
+
+// Reports that wait to be published are still read from their worktree.
+priv fn roots_waiting(files: RealPublish, workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for owner in std.sys.Fs.list("$workspace/sessions") ?? [] {
+        if !owner.name.starts_with("bot-") { continue }
+        let bot = owner.name[4..owner.name.len()].clone()
+        for root in publish_roots(files, bot) {
+            let rest = std.text.strip_prefix(root, "$workspace/sessions/bot-$bot/") ?? ""
+            let (task, _) = cut_at("$rest/", "/")
+            if !task.is_empty() && !found.contains("$bot/$task") { found.push("$bot/$task") }
+        }
+    }
+    found
+}
+
+priv fn room_words(d: RoomDesk, active: Vec<Turn>, left: LeftWork, files: RealPublish, daily: bool) -> str needs { Local, std.sys.Clock, std.sys.Fs } {
+    let busy = tasks_at_work(active)
+    for name in roots_waiting(files, d.workspace) { busy.push(name.clone()) }
+    let held: Vec<str> = []
+    for run in left.runs { if !held.contains(run.record.bot) { held.push(run.record.bot.clone()) } }
+    let bots = held.clone()
+    for t in active { if !bots.contains(t.bot) { bots.push(t.bot.clone()) } }
+    let temps: Vec<str> = []
+    if host_env("TMPDIR").starts_with("/") { temps.push(host_env("TMPDIR")) }
+    temps.push("/tmp")
+    let ask = std.json.object()
+    ask.push("url", .Str(d.url.clone()))
+    ask.push("token", .Str(d.token.clone()))
+    ask.push("runner", .Str(d.runner.clone()))
+    ask.push("workspace", .Str(d.workspace.clone()))
+    ask.push("home", .Str(host_env("HOME")))
+    ask.push("cloud", .Bool(d.cloud))
+    ask.push("daily", .Bool(daily))
+    ask.push("since", json("${oldest_turn(active, left, wall_s())}"))
+    ask.push("temps", json(std.json.encode(temps)))
+    ask.push("busy", json(std.json.encode(busy)))
+    ask.push("held", json(std.json.encode(held)))
+    ask.push("bots", json(std.json.encode(bots)))
+    if d.caches { ask.push("caches", json(std.sys.Fs.read_text("disk-cleanup.json") ?? "")) }
+    ask.finish().encode()
+}
+
+priv fn room_heard(mut d: RoomDesk, mut disk: DiskReport, step: str) -> bool needs { std.sys.Stdio } {
+    let said = if step == "done" { json(real_run_text(d.run).trim()) } else { std.json.Value.Null }
+    if !said.is_object() {
+        if !d.complained { std.sys.Stdio.eprintln("Tico runner: could not make room on the projects' disk; trying again later") }
+        d.complained = true
+        return false
+    }
+    d.complained = false
+    if field(said, "at").is_null() { return false }
+    let freed = number(said, "freed_bytes", 0) / 1048576
+    if freed > 0 { std.sys.Stdio.eprintln("Tico runner: the disk was low; removed $freed MB of what can be made again") }
+    if flag(said, "still_low") { std.sys.Stdio.eprintln("Tico runner: the disk is still low; what is left is not safe for the computer to remove") }
+    disk.last = said
+    true
+}
+
+// True when the hub should hear of a clean-up now.
+priv fn room_desk_tick(mut d: RoomDesk, mut disk: DiskReport, chores: Chores, active: Vec<Turn>, left: LeftWork, files: RealPublish, known: bool, open: bool, now: u64) -> bool
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
+    if !d.on { return false }
+    if d.busy {
+        let step = real_run_step(mut d.run, now)
+        if step == "waiting" { return false }
+        let told = room_heard(mut d, mut disk, step)
+        room_desk_shut(mut d)
+        d.look_at = now + ROOM_LOOK
+        return told
+    }
+    // The package caches go first, and what went is told with the rest.
+    if chores.busy == "disk" { d.caches = true; return false }
+    if d.look_at == 0 { d.look_at = now + ROOM_PATIENCE }
+    if !open || (now < d.look_at && !d.caches && !(known && d.pass_at == 0 && d.daily_at == 0)) { return false }
+    d.look_at = now + ROOM_LOOK
+    let (level, _, _) = runner.worktrees.disk_state(d.workspace)
+    d.low = level == "low"
+    let daily = now >= d.daily_at
+    if !daily && !d.caches && !(d.low && now >= d.pass_at) { return false }
+    if daily { d.daily_at = now + ROOM_DAILY }
+    d.pass_at = now + ROOM_AGAIN
+    let home = host_env("HOME")
+    d.run = RealRun {}
+    d.busy = real_run_open(mut d.run, own_program(), ["housekeeping", "room"], if home.starts_with("/") { home } else { "/" }, real_inherited(),
+        room_words(d, active, left, files, daily), now + ROOM_LIMIT)
+    d.caches = false
+    false
+}
