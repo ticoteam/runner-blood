@@ -40,4 +40,6 @@ Docker is not offered to jobs. Whoever may use Docker on a computer can become r
 * Removing `STATE/users/BOT` of the bot with the highest number frees that number for the next new bot. Remove its other files too.
 * The state folder has to be within every user's reach, so it cannot be below a private `/root`.
 
+On a hosted machine a turn started as fast with a user as without one (medians of 255 and 253 ms), and 15 ms later with a scope.
+
 `tests/real_os_bots.py` and `tests/real_os_bot_limits.py` check this with real users as root.

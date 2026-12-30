@@ -2,6 +2,8 @@
 #include "../../src/isolation/probe.c"
 #include "feed.h"
 
+void dev_files_back(void) {}
+
 int LLVMFuzzerInitialize(int *count, char ***words) {
     (void)count; (void)words;
     own_folder();

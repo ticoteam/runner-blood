@@ -97,6 +97,15 @@ priv fn folder_head(folder: str, env: Vec<str>) -> str needs { std.sys.Process }
     if said.ok { said.out.trim().clone() } else { "" }
 }
 
+// Whether the branch here has no commit yet. One that Git cannot read may
+// have some, so it is not such a branch.
+priv fn folder_unborn(folder: str, env: Vec<str>) -> bool needs { std.sys.Process } {
+    let branch = work_git_for(folder, env, ["symbolic-ref", "-q", "HEAD"], 15)
+    if !branch.ok { return false }
+    let refs = work_git_for(folder, env, ["for-each-ref", "--format=%(refname)", branch.out.trim().clone()], 15)
+    refs.ok && !folder_lines(refs.out).contains(branch.out.trim())
+}
+
 // origin/main, or nothing for a branch that follows no remote.
 priv fn folder_upstream(folder: str, env: Vec<str>) -> str needs { std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], 15)
@@ -911,16 +920,17 @@ priv fn texts(list: std.json.Value) -> Vec<str> {
     found
 }
 
-// Whether a turn that no longer runs made commits, up to this one, that no
-// remote has and nobody looked through.
-priv fn folder_unchecked(folder: str, env: Vec<str>, rev: str, running: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+// The marks of turns that no longer run and made commits, up to this one, that
+// no remote has and nobody looked through.
+priv fn folder_unchecked(folder: str, env: Vec<str>, rev: str, running: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let left: Vec<str> = []
     for mark in folder_marks(folder) {
         if running.contains(mark.run) { continue }
-        if rev == "HEAD" && folder_head(folder, env).is_empty() { return false }
+        if rev == "HEAD" && folder_head(folder, env).is_empty() && folder_unborn(folder, env) { return left }
         let range = if mark.since.is_empty() { rev.clone() } else { "${mark.since}..$rev" }
-        if (folder_count(folder, env, [range, "--not", NO_COPIES.clone(), "--remotes"]) ?? 1) != 0 { return true }
+        if (folder_count(folder, env, [range, "--not", NO_COPIES.clone(), "--remotes"]) ?? 1) != 0 { left.push(folder_leaf(mark.file)) }
     }
-    false
+    left
 }
 
 // A turn that was cut off and left nothing here holds nothing back.
@@ -929,7 +939,7 @@ priv fn folder_idle(folder: str, env: Vec<str>, running: Vec<str>) needs { std.s
     for mark in folder_marks(folder) { if !running.contains(mark.run) { left.push(mark.file.clone()) } }
     if left.is_empty() { return }
     let state = work_git_for(folder, env, ["status", "--porcelain"], 60)
-    if !state.ok || !state.out.trim().is_empty() || folder_unchecked(folder, env, "HEAD", running) { return }
+    if !state.ok || !state.out.trim().is_empty() || !folder_unchecked(folder, env, "HEAD", running).is_empty() { return }
     for file in left { let _ = try std.sys.Fs.remove(file) }
 }
 
@@ -952,7 +962,7 @@ priv fn hold_changes(folder: str, ids: Vec<str>) -> bool needs { Local, std.sys.
 // computer, or nothing. A bot that rewrites its history without the secret can
 // push again.
 priv fn folder_held(folder: str, env: Vec<str>, rev: str, now: Running) -> str needs { std.sys.Fs, std.sys.Process } {
-    if folder_unchecked(folder, env, rev, now.runs) { return NOT_LOOKED_AT.clone() }
+    if !folder_unchecked(folder, env, rev, now.runs).is_empty() { return NOT_LOOKED_AT.clone() }
     let held = held_changes(folder)
     if held.is_empty() && now.forms.is_empty() { return "" }
     let .Some(changes) = folder_changes(folder, env, [rev.clone(), "--not", NO_COPIES.clone(), "--remotes"]) else { return NOT_READ.clone() }
@@ -1004,7 +1014,8 @@ priv fn folder_scrub(ask: std.json.Value) -> std.json.Value
     let out = std.json.object()
     out.push("left", json(std.json.encode(left)))
     out.push("committed", .Str(look.committed.clone()))
-    out.push("earlier", .Str(look.earlier.clone()))
+    out.push("held", json(std.json.encode(look.held)))
+    out.push("unchecked", json(std.json.encode(look.unchecked)))
     out.push("unread", .Bool(!look.looked))
     out.push("staying", json(std.json.encode(staying)))
     out.finish()
@@ -1013,8 +1024,10 @@ priv fn folder_scrub(ask: std.json.Value) -> std.json.Value
 priv struct FolderLook {
     // "secret" when this turn committed one.
     committed: str = ""
-    // "secret" or "unchecked", for what earlier turns committed.
-    earlier: str = ""
+    // The changes that hold one and that no remote has, whichever turn made them.
+    held: Vec<str> = []
+    // The marks of turns whose commits nobody could look through yet.
+    unchecked: Vec<str> = []
     looked: bool = true
 }
 
@@ -1023,11 +1036,13 @@ priv struct FolderLook {
 priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run: str, granted: Vec<str>, running: Vec<str>, readable: bool) -> FolderLook
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let committed = ""
-    let earlier = ""
+    let found: Vec<str> = []
     let looked = readable
     let head = folder_head(folder, env)
+    // Without a commit there is nothing to look through. That must be known.
+    if head.is_empty() && !folder_unborn(folder, env) { looked = false }
     let fresh: Vec<str> = []
-    if !since.is_empty() && head != since {
+    if !head.is_empty() && !since.is_empty() && head != since {
         let range: Vec<str> = ["$since..HEAD"]
         let branch = work_git_for(folder, env, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim().clone()
         // Commits that came from another branch of the remote are not this
@@ -1050,8 +1065,8 @@ priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run
         if folder_changes(folder, env, ["HEAD", "--not", NO_COPIES.clone(), "--remotes"]) is .Some(changes) {
             for change in changes {
                 let id = digest_bytes(change.all)
-                if held.contains(id) { earlier = "secret" }
-                else if holds_secret(change.added, forms) || (cut_off && run_token(change.added)) { earlier = "secret"; fresh.push(id) }
+                if held.contains(id) { found.push(id) }
+                else if holds_secret(change.added, forms) || (cut_off && run_token(change.added)) { fresh.push(id) }
             }
         } else { looked = false }
     }
@@ -1063,8 +1078,9 @@ priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run
         for id in mark.granted { if !granted.contains(id) { known = false } }
         if looked && (known || mark.run == run) { let _ = try std.sys.Fs.remove(mark.file) }
     }
-    if earlier.is_empty() && looked && folder_unchecked(folder, env, "HEAD", running) { earlier = "unchecked" }
-    FolderLook { committed, earlier, looked }
+    for id in fresh { if !found.contains(id) { found.push(id.clone()) } }
+    let unchecked = if looked { folder_unchecked(folder, env, "HEAD", running) } else { [] }
+    FolderLook { committed, held: found, unchecked, looked }
 }
 
 // Commit what a task's turn wrote to the bot's memory and knowledge, then put

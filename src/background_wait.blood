@@ -169,6 +169,17 @@ priv fn left_save(work: LeftWork) -> bool needs { Local, std.sys.Fs } {
     (try std.sys.Fs.write_durable(LEFT_FILE, std.json.encode(records), .Stable)) is .Ok(_)
 }
 
+// What this child runs, found just before it is killed. The child stands still
+// from here on: it would reap a command that ends meanwhile, and the exit code
+// would go with it. One it cannot reap comes to this runner when it dies. None
+// when the table cannot be read, and then the child goes on.
+priv fn last_family(child: std.ffi.MutPtr<u8>) -> Option<Vec<ProcessRow>> needs { Local } {
+    Local.freeze(child, 1)
+    let rows = process_family(Local.child_pid(child))
+    if rows.is_none() { Local.freeze(child, 0) }
+    rows
+}
+
 // End the turn and leave its commands. Claude is killed at once, because it
 // stops them when it is asked to leave.
 priv fn leave_commands(db: runner.storage.Db, mut work: LeftWork, mut t: Turn, now: u64)
@@ -176,7 +187,7 @@ priv fn leave_commands(db: runner.storage.Db, mut work: LeftWork, mut t: Turn, n
     let .Some(child) = t.child else { return }
     let claude = Local.child_pid(child)
     let tasks = t.provider.state.claude_wait.tasks.clone()
-    let .Some(rows) = process_family(claude) else {
+    let .Some(rows) = last_family(child) else {
         // Without the table nobody can tell what would be killed.
         runner.providers.shells_again(mut t.provider)
         return
@@ -417,4 +428,37 @@ test "commands left by a turn are written down whole and hold its mark until the
     assert left_reminder(work, "b", "s").contains("\"Serve\"") && left_reminder(work, "b", "x").is_empty()
     work.runs[0].record.commands[0].ended = true
     assert !left_holds(work, "m") && left_reminder(work, "b", "s").is_empty()
+}
+
+// The end of the shell falls between the look at it and the end of its parent,
+// where it is the parent that would reap it.
+test "a command that ends just before Claude is killed keeps its exit code" {
+    provide { std.sys.Host, Local } {
+        // Only Linux gives this process what its child leaves.
+        if Local.darwin() == 1 { return }
+        let .Some(child) = spawn_at("/bin/sh", "-c\nsleep 60 & wait; sleep 60", "/", "PATH=/usr/bin:/bin", "") else { fail std.NotFound {} }
+        let shell: Vec<ProcessRow> = []
+        for i in 0..500 {
+            let _ = i
+            shell = process_family(Local.child_pid(child)) ?? []
+            if !shell.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert shell.len() == 1
+        let seen = last_family(child) ?? []
+        assert seen.len() == 1 && seen[0].pid == shell[0].pid
+        assert Local.process_end(seen[0].pid, seen[0].start) == 1
+        std.sys.Clock.sleep(std.time.millis(500))
+        Local.adopt(1)
+        end_group(child)
+        for i in 0..500 {
+            let _ = i
+            if Local.exited(child) == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let code = Local.adopted(seen[0].pid)
+        Local.adopt(0)
+        let _ = Local.reap(child)
+        assert code == -9
+    }
 }
