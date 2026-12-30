@@ -96,7 +96,7 @@ int32_t blood_store_room(void) {
     uint64_t left = (uint64_t)space.f_bavail * space.f_frsize;
     int held = reserved();
     if (!held && left >= 2 * (uint64_t)RESERVED) return room = reserve() || left >= 3 * (uint64_t)RESERVED;
-    return room = held && left >= RESERVED;
+    return room = held && left >= RESERVED / 4;
 }
 
 /* Under every write of the store. A full disk first costs the reserve. Then
