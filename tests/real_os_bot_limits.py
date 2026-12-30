@@ -49,7 +49,7 @@ class Service(Bots):
     def job(self, command, **asked):
         name = str(uuid.uuid4())
         with self.guard:
-            self.jobs[name] = dict(assigned_at="2026-01-01T00:00:00Z", command=command.replace("@", str(self.root)),
+            self.jobs[name] = dict(assigned_at="2026-01-01T00:00:00Z", command="umask 022\n" + command.replace("@", str(self.root)),
                                    **{"memory_gb": .25, "disk_gb": 1, "hours": 1, **asked})
         return name
 
