@@ -499,7 +499,9 @@ def check_follow():
         assert sorted(entry.name for entry in folder.iterdir()) == ["tico-runner", "tico-runner.previous"]
         beats = [row[2] for row in hub.requests("runners/heartbeat")]
         assert beats[-1]["entry"] == "runner_support" and beats[-1]["release"] == "dev"
-        assert {row["state"] for row in told()} <= {"idle", "waiting", "updating"} and told()[-1]["state"] == "updating", told()
+        # An idle runner installs within a second, so it may be gone before a heartbeat says "updating".
+        assert {row["state"] for row in told()} <= {"idle", "waiting", "updating"} and "waiting" in {row["state"] for row in told()}, told()
+        assert told()[-1]["target"] == VERSION and not told()[-1]["error"], told()
 
 
 def check_service():
