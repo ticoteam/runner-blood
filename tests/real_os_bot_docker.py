@@ -53,7 +53,8 @@ def docker_work(suite):
 docker run --rm -v "$PWD/made:/made" box busybox sh -c 'busybox id -u; echo made > /made/note'
 stat -c %u made/note; id -u
 docker run --rm -v /:/host box busybox cat /host{secret} >/dev/null 2>&1 && echo registration
-docker run --rm -v /:/host box busybox sh -c 'echo x > /host/etc/tico-planted' 2>/dev/null && echo planted
+# Docker works on a copy of /etc, so this is about another folder of the computer.
+docker run --rm -v /:/host box busybox sh -c 'echo x > /host/usr/tico-planted' 2>/dev/null && echo planted
 DOCKER_HOST=unix:///var/run/docker.sock docker info >/dev/null 2>&1 && echo computer
 docker rm --force stays >/dev/null 2>&1 || true
 docker run -d --name stays box busybox sleep 600 >/dev/null
@@ -69,7 +70,7 @@ echo "$DOCKER_HOST"
         assert ran(bench, "later") == ["stays"], "a container did not outlive its turn"
         (bench.root / "notes/demo").write_text(str(uid))
         assert ran(bench, "theirs", bot="other") == ["none"]
-        assert not Path("/etc/tico-planted").exists() and f"tico-{uid}" not in Path("/etc/passwd").read_text()
+        assert not Path("/usr/tico-planted").exists() and f"tico-{uid}" not in Path("/etc/passwd").read_text()
         assert daemons(uid)
         bench.halt()
         eventually(lambda: not daemons(uid) and not subprocess.run(["pgrep", "-u", str(uid)], capture_output=True).stdout, 20,
