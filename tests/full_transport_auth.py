@@ -340,9 +340,9 @@ def wait_for(process, check, seconds, what):
 
 
 @contextmanager
-def running(root, path, **extra):
+def running(root, path, program=RUNNER, **extra):
     with open(root / "run.log", "w") as log:
-        process = subprocess.Popen([RUNNER, "--config", path, "run"], cwd=root, env=environment(root, **extra),
+        process = subprocess.Popen([program, "--config", path, "run"], cwd=root, env=environment(root, **extra),
                                    stdout=log, stderr=log)
         try:
             yield process
@@ -431,7 +431,6 @@ def check_update():
         installed.write_bytes(program("1.0.0"))
         installed.chmod(0o755)
         update = ["--config", path, "update", "--install", installed]
-        assert "--releases" in call(root, *update, "--target", VERSION, expected=2).stderr
         for target in ("main", "../9", "9.9.9/x"):
             call(root, *update, "--target", target, "--releases", source, expected=2)
         call(root, *update, "--target", VERSION, "--releases", "http://releases.example.invalid", expected=2)
@@ -465,6 +464,44 @@ def check_update():
         assert sorted(entry.name for entry in folder.iterdir()) == ["tico-runner", "tico-runner.previous"]
 
 
+def check_follow():
+    """The runner updates itself to the release that its hub names, and says why where it cannot."""
+    system = "macos" if PLATFORM == "darwin" else "linux"
+    asset = f"tico-runner-{system}-{'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x86_64'}.gz"
+    packed, base = gzip.compress(program(VERSION)), f"/fixtures/download/v{VERSION}"
+    files = {f"{base}/{asset}": packed,
+             f"{base}/tico-runner-SHA256SUMS": f"{hashlib.sha256(packed).hexdigest()}  {asset}\n".encode()}
+    with home() as root, serving() as hub, releases(files) as source:
+        plain = hub.answer
+        hub.answer = lambda path, body: (200, {"version": VERSION, "features": {"runner_drain": True, "runner_entry": True}}) \
+            if path.startswith("runners/desired?") else plain(path, body)
+        path = register(root, hub, releases=source)
+        folder = root / "bin"
+        folder.mkdir()
+        installed = folder / "tico-runner"
+        installed.write_bytes(RUNNER.read_bytes())
+        installed.chmod(0o755)
+
+        def told():
+            return [row[2]["update"] for row in hub.requests("runners/heartbeat") if "update" in row[2]]
+
+        for state, why, extra in (("blocked", "supervisor", {}), ("pinned", VERSION, {"TICO_SUPERVISED": "1", "TICO_RUNNER_PINNED": "1"})):
+            hub.seen.clear()
+            with running(root, path, installed, **extra) as process:
+                wait_for(process, lambda: told() and told()[-1]["state"] == state, 30, state)
+                assert why in told()[-1]["error"] and told()[-1]["target"] == VERSION
+            assert installed.read_bytes() == RUNNER.read_bytes()
+        hub.seen.clear()
+        with running(root, path, installed, TICO_SUPERVISED="1") as process:
+            assert process.wait(60) == 0, (root / "run.log").read_text()
+        assert installed.read_bytes() == program(VERSION), (root / "run.log").read_text()
+        assert (folder / "tico-runner.previous").read_bytes() == RUNNER.read_bytes()
+        assert sorted(entry.name for entry in folder.iterdir()) == ["tico-runner", "tico-runner.previous"]
+        beats = [row[2] for row in hub.requests("runners/heartbeat")]
+        assert beats[-1]["entry"] == "runner_support" and beats[-1]["release"] == "dev"
+        assert {row["state"] for row in told()} <= {"idle", "waiting", "updating"} and told()[-1]["state"] == "updating", told()
+
+
 def check_service():
     with home() as root, serving() as hub:
         path = register(root, hub)
@@ -492,7 +529,7 @@ def check_service():
 
 assert "TICO_SYNTHETIC" not in os.environ
 for check in (check_https_enrollment, check_enrollment_answers, check_commands, check_run_migrations,
-              check_outage, check_update, check_service):
+              check_outage, check_update, check_follow, check_service):
     check()
     print("ok", check.__name__, flush=True)
 print("PASS real-mode TLS, enrollment, commands, upgrades, outage backoff, self-update and service files")

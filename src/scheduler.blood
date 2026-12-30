@@ -657,6 +657,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let latest_profiles = config.clone()
     let restart = Restart {}
     let supervised = flag(config, "fixture_supervised")
+    let releases = open_release_desk(config, live, supervised)
+    defer real_run_stop(mut releases.run)
+    if live { bridge.drain.limit_ms = std.num.min<u64>(number(config, "drain_timeout_seconds", 0), 86400) * 1000 }
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || flag(config, "claim_work")
     let outage = Outage {}
@@ -728,7 +731,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             feed.wake_all = false
         }
         let word = hub_word(feed, outage, at / 1000)
-        if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
+        // The wait for an update may end without one, so everything that cannot
+        // be opened twice stays open.
+        let shut = bridge.closing && !releases.closed
+        if !shut && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, mut active)
             if account_tick(mut accounts, word, port, at / 1000, mut scratch) { beat_at = 0 }
             while !accounts.invalidated.is_empty() {
@@ -778,6 +784,19 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if checkup_tick(mut checkup, port, at / 1000, signing, word, mut scratch) { beat_at = 0 }
             // The first report waits for the first answers, and so does leaving.
             if !checkup_settled(checkup, at / 1000) { idle_since = at }
+        }
+        if live && stop_at == 0 && restart.since.is_empty() {
+            let still = active.is_empty() && !trees.acting && !jobs_hold_restart(jobs) && !outstanding(negotiation, at)
+            let closed = releases.closed
+            if release_tick(mut releases, reporting.version, reporting.features, still, at / 1000) { beat_at = 0 }
+            if releases.phase == "applied" { beat_at = 0 }
+            release_report(releases, reporting.answered, mut bridge.follow)
+            if closed != releases.closed {
+                let _ = runner.lifecycle.drain(mut bridge.drain, if releases.closed { "begin" } else { "end" }, "", at / 1000)
+                bridge.closing = bridge.exit || runner.lifecycle.claims_closed(bridge.drain, at / 1000)
+                if !releases.closed { claim_wake(mut claims_clock, at, false) }
+            }
+            if release_busy(releases) { idle_since = at }
         }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
@@ -986,7 +1005,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let _ = runner.lifecycle.drain(mut bridge.drain, "begin", "", restart.asked / 1000)
         }
         let enabled = bridge_ready(mut bridge, mut pool, mut active, jobs, at / 1000)
-        if bridge.closing && restart.since.is_empty() { beat_at = std.num.min<u64>(beat_at, at + 100000) }
+        if bridge.closing && !releases.closed && restart.since.is_empty() { beat_at = std.num.min<u64>(beat_at, at + 100000) }
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
         // The first claim needs no report, so it leaves before one. How many
         // turns the hub wants here is known only from its first answer.
@@ -1134,6 +1153,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             for k in jobs.side.children { watch_run(k.run) }
             watch_run(jobs.prompts.run)
             watch_run(jobs.publish.run)
+            watch_run(releases.run)
             if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }

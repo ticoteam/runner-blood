@@ -162,7 +162,7 @@ priv fn heartbeat_post(mut n: Negotiation, mut book: Instructions, r: BeatRound)
     let device = if n.device.is_empty() || !offers(n, "device_id", at) { "" }
         else { ",\"device_id\":${std.json.encode(n.device)}" }
     let profiles = profile_reports(field(r.readiness, "runtimes"), n)
-    let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":${r.size},\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs${r.extra}$profiles}"
+    let base = "{\"version\":\"${program_version()}\",\"platform\":\"$platform\",\"capacity\":${r.size},\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs${r.extra}$profiles}"
     let body = filter_reports(n, instruction_body(mut book, base), at)
     let signature = steady_fields(json(base))
     if n.heartbeat_posts == 1 && quiet_pass(n.clock, signature, at, !book.sent.is_empty()) {
