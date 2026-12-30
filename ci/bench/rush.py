@@ -363,6 +363,7 @@ def main():
             print("request", one["status"], one["method"], one["path"][:120], flush=True)
 
     try:
+        rows.append(dict(tico.free_threaded(company.hub), worker=worker))
         link.choose("near")
         for index, build in enumerate(builds):
             began, letter = time.monotonic(), chr(ord("a") + index)
@@ -430,6 +431,7 @@ def main():
                 rows.append(where | dict(failed=error))
             failed += sum("failed" in row for row in made) + bool(error)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
+        failed += not tico.still_free(company.hub)
     finally:
         company.close_computers()
         relay.close()

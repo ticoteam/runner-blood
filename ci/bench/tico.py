@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import signal
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -36,6 +37,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent.parent / "tests")]
 import link  # noqa: E402
 import script  # noqa: E402
 import squeeze  # noqa: E402
+from real_hub_server import eventually  # noqa: E402
 from orders import orders  # noqa: E402
 
 now = time.monotonic_ns
@@ -280,6 +282,40 @@ def hub_cpu(hub):
     return ticks * 1000 / TICK
 
 
+def free_threaded(hub):
+    """The Python that the hub really runs on, by its own record of its start, as a row of the results. Tico ships its
+    server on free-threaded Python, where threads run at once. With the lock (GIL) on it has one processor at most, and
+    every time at twenty at once would be another. So there is no run without it off."""
+    facts = eventually(lambda: started(hub), 30, "the hub has no record of its start")
+    build = subprocess.run([hub.python, "-VV"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+    print("the hub runs on", build, "GIL", "on" if facts["gil"] else "off", "SQLite", facts["sqlite"], flush=True)
+    assert "free-threading" in build and facts["gil"] is False, f"the hub runs with the GIL: {build}, {facts['gil']}"
+    return dict(build="all", kind="hub", python=build, gil=facts["gil"], sqlite=facts["sqlite"])
+
+
+def started(hub):
+    """What the hub wrote down about itself once it had started."""
+    book = hub.data / "hub.flight.db"
+    if not book.exists():
+        return None
+    store = sqlite3.connect(f"file:{book}?mode=ro", uri=True, timeout=20)
+    try:
+        found = store.execute("SELECT detail FROM flight_events WHERE kind='start' ORDER BY rowid DESC LIMIT 1").fetchone()
+    except sqlite3.OperationalError:  # it is just being made
+        return None
+    finally:
+        store.close()
+    return found and json.loads(found[0])
+
+
+def still_free(hub):
+    """A module that is loaded later can turn the lock on again. Python says so on the hub's log."""
+    said = [line for line in hub.log.read_text(errors="replace").splitlines() if "global interpreter lock" in line]
+    for line in said[:3]:
+        print("the hub's GIL came on:", line[:400], flush=True)
+    return not said
+
+
 class Session:
     """One build with its runner up, on one road, and a person who has its conversation open."""
 
@@ -513,6 +549,7 @@ def main():
     company = real_hub.Company(root, builds[0]["folder"] / "runner", None)
     relay = Relay(company.hub)
     try:
+        rows.append(dict(free_threaded(company.hub), worker=worker))
         roads = {}
         for road in WAYS:
             link.choose(road)
@@ -613,6 +650,7 @@ def main():
                     shown = {row["work"]: round(statistics.median(row["times"]["first"])) for row in rows[first:] if "times" in row}
                     print(f"round {number} {road} {label} {time.monotonic() - began:.0f} s, first text p50 ms:", shown,
                           *(row["wrong"] for row in rows[first:] if row.get("wrong")), flush=True)
+        failed += not still_free(company.hub)
     finally:
         company.close_computers()
         relay.close()

@@ -57,6 +57,8 @@ class Hub:
             "TICO_OWNER_NAME": "Ana", "TICO_AUTH_PROXY": "none", "TICO_PORT": str(self.port), "TICO_BACKUP": "off",
             "TICO_TELEMETRY": "off", "TICO_UPDATE_CHECK": "off", "TICO_SUPPORT": "off", "TICO_SCHEDULER": "1",
             "TICO_LITESTREAM_CONFIG": str(self.root / "litestream.yml"),
+            # As Tico's Dockerfile sets them for its server, which runs on free-threaded Python.
+            "PYTHON_THREAD_INHERIT_CONTEXT": "0", "MALLOC_ARENA_MAX": "2",
         }
         if relay := os.environ.get("TICO_SCREEN_RELAY_BIN"):
             self.env["TICO_SCREEN_RELAY_BIN"] = relay

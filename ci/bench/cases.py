@@ -471,6 +471,7 @@ def main():
     relay = tico.Relay(company.hub)
     computers = {}
     try:
+        rows.append(dict(tico.free_threaded(company.hub), worker=worker))
         link.choose("near")
         for build in builds:
             computer = tico.computer_of(real_hub, company, build, python).enrol()
@@ -521,6 +522,7 @@ def main():
                         path.unlink()
                 keep()
                 print(f"{case} {label} {time.monotonic() - began:.0f} s", flush=True)
+        failed += not tico.still_free(company.hub)
     finally:
         company.close_computers()
         relay.close()

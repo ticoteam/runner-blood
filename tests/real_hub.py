@@ -27,6 +27,8 @@ from real_hub_server import Hub, Refused, eventually  # noqa: E402
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
 PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
+# The computers have a Python of their own where the hub's is free-threaded, as in Tico's two images.
+RUNNER_PYTHON = Path(os.environ.get("TICO_COMPUTER_PYTHON") or PYTHON).absolute()
 COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
@@ -56,8 +58,8 @@ class Computer:
         self.config = self.home / ".config/tico/runner.json"
         self.log, self.process, self.id = self.root / "runner.log", None, ""
         self.env = {
-            "HOME": str(self.home), "PATH": f"{self.bin}:{PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
-            "LANG": "C.UTF-8", "TICO_ROOT": str(SOURCE), "TICO_RUNNER_PYTHON": str(PYTHON), "TICO_RUNNER_SELF_UPDATE": "0",
+            "HOME": str(self.home), "PATH": f"{self.bin}:{RUNNER_PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
+            "LANG": "C.UTF-8", "TICO_ROOT": str(SOURCE), "TICO_RUNNER_PYTHON": str(RUNNER_PYTHON), "TICO_RUNNER_SELF_UPDATE": "0",
             "OPENAI_API_KEY": "fixture-openai-key",
         }
 
