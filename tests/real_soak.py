@@ -141,7 +141,7 @@ def main():
                 found["lost"] = [f"{len(hub.open)} jobs never ended"]
             turns = hub.settled
             time.sleep(15)
-            print(f"15 seconds after the last turn: {json.dumps(sample(lab))}", flush=True)
+            print(f"15 seconds after the last turn: {json.dumps(sample(lab, args.connection_files))}", flush=True)
             lab.stop()
             grown, table = growth(samples[len(samples) // 5:])
             found["growth"] = grown
