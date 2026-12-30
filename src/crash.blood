@@ -1,0 +1,81 @@
+// How this process last ended when nobody asked it to. A dying runner can only
+// write one line. The next one tells the hub which version failed and where in
+// this source, and nothing else: no message, no path outside src/ and no value.
+namespace runner
+
+priv const RELEASE: str = "0.5.4"
+priv const CRASHED: str = "crash.txt"
+priv const TOLD: str = "crash-told.txt"
+
+priv struct Crash {
+    // What the hub must still hear, or nothing.
+    body: str = ""
+    at: u64 = 0
+    call: Flight = Flight {}
+    planned: u64 = 0
+}
+
+// The first line is the version that ran, the second what its trap said.
+priv fn crash_body(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() < 2 { return "" }
+    let version = lines[0].trim()
+    if version.is_empty() || version.len() > 40 || !identifier(version) { return "" }
+    let (file, line) = crash_place(lines[1])
+    "{\"version\":\"$version\",\"panics\":[{\"file\":\"$file\",\"line\":$line}]}"
+}
+
+priv fn crash_place(said: str) -> (str, u64) {
+    let start = said.find("src/") catch { _ => return ("", 0) }
+    let end = said.find_from(".blood:", start) catch { _ => return ("", 0) }
+    let digits = end + 7
+    let stop = digits
+    while stop < said.len() && said.byte(stop) >= '0' && said.byte(stop) <= '9' { stop += 1 }
+    let line = std.num.parse_u64(said[digits..stop]) catch { _ => 0 }
+    let row = std.json.object()
+    row.push("file", .Str(said[start..end + 6].clone()))
+    row.push("line", json("$line"))
+    panic_location(row.finish())
+}
+
+priv fn crash_open(config: std.json.Value) -> Crash needs { Local, std.sys.Fs, std.sys.Clock } {
+    let c = Crash { planned: number(field(field(config, "synthetic"), "health"), "crash_at_ms", 0) }
+    let text = std.sys.Fs.read_text(CRASHED) catch { _ => "" }
+    let _ = Local.crash_guard(RELEASE)
+    if text.is_empty() { return c }
+    // One that fails at every start says so once an hour.
+    let now = std.time.wall_ns().to_f64() / 1000000000.0
+    let told = json(std.sys.Fs.read_text(TOLD) catch { _ => "" })
+    let since = now - (field(told, "at").as_f64() ?? 0.0)
+    c.body = crash_body(text)
+    if c.body.is_empty() || (string(told, "body") == c.body && since >= 0.0 && since < 3600.0) {
+        c.body = ""
+        let _ = try std.sys.Fs.remove(CRASHED)
+    }
+    c
+}
+
+priv fn crash_tick(mut c: Crash, port: u64, began: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs, std.sys.Clock } {
+    if c.planned != 0 && now >= began + c.planned {
+        // Only a fixture asks for this.
+        let none: Vec<u64> = []
+        c.at = none[c.planned]
+    }
+    if c.body.is_empty() || (c.call.handle.is_none() && now < c.at) { return }
+    let .Some(reply) = hub_ask(mut c.call, false, port, "runners/errors", c.body, "", mut scratch) else { return }
+    if !consumed(reply) { c.at = now + 60000; return }
+    let seconds = (std.time.wall_ns() / 1000000000).to_u64()
+    let _ = try std.sys.Fs.write_durable(TOLD, "{\"at\":$seconds,\"body\":${std.json.encode(c.body)}}", .Stable)
+    let _ = try std.sys.Fs.remove(CRASHED)
+    c.body = ""
+}
+
+test "a crash is told by version and place and by nothing else" {
+    assert crash_body("0.5.4\nblood trap: bounds in runner.f at /home/somebody/build/src/jobs/keeper.blood:41:7: index 9 out of bounds for len 2\n") ==
+        r#"{"version":"0.5.4","panics":[{"file":"src/jobs/keeper.blood","line":41}]}"#
+    let unknown = r#"{"version":"0.5.4","panics":[{"file":"","line":0}]}"#
+    assert crash_body("0.5.4\nblood trap: bounds in runner.f (expr 12)\n") == unknown
+    assert crash_body("0.5.4\nsignal 11\n") == unknown
+    assert crash_body("0.5.4\ntrap at src/../secret.blood:4\n") == unknown
+    assert crash_body("").is_empty() && crash_body("0.5.4").is_empty() && crash_body("a b\"\nsignal 6").is_empty()
+}

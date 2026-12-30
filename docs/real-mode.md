@@ -113,7 +113,8 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * A compute job that asks for Docker goes to another computer. This runner does not claim that a plain job is kept out of Docker and in the computer's memory slice (`compute_jobs_v2`), so the hub prefers a computer that does. Jobs run as the runner's own user, while the Rust runner can give them one of their own.
 * Turns do not run as a user of their own, so a turn on a Tico model works only on a marked Tico cloud machine. The Rust runner also runs one in Tico's Docker image, where each bot has a user.
 * Not built for real use, so not offered: voice, another computer as the exit for models or the browser, a second Antigravity plan, the computer's screen, burst machines, removing an account, and a virtual display for a turn.
-* A bot's `watchers` do not run. Older computers' secrets are not moved into the vault. Old session folders are not measured or removed, and a crash of the runner itself is not reported to the hub.
+* A bot's `watchers` do not run. Older computers' secrets are not moved into the vault. Old session folders are not measured or removed.
+* A runner that ends by a trap or a fatal signal leaves one line in `crash.txt`. Its next start sends the version and, for a trap, the source file and line. The same crash is sent once an hour at most. An end by `kill -9`, for want of memory or with a power cut leaves nothing to send.
 * Inbox summaries are not answered with Antigravity. The Codex path is covered by unit tests only.
 * A file of a turn whose runner was killed before the scan is published with the bot's next turn.
 * A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.

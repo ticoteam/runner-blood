@@ -538,6 +538,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let _ = runner.commands.record(config, "runner.start", .Null)
     let pressure = Pressure {}
     let health = Health {}
+    let crash = crash_open(config)
+    defer abandon(mut crash.call)
     let book = Instructions {}
     let windows = Windows {}
     let reporting = Reporting {}
@@ -684,6 +686,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if heard {
             // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
+            crash_tick(mut crash, port, restored_at, at / 1000, mut scratch)
             if live { discover_real(mut reporting, mut discovery, port, at, feed.live, mut scratch) }
             else { discover(mut reporting, mut discovery, port, config, at, mut scratch) }
             stream_tick(mut feed, port, at / 1000, mut scratch)

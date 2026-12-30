@@ -18,6 +18,7 @@
 #include <pwd.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,86 @@ static volatile sig_atomic_t stopping;
  * normal exit path, which reaps process groups outside the signal handler. */
 static void stop(int sig) { stopping = sig == SIGTERM && !stopping ? 1 : 2; }
 int32_t dev_stopping(void) { return stopping; }
+
+/* The last word of a process that ends by a trap or a fatal signal: the version
+ * and one line, for the next start. Everything it needs is ready beforehand. */
+static char crash_version[48];
+static size_t crash_version_size;
+
+static void crash_write(const char *why, size_t n) {
+    if (!crash_version_size) return;
+    int fd = open("crash.txt", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return;
+    if (write(fd, crash_version, crash_version_size) == (ssize_t)crash_version_size) (void)!write(fd, why, n);
+    (void)!write(fd, "\n", 1);
+    close(fd);
+}
+
+static const int crash_fatal[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+enum { FATAL = sizeof crash_fatal / sizeof *crash_fatal };
+static struct sigaction crash_before[FATAL];
+static volatile sig_atomic_t crash_named;
+
+/* The runtime has handlers of its own, for a stack that ran out. They come
+ * next: a fault happens again on return, and a sent signal is sent again. On
+ * macOS a sent signal looks like a fault, so there both are sent again. */
+static void crash_signal(int number, siginfo_t *info, void *context) {
+    (void)context;
+    char why[] = "signal 00";
+    why[7] = (char)('0' + number / 10 % 10);
+    why[8] = (char)('0' + number % 10);
+    if (!crash_named) crash_write(why, sizeof why - 1);
+    for (size_t i = 0; i < FATAL; ++i) if (crash_fatal[i] == number) (void)sigaction(number, &crash_before[i], NULL);
+    int sent = 1;
+#ifndef __APPLE__
+    sent = !info || info->si_code <= 0;
+#else
+    (void)info;
+#endif
+    if (sent) raise(number);
+}
+
+/* Blood's runtime names a trap through this function of libc and then ends the
+ * process. It offers no other hook, so the runner has its own copy, which
+ * writes the same bytes to the same place. */
+int dprintf(int fd, const char *format, ...) {
+    char text[2048];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n < 0) return n;
+    size_t size = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+    if (fd == STDERR_FILENO && !strncmp(text, "blood trap:", 11)) {
+        crash_named = 1;
+        crash_write(text, strcspn(text, "\n"));
+    }
+    for (size_t at = 0; at < size; ) {
+        ssize_t wrote = write(fd, text + at, size - at);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) return -1;
+        at += (size_t)wrote;
+    }
+    return n;
+}
+
+int32_t dev_crash_guard(const char *version, size_t n) {
+    static char stack[65536];
+    if (!n || n >= sizeof crash_version - 1) return 0;
+    memcpy(crash_version, version, n);
+    crash_version[n] = '\n';
+    crash_version_size = n + 1;
+    stack_t own = {.ss_sp = stack, .ss_size = sizeof stack}, had;
+    if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE)) (void)sigaltstack(&own, NULL);
+    for (size_t i = 0; i < FATAL; ++i) {
+        struct sigaction action = {0};
+        action.sa_sigaction = crash_signal;
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+        sigemptyset(&action.sa_mask);
+        (void)sigaction(crash_fatal[i], &action, &crash_before[i]);
+    }
+    return 1;
+}
 
 static int local_file(const char *name) {
     struct stat st;
