@@ -6,8 +6,14 @@ test "${GITHUB_ACTIONS:-}" = true || { echo "Run this in CI only"; exit 1; }
 seed=$(( $1 % 2147483647 )) seconds=$2 out=$(mktemp -d) failed=0
 names="live probe host process sqlite"
 for name in $names; do
+  # What the file calls in the others.
+  case $name in
+    probe) more=(src/isolation/users.c) ;;
+    host) more=(src/isolation/probe.c src/isolation/users.c) ;;
+    *) more=() ;;
+  esac
   clang -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
-    "tests/native/${name}_fuzz.c" -lcurl -lsqlite3 -lpthread -o "$out/$name" || exit 1
+    "tests/native/${name}_fuzz.c" "${more[@]}" -lcurl -lsqlite3 -lpthread -o "$out/$name" || exit 1
 done
 for name in $names; do
   "$out/$name" -seed="$seed" -max_total_time="$seconds" -max_len=8192 -timeout=20 -print_final_stats=1 \
