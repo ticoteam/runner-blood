@@ -175,6 +175,16 @@ static int text_of(char *out, size_t cap, const char *text, size_t n) {
     return 1;
 }
 
+/* A folder on the way. One that a bot's user may only pass through, as the one
+ * that holds every bot's repositories, is opened for that alone. */
+static int step_into(int dir, const char *name) {
+    int next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#ifdef O_PATH
+    if (next < 0 && errno == EACCES) next = openat(dir, name, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#endif
+    return next;
+}
+
 /* Opens the folder holding the last part of a path, following no symbolic
  * link on the way. The caller resolves a trusted root first. */
 static int pinned_parent(const char *path, char *leaf, size_t cap) {
@@ -189,7 +199,7 @@ static int pinned_parent(const char *path, char *leaf, size_t cap) {
         memcpy(leaf, at, len);
         leaf[len] = 0;
         if (!end) return dir;
-        int next = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int next = step_into(dir, leaf);
         close(dir);
         if (next < 0) return -1;
         dir = next;

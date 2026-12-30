@@ -2107,15 +2107,21 @@ int32_t dev_live_state(const char *dir, size_t n) {
     if (mkdir(name, 0700) && errno != EEXIST) return -1;
     int home = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (home < 0) return -1;
-    int ok = !fstat(home, &st) && st.st_uid == getuid() && !fchmod(home, 0700) && !fchdir(home);
-    close(home);
-    if (!ok) return -1;
+    int ok = !fstat(home, &st) && st.st_uid == getuid() && !fchdir(home);
+    if (!ok) {
+        close(home);
+        return -1;
+    }
     umask(077);
     /* An update can come at any time from here on. */
     uint8_t own[PATH_MAX + 1];
     (void)dev_self_path(own, sizeof own);
     int held = hold("runner.lock");
-    return held == 1 && !catch_signals() ? -1 : held;
+    /* Only its holder may close it: another runner may have let its bots' users
+     * pass through. */
+    if (held == 1 && (fchmod(home, 0700) || !catch_signals())) held = -1;
+    close(home);
+    return held;
 }
 
 int32_t dev_arm64(void) {

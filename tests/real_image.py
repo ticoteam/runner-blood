@@ -142,7 +142,7 @@ class Image(Bots):
     def answer(self, path, body, token):
         if path == "runners/assignments":
             return 200, [dict(bot=bot, runner_id="live-1", config=self.setup()) for bot in BOTS] + self.extra
-        if token == RUNNER_TOKEN and path == "config":
+        if token == RUNNER_TOKEN and path == "config" and self.extra:
             return 200, dict(company_name="Acme Synthetic", app_name="Tico")
         if token == RUNNER_TOKEN and path == "setup":
             return 200, dict(selected={}, answers=dict(what_we_do="They sell synthetic anvils."))
