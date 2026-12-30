@@ -89,7 +89,7 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
     if real.unread_file { out.problems.push("bot.yaml could not be read, so what it says of MCP servers is not known in this turn") }
     let gaps: Vec<ServerGap> = []
     let offered = declared_servers(real, mut gaps)
-    for server in granted_servers(real, mut out.problems) { offered.push(server) }
+    for server in granted_servers(real, mut out.problems) { offered.push(server.clone()) }
     // One entry for each connection, the declared one first. Why one is not
     // passed is said once, and not at all where another way to it is.
     let told: Set<str> = Set.new()
@@ -106,7 +106,7 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
         result.push(server_name(server.service, mut used), server_entry(harness, server.url, server.transport, server.headers, real.vars))
         count += 1
     }
-    for gap in gaps { unusable.push(gap) }
+    for gap in gaps { unusable.push(gap.clone()) }
     for gap in unusable { if told.insert(gap.key.clone()) { out.problems.push(gap.text.clone()) } }
     if count > 0 { out.config = result.finish().encode() }
     // Antigravity takes a list, and only Tico's own server is in it.
