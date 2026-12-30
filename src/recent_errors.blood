@@ -64,6 +64,7 @@ priv fn own_lead(line: str) -> str {
 priv fn tells_trouble(line: str) -> bool {
     let text = std.text.ascii_lower_str(line)
     for word in ["error", "fail", "unavailable", "refused", "rejected", "interrupted", "cannot", "could not", "not updating", "exception", "limit",
+        "did not accept", "did not answer", "not pushed",
         "event stream lost", "event stream back"] { if text.contains(word) { return true } }
     false
 }
@@ -167,7 +168,8 @@ test "a kept line holds no secret, folder, address or commit title" {
     ]
     for line in said { errors_keep(mut log, line, 1800000000) }
     let all = std.text.join(log.lines, "\n")
-    assert log.lines.len() == 5
+    // The key was hidden on the way in, so the rest of its line may be told.
+    assert log.lines.len() == 6
     for word in ["registration-secret", "turn secret/9", "quinn", "My Work", "Work/", "plan.md", "host.example", "abcdefgh1", "Salary", "ghp_", "srv"] { assert !all.contains(word) }
     assert log.lines[0].starts_with("2027-01-15T08:00:00Z Tico runner: could not use [redacted] or [redacted] in [path]")
     assert all.contains("could not apply 12ab34c...") && all.contains("runs in the bot's checkout ([path]): permission denied")

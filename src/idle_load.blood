@@ -73,7 +73,7 @@ priv fn load_sampled(mut load: IdleLoad, cpu: str, mb: str, now_s: u64) {
 priv fn load_answered(mut load: IdleLoad, reply: Reply) needs { std.sys.Stdio } {
     let refused = load_not_taken(reply.status)
     if refused && !load.refused { std.sys.Stdio.eprintln("Tico runner: this server does not take idle load; it is asked again at the next hour") }
-    if success(reply) { load.refused = false }
+    if reply.status >= 200 && reply.status < 300 { load.refused = false }
     else if refused { load.refused = true }
     else {
         let why = if reply.status == 0 { "the hub did not answer" } else { "the hub answered ${reply.status}" }
