@@ -647,6 +647,35 @@ priv fn middle(quads: std.json.Value) -> Option<Point> {
     .None
 }
 
+// Whether the page took the press, and whether it was too busy to say so.
+priv fn mouse_press(mut t: Tab, mut c: Cdp, x: i64, y: i64) -> (bool, bool) needs { Sys } {
+    let taken = true
+    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+        let button = if kind == "mouseMoved" { "none" } else { "left" }
+        let count: u64 = if kind == "mouseMoved" { 0 } else { 1 }
+        let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"clickCount\":$count}"
+        let done = page_call(mut c, "Input.dispatchMouseEvent", params, t.session)
+        if done.late { return (false, true) }
+        if !done.ok { taken = false }
+    }
+    (taken, false)
+}
+
+// A person's own click, at a point of the newest picture.
+priv fn page_point(mut t: Tab, mut c: Cdp, x: std.json.Value, y: std.json.Value) -> Verdict needs { Sys } {
+    let across = x.as_f64() ?? -1.0
+    let down = y.as_f64() ?? -1.0
+    if !(across >= 0.0 && across <= 10000.0 && down >= 0.0 && down <= 10000.0) {
+        return faulted("bad_request", "That point is off the page")
+    }
+    let before = tab_mark(mut t, mut c)
+    let (taken, late) = mouse_press(mut t, mut c, across.to_i64(), down.to_i64())
+    if late { return faulted("page_error", "The page did not react to the click in time") }
+    if !taken { return faulted("page_error", "The page could not be clicked") }
+    page_settled(mut t, mut c, before, false)
+    page_after(mut t, mut c, before)
+}
+
 priv fn page_click(mut t: Tab, mut c: Cdp, element: str) -> Verdict needs { Sys } {
     let object = element_object(mut t, mut c, element)
     if object.is_empty() { return faulted("stale_ref", "Read the page again: this reference is no longer valid") }
@@ -656,16 +685,10 @@ priv fn page_click(mut t: Tab, mut c: Cdp, element: str) -> Verdict needs { Sys 
     let quads = page_call(mut c, "DOM.getContentQuads", named, t.session)
     let clicked = false
     if middle(field(quads.value, "quads")) is .Some(p) {
-        clicked = true
-        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
-            let button = if kind == "mouseMoved" { "none" } else { "left" }
-            let count: u64 = if kind == "mouseMoved" { 0 } else { 1 }
-            let params = "{\"type\":\"$kind\",\"x\":${p.x},\"y\":${p.y},\"button\":\"$button\",\"clickCount\":$count}"
-            let done = page_call(mut c, "Input.dispatchMouseEvent", params, t.session)
-            // The page took the press and is busy with it. Never press twice.
-            if done.late { return faulted("page_error", "The page did not react to the click in time") }
-            if !done.ok { clicked = false }
-        }
+        let (pressed, late) = mouse_press(mut t, mut c, p.x, p.y)
+        // The page took the press and is busy with it. Never press twice.
+        if late { return faulted("page_error", "The page did not react to the click in time") }
+        clicked = pressed
     }
     // Nothing drawn to aim at: let the element click itself.
     if !clicked && call_on(mut c, t.session, object, PRESS) != .Bool(true) { return faulted("page_error", "The element could not be clicked") }

@@ -427,7 +427,9 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let private_folder = "real-turns/${t.id}"
     if !page_request(t.attempt) && t.real.granted.is_object() {
         let items = rows(field(t.real.granted, "credentials"))
-        let grants = grant_variables(mut vars, items, "${t.real.root}/$private_folder")
+        let grants = grant_variables(mut vars, items, "${t.real.root}/$private_folder", t.real.url)
+        t.attempt = if grants.proxied.is_empty() { without_field(t.attempt, "_proxied_tools") }
+            else { command_row(t.attempt, "_proxied_tools", json(std.json.encode(grants.proxied))) }
         t.real.names = grants.names.clone()
         for secret in grants.masks { t.real.masks.push(secret.clone()) }
         if !grants.problem.is_empty() {
@@ -696,6 +698,24 @@ priv fn real_memory(t: Turn) -> str {
 
 // Everything the child gets, one variable per line. The fixture keeps its
 // own fixed settings.
+// A session that goes on would otherwise make its first request before its
+// tool servers are connected, and Claude would say that the tools are gone.
+priv fn tools_first(mut vars: Map<str, str>, session: runner.providers.Session) {
+    if session.session_id.is_empty() && session.fork_from.is_empty() { return }
+    if !vars.contains("MCP_CONNECTION_NONBLOCKING") { vars.insert("MCP_CONNECTION_NONBLOCKING", "0") }
+}
+
+test "Claude waits for its tool servers when a session goes on" {
+    let vars: Map<str, str> = []
+    tools_first(mut vars, runner.providers.Session { harness: "claude-code" })
+    assert vars.is_empty()
+    tools_first(mut vars, runner.providers.Session { harness: "claude-code", fork_from: "before" })
+    assert vars.lookup("MCP_CONNECTION_NONBLOCKING") == .Some("0")
+    let set = env_file("MCP_CONNECTION_NONBLOCKING=1")
+    tools_first(mut set, runner.providers.Session { harness: "claude-code", session_id: "before" })
+    assert set.lookup("MCP_CONNECTION_NONBLOCKING") == .Some("1")
+}
+
 priv fn launch_settings(t: Turn) -> str {
     if !t.real.active { return turn_settings(t) }
     let vars: Map<str, str> = []
@@ -705,6 +725,7 @@ priv fn launch_settings(t: Turn) -> str {
         vars.insert("ENABLE_TOOL_SEARCH", "true")
         if real_memory(t).is_empty() { vars.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1") }
         if t.provider.compact_at > 0 { vars.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "${t.provider.compact_at}") }
+        tools_first(mut vars, t.provider)
     }
     if t.provider.harness == "pi" && !t.provider.pi_settings.is_empty() {
         vars.insert("PI_CODING_AGENT_DIR", t.provider.pi_settings.clone())
@@ -777,7 +798,7 @@ priv fn child_line(mut t: Turn, line: str) -> str {
 priv fn turn_servers(t: Turn) -> runner.services.LaunchChoice {
     if page_request(t.attempt) { return runner.services.LaunchChoice {} }
     let ignored: Map<str, str> = []
-    let grants = grant_variables(mut ignored, rows(field(t.real.granted, "credentials")), "")
+    let grants = grant_variables(mut ignored, rows(field(t.real.granted, "credentials")), "", "")
     let found = real_servers(t.real, t.provider.harness)
     runner.services.LaunchChoice { servers: found.config.clone(), problems: found.problems.clone(), rejected: grants.notices.clone() }
 }

@@ -22,7 +22,7 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 
 | Mode | Commands |
 | --- | --- |
-| `browser` | `probe`, `launch`, `open`, `read`, `click`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `download`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
+| `browser` | `probe`, `launch`, `open`, `read`, `click`, `point`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `download`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
 | `relay` | `gateway`, `tool`, `pause`, `resume`, `revoke`, `stats` |
 
 `probe` says whether a browser is here, without starting it. `open` with `keep` stays on the page when it already belongs to one of `keep_sites`.

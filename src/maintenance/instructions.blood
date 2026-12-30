@@ -38,7 +38,48 @@ priv fn instruction_file(bot: str) -> Option<Notice> needs { std.sys.Fs } {
     .Some(empty)
 }
 
-priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, assignments: std.json.Value)
+// The same for a real bot, from the repository it works in. The hub shows
+// these as the bot's instructions, so a file that cannot be read now sends
+// nothing instead of an empty text.
+priv fn repository_instructions(bot: str, folder: str) -> Option<Notice> needs { std.sys.Fs } {
+    let path = care_path(folder, "AGENTS.md")
+    if path.is_empty() { path = care_path(folder, "AGENT.md") }
+    if path.is_empty() { return .None }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .File) || info.len > 100000 { return .None }
+    let content = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    if content.len() != info.len { return .None }
+    let body = std.json.encode(content)
+    .Some(Notice { bot: bot.clone(), version: "${info.modified.ns}:${info.len}", encoded: "\"$bot\":$body" })
+}
+
+test "the hub is told the instructions and commands in a bot's own repository" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/bot-one"
+        for name in ["", "/.claude", "/.claude/commands"] { std.sys.Fs.create_dir_mode("$folder$name", 448)? }
+        std.sys.Fs.write_durable("$folder/AGENTS.md", "Be kind.", .Stable)?
+        std.sys.Fs.write_durable("$folder/.claude/commands/ship.md", "---\ndescription: Ship it\n---\n", .Stable)?
+        std.sys.Fs.write_durable("${dir.path()}/outside.md", "not this bot's", .Stable)?
+        let places: Map<str, str> = []
+        places.insert("one", folder.clone())
+        places.insert("two", "")
+        let config = json(r#"{"runner_id":"r1"}"#)
+        let list = json(r#"[{"runner_id":"r1","bot":"one","config":{"runtime":"claude","harness":"claude-code"}},{"runner_id":"r1","bot":"two"}]"#)
+        let book = Instructions {}
+        prepare_instructions(mut book, config, list, places)
+        assert book.changes.len() == 1 && book.changes[0].encoded == r#""one":"Be kind.""#
+        assert care_path(folder, "../outside.md").is_empty()
+        let doc = json(r#"{"bots":{"one":{"runtime":"claude","commands":[{"name":"compact","args":"","help":"","kind":"harness"}]}}}"#)
+        let shown = field(field(field(bot_command_readiness(doc, list, places), "bots"), "one"), "commands").encode()
+        assert shown.contains("compact") && shown.contains("ship") && shown.contains("Ship it")
+        let old = json(r#"{"bots":{"one":{"runtime":"claude","commands":[]}}}"#)
+        assert field(field(field(bot_command_readiness(old, list, places), "bots"), "one"), "commands").len() == 0
+    }
+}
+
+priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, assignments: std.json.Value, places: Map<str, str>)
     needs { std.sys.Fs } {
     book.changes.clear()
     book.sent.clear()
@@ -58,7 +99,8 @@ priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, ass
         let bot = string(row, "bot")
         if !session_slug(bot) || !seen.insert(bot.clone()) { continue }
         if refresh { let _ = refresh_standing(bot, app, flag(row, "stateless")) }
-        let .Some(file) = instruction_file(bot) else { continue }
+        let read = if places.lookup(bot) is .Some(place) { repository_instructions(bot, place) } else { instruction_file(bot) }
+        let .Some(file) = read else { continue }
         if flag(row, "mail_agent") && book.mail.len() < 20 && file.encoded.len() < left {
             left -= file.encoded.len() + 1
             book.mail.push(file.encoded.clone())

@@ -605,7 +605,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     if live {
         pool.tools = open_tools(config)
         pool.care = open_care(config)
-        pool.limits = turn_limits()
+        pool.limits = turn_limits(flag(field(config, "synthetic"), "cloud_machine"))
         pool.left_out = left_saved()
     }
     let desk = CredentialDesk {}
@@ -914,7 +914,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if round.listed && !round.readied && checkup_settled(checkup, at / 1000) && facts_settled(checkup.facts, at / 1000) {
                 let list = negotiation.clock.snapshot.clone()
                 let report = negotiation.clock.report.clone()
-                prepare_instructions(mut book, config, list)
+                let places = checkup_places(checkup, list)
+                prepare_instructions(mut book, config, list, places)
                 negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
                 negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
                 negotiation.burst = bridge.drain.burst
@@ -924,7 +925,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 latest_profiles = runner.commands.reload_profiles(latest_profiles)
                 harnesses.profiles = field(latest_profiles, "profiles")
                 let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, list))), report, mut disk, browsers.details)
-                let prepared = bridge_readiness(bridge, bot_command_readiness(summary, list))
+                let prepared = bridge_readiness(bridge, bot_command_readiness(summary, list, places))
                 let usage = usage_readiness(mut windows, prepared, config, list)
                 let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
                 harness_remember(mut harnesses, ready)

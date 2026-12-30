@@ -283,6 +283,8 @@ class Hub(Quiet):
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":
             return 200, []
+        if path == "runners/me/repositories":
+            return 200, dict(repositories=[])
         if path == "config":
             return 200, dict(readiness_browser=True)
         if path == "runners/heartbeat":
@@ -519,10 +521,14 @@ def check_browsing(hub, state, wait):
     hub.browse("read", "read", args={})
     # A login form that sends its password in the address shows it on the next page.
     hub.browse("next", "open", args=dict(url=f"https://example.test/in?word={PASSWORD}"), sites=SITES)
-    wait(lambda: len(hub.pages) == 4, 40, "browser reports")
+    # A person clicks on the picture of the page, so there is a point and no element.
+    hub.browse("point", "input_click", args=dict(x=40, y=60.5))
+    wait(lambda: len(hub.pages) == 5, 40, "browser reports")
     assert all(report["ok"] for report in hub.pages.values()), hub.pages
     assert hub.pages["open"]["url"] == "https://example.test/in" and 'button "Go"' in hub.pages["read"]["text"]
     assert [row["text"] for row in pages(state, "typed")] == [PASSWORD]
+    assert [(row["type"], row["x"], row["y"]) for row in pages(state, "mouse")] == [
+        (kind, 40, 60) for kind in ("mouseMoved", "mousePressed", "mouseReleased")]
     assert PASSWORD not in json.dumps(hub.pages)
     assert hub.pages["next"]["url"] == "https://example.test/[filled]"
     wait(lambda: any('"chrome": true' in beat and '"open": 1' in beat for beat in hub.beats), 40, "browser readiness")
@@ -654,7 +660,9 @@ def check_run(root, hub, models, config, trusted):
         hub.grant = dict(credentials=[
             dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value=MODEL_KEY),
             dict(id=2, name="Models address", env="TICOAI_GATEWAY_URL",
-                 value=f"http://127.0.0.1:{models.server_port}/v1")])
+                 value=f"http://127.0.0.1:{models.server_port}/v1"),
+            dict(id=3, name="Maps", env="MAPS_KEY", value="stand-in-for-maps", url_env="TICO_TOOL_MAPS_URL",
+                 proxy_url="https://public.test/api/v2/tool-proxy/3")])
         with hub.guard:
             hub.turns.append(dict(id="t1", bot="demo", token=ATTEMPT, lease_seconds=120, credential_vault=True,
                                   config=dict(runtime="pi", harness="pi"),
@@ -688,6 +696,9 @@ def check_run(root, hub, models, config, trusted):
     assert hub.offered == OFFERED, hub.offered
     ready = json.loads(hub.beats[-1])["readiness"]
     assert {name: row["installed"] for name, row in ready["runtimes"].items() if row["installed"]} == {"pi": True}, ready
+    told = [json.loads(beat).get("agent_instructions", {}).get("demo") for beat in hub.beats]
+    assert (root / "work/bot-demo/AGENTS.md").read_text() in told and "" not in told, told
+    assert one(root, "start")["env"]["TICO_TOOL_MAPS_URL"] == hub.url + "/api/v2/tool-proxy/3"
     assert ready["bots"]["demo"]["ready"] and ready["bots"]["demo"]["repository_present"], ready
     assert not hub.strange, sorted(hub.strange)
     kept = said.encode() + b"\n".join(path.read_bytes() for path in state.rglob("*") if path.is_file())
