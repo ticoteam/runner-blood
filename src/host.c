@@ -113,6 +113,8 @@ static int catch_signals(void) {
     return !sigaction(SIGTERM, &action, NULL) && !sigaction(SIGINT, &action, NULL);
 }
 
+int32_t dev_catch_stop(void) { return catch_signals(); }
+
 int32_t dev_guard(int32_t exclusive) {
     char root[PATH_MAX];
     if (!getcwd(root, sizeof root)) return 0;
