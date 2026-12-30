@@ -966,6 +966,7 @@ int32_t dev_process_signal(uint64_t pid, uint64_t start, uint64_t uid, int32_t s
 
 int dev_limits_enter(const char *stem);
 int dev_limits_take(char *out, size_t cap);
+void dev_users_thread(void);
 
 #ifdef __linux__
 #define BUSCTL "/usr/bin/busctl"
@@ -1046,6 +1047,7 @@ static int raise_oom_score(void) {
 int dev_limits_enter(const char *stem) {
     char unit[160];
     snprintf(unit, sizeof unit, "%s-%d.scope", stem, (int)getpid());
+    dev_users_thread();
     return scope_stem(stem) && enter_scope(BUSCTL, most.limit, most.cpu, most.unit, most.bus, NULL, unit) && raise_oom_score();
 }
 
