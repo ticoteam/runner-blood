@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -B
 """Put a proxy that breaks things between a real runner and a strict hub.
 
-    real_network_faults.py RUNNER [--seed N] [--seconds N] [--rate F] [--clock LIBRARY] [--known NAME,NAME]
+    real_network_faults.py RUNNER [--seed N] [--seconds N] [--rate F] [--faults NAME,NAME] [--clock LIBRARY] [--known NAME,NAME]
 
 The seed decides which request of each kind meets which fault, so a failure prints
 the seed that gives the same plan. When the faults stop, every job must still end
@@ -32,9 +32,9 @@ class Proxy(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
-    def __init__(self, hub, seed, rate):
+    def __init__(self, hub, seed, rate, faults):
         super().__init__(("127.0.0.1", 0), Broken)
-        self.hub, self.seed, self.rate = hub, seed, rate
+        self.hub, self.seed, self.rate, self.faults = hub, seed, rate, faults
         self.url = f"http://127.0.0.1:{self.server_port}"
         self.guard, self.seen, self.tally = threading.Lock(), Counter(), Counter()
         self.on = True
@@ -51,7 +51,7 @@ class Proxy(ThreadingHTTPServer):
             dice = random.Random(f"{self.seed}/{point}/{self.seen[point]}")
             if not self.on or dice.random() >= self.rate:
                 return "", dice
-            fault = dice.choices(list(FAULTS), list(FAULTS.values()))[0]
+            fault = dice.choices(list(self.faults), list(self.faults.values()))[0]
             self.tally[f"{fault} {point}"] += 1
             return fault, dice
 
@@ -125,11 +125,11 @@ class Broken(Exchange):
     do_POST = do_PATCH = do_GET
 
 
-def run(runner, root, seed, seconds, rate, clock):
+def run(runner, root, seed, seconds, rate, faults, clock):
     # The real hub's own lease. A failed renewal is only tried again ten seconds later, so a
     # shorter one runs out under these faults.
     hub = Hub(lease=90)
-    proxy = Proxy(hub, seed, rate)
+    proxy = Proxy(hub, seed, rate, faults)
     lab = Lab(runner, root, hub, url=proxy.url)
     serving = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
     serving.start()
@@ -159,7 +159,8 @@ def run(runner, root, seed, seconds, rate, clock):
             until(lambda: not hub.open, 180, lambda: "")
         except AssertionError:
             found["lost"] = [f"{job.id} is {job.state}: {[(a.id, a.state, a.last_seq) for a in job.attempts]}"
-                             for job in list(hub.open.values())[:12]] + [lab.said()]
+                             for job in list(hub.open.values())[:12]]
+            found["lost"] += lab.about([a.id for job in hub.open.values() for a in job.attempts]) + [lab.said()]
         lab.check_prompts()
         lab.stop()
         lab.check_databases()
@@ -187,22 +188,24 @@ def main():
     asked.add_argument("--seed", type=int, default=int.from_bytes(os.urandom(4), "big"))
     asked.add_argument("--seconds", type=int, default=120)
     asked.add_argument("--rate", type=float, default=.2)
+    asked.add_argument("--faults", default=",".join(FAULTS), help="only these kinds")
     asked.add_argument("--clock", default="")
     asked.add_argument("--known", default="")
     args = asked.parse_args()
     print(f"seed {args.seed}", flush=True)
     with tempfile.TemporaryDirectory(prefix="runner-faults-", dir="/tmp") as scratch:
-        found = run(args.runner, Path(scratch) / "lab", args.seed, args.seconds, args.rate, args.clock)
+        found = run(args.runner, Path(scratch) / "lab", args.seed, args.seconds, args.rate,
+                    {name: FAULTS[name] for name in args.faults.split(",")}, args.clock)
     known = {name for name in args.known.split(",") if name}
     for name, rows in sorted(found.items()):
         print(f"{'KNOWN' if name in known else 'FAIL'} {name}: {len(rows)}")
-        for row in rows[:15]:
+        for row in rows[:40]:
             print("   ", row)
     gone, fresh = known - found.keys(), found.keys() - known
     if gone:
         print("These known failures did not happen, so take them out of --known:", *sorted(gone))
     if gone or fresh:
-        print(f"Replay with --seed {args.seed} --seconds {args.seconds} --rate {args.rate}")
+        print(f"Replay with --seed {args.seed} --seconds {args.seconds} --rate {args.rate} --faults {args.faults}")
         raise SystemExit(1)
     print("PASS")
 

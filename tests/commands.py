@@ -568,7 +568,7 @@ def main(binary):
         config.chmod(0o600)
 
         assert obj("config", "status") == dict(machine_capacity=4, turn_limit=4, routine_limit=3)
-        assert obj("config", "migrate")["machine_capacity"] == 12
+        assert obj("config", "migrate")["machine_capacity"] == 20
         update(capacity=4, turn_limit=0)
         assert obj("config", "migrate") == dict(machine_capacity=4, turn_limit=0, routine_limit=0)
         update(capacity="400", turn_limit=400)

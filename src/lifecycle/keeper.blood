@@ -73,6 +73,17 @@ pub fn prune(mut k: Keeper, now_ms: u64, close: bool) {
     }
 }
 
+// Memory is short and a turn waits for it. Background work stays.
+pub fn end_oldest(mut k: Keeper) {
+    let oldest: Option<u64> = .None
+    for i in 0..k.kept.len() {
+        if k.kept[i].background { continue }
+        if oldest is .Some(j) { if k.kept[j].used_ms <= k.kept[i].used_ms { continue } }
+        oldest = .Some(i)
+    }
+    if oldest is .Some(i) { evict(mut k, i) }
+}
+
 pub fn acquire(mut k: Keeper, thread: str, attempt: str, inputs: str, now_ms: u64, lent: bool) -> Host {
     prune(mut k, now_ms, false)
     let h = Host { id: 0, thread: thread.clone(), attempt: attempt.clone(), inputs: inputs.clone() }
