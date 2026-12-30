@@ -614,6 +614,11 @@ def update(root, config, installed):
                                f"http://127.0.0.1:{source.server_port}"], cwd=root, env=environment(root),
                               capture_output=True, text=True, timeout=120)
     assert done.returncode == 0 and json.loads(done.stdout)["applied"] is True, done.stderr
+    # It waits for the next start, which tries it. What a kept one does to a runner that still works is done here.
+    assert installed.stat().st_ino == before
+    staged, = (entry for entry in installed.parent.iterdir() if entry != installed)
+    shutil.copy2(staged, root / "kept")
+    os.replace(root / "kept", installed)
     assert installed.stat().st_ino != before
 
 
