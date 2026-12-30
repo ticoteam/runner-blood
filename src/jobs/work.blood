@@ -216,14 +216,21 @@ priv fn work_users(w: Work) -> Map<str, str> needs { std.sys.Fs } {
     found
 }
 
+priv fn work_busy(w: Work, user: str) -> bool {
+    for k in w.keepers { if !user.is_empty() && k.user == user { return true } }
+    false
+}
+
 // The first job user that no job has and that has no job's files. Nothing
-// means that this job has to wait.
-priv fn work_user(w: Work, found: Map<str, str>, id: str) -> str {
-    if found.lookup(id) is .Some(user) { return user.clone() }
+// means that this job has to wait. A user that could not be cleaned rests.
+priv fn work_user(w: Work, found: Map<str, str>, id: str, now: u64) -> str {
+    if found.lookup(id) is .Some(user) {
+        return if work_busy(w, user) || now < (w.stuck.lookup(user) ?? 0) { "" } else { user.clone() }
+    }
     let busy: Set<str> = []
     for k in w.keepers { let _ = busy.insert(k.user.clone()) }
     for other in found.keys_view() { let _ = busy.insert(found.lookup(other) ?? "") }
-    for n in 1..=WORK_MOST { if !busy.contains(".job-$n") { return ".job-$n" } }
+    for n in 1..=WORK_MOST { if !busy.contains(".job-$n") && now >= (w.stuck.lookup(".job-$n") ?? 0) { return ".job-$n" } }
     ""
 }
 
@@ -286,14 +293,16 @@ priv fn work_take(mut w: Work, listed: Vec<std.json.Value>, now: u64) needs { Lo
     for id in work_left(names, listed) {
         if clearing >= WORK_CLEARS { break }
         if held.contains(id) || now < (w.stuck.lookup(id) ?? 0) { continue }
-        if keeper_start(mut w, id, true, users.lookup(id) ?? "") { clearing += 1 }
+        let user = users.lookup(id) ?? ""
+        if work_busy(w, user) { continue }
+        if keeper_start(mut w, id, true, user) { clearing += 1 }
     }
     for row in listed {
         let id = string(row, "id")
         if w.keepers.len() >= WORK_MOST { break }
         if !job_id(id) || !held.insert(id.clone()) { continue }
-        let user = if w.apart { work_user(w, users, id) } else { "" }
-        if w.apart && user.is_empty() { break }
+        let user = if w.apart { work_user(w, users, id, now) } else { "" }
+        if w.apart && user.is_empty() { continue }
         if !keeper_start(mut w, id, false, user) { continue }
         if flag(row, "stop") {
             let last = w.keepers.len() - 1
@@ -333,6 +342,9 @@ priv fn work_tick(mut w: Work, jobs: std.json.Value, now: u64, closing: bool) ne
         if w.keepers[i].clears && w.keepers[i].run.code != 0 {
             std.sys.Stdio.eprintln("Tico runner: job $id: what it left could not be deleted")
             w.stuck.insert(id.clone(), now + WORK_CLEAR_AGAIN)
+        }
+        if !w.keepers[i].clears && w.keepers[i].run.code == KEEP_DIRTY.to_i64() && !w.keepers[i].user.is_empty() {
+            w.stuck.insert(w.keepers[i].user.clone(), now + WORK_CLEAR_AGAIN)
         }
         real_run_stop(mut w.keepers[i].run)
         // What it left in Docker is counted before the next one gets it.
@@ -414,9 +426,16 @@ test "no two jobs share a user, and one that began keeps its own" {
     let w = Work { apart: true, keepers: [Keeper { id: "a", user: ".job-1" }] }
     let found: Map<str, str> = []
     found.insert("b", ".job-2")
-    assert work_user(w, found, "b") == ".job-2" && work_user(w, found, "c") == ".job-3"
+    assert work_user(w, found, "b", 9) == ".job-2" && work_user(w, found, "c", 9) == ".job-3"
+    // A user that could not be cleaned gets no job for a while.
+    w.stuck.insert(".job-3", 10)
+    assert work_user(w, found, "c", 9) == ".job-4" && work_user(w, found, "c", 10) == ".job-3"
+    // Nor does a name that the running job left in its folder.
+    found.insert("d", ".job-1")
+    assert work_user(w, found, "d", 10).is_empty()
+    let _ = found.remove("d")
     for n in 3..=WORK_MOST { w.keepers.push(Keeper { id: "k$n", user: ".job-$n" }) }
-    assert work_user(w, found, "c").is_empty()
+    assert work_user(w, found, "c", 10).is_empty()
     assert string(json(work_readiness(false, true)), "why").is_empty() && flag(json(work_readiness(false, true)), "plain")
     assert !flag(json(work_readiness(false, false)), "plain") && !flag(json(work_readiness(false, true)), "docker")
 }

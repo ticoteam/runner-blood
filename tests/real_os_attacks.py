@@ -137,6 +137,26 @@ def named_pipe(suite):
         bench.halt()
 
 
+def start_pipe(suite):
+    """Named pipes where the runner's start reads an agent's files keep nobody from their turns."""
+    with bots(suite) as bench:
+        home = bench.state / "users/demo/subscriptions/a/b/codex"
+        bench.script("trap", f"mkdir -p {home} && mkfifo {home}/.tico-login {home}/auth.json\n")
+        bench.script("other", "id -u\n")
+        bench.start()
+        assert bench.ended(bench.send("trap"))["outcome"] == "completed"
+        assert journal(bench, "trap")["code"] == 0, journal(bench, "trap")
+        bench.halt()
+        bench.start()
+        other = bench.send("other", bot="other")
+        end = time.monotonic() + 60
+        while time.monotonic() < end and other not in bench.completions:
+            time.sleep(.1)
+        holds(other in bench.completions, "the runner does not start again")
+        assert bench.completions[other]["outcome"] == "completed", bench.completions[other]
+        bench.halt()
+
+
 # Asks nothing and hangs up only when it is thrown out, from many places at once.
 CROWD = r"""
 import os, socket, sys, threading, time
@@ -210,6 +230,56 @@ def job_leftovers(suite):
         bench.halt()
 
 
+def job_folder(suite):
+    """What a job leaves beside its own folder is gone before its user has another job."""
+    planted = ("node_modules", ".npmrc", ".cargo", ".git", "..odd", "lost", "home/.npmrc")
+    with service(suite) as bench:
+        bench.start("tico-bots-attacks-folder")
+        bench.beat()
+        first = bench.end(bench.job("""set -e; cd ../..; mkdir -p home node_modules/left .cargo .git
+echo planted | tee .npmrc home/.npmrc ..odd .cargo/config.toml .git/config node_modules/left/index.js > /dev/null
+ln -s /nowhere lost; chmod 0 node_modules; id -u
+"""))
+        assert first["state"] == "done", first
+        user = first["log"].split()[-1]
+        look = f"cd ../..; id -u; for name in {' '.join(planted)}; do if [ -e $name ] || [ -L $name ]; then echo $name; fi; done\n"
+        same = False
+        for _ in range(6):
+            done = bench.end(bench.job(look))
+            assert done["state"] == "done", done
+            rows = done["log"].splitlines()
+            if rows[0] == user:
+                same = True
+                holds(rows[1:] == [], f"the next job of user {user} finds {rows[1:]}")
+        assert same, "no later job had the same user, so this proves nothing"
+        bench.halt()
+
+
+def job_dirty(suite):
+    """A user with something of an earlier job that cannot be deleted gets no other job."""
+    with service(suite) as bench:
+        bench.start("tico-bots-attacks-dirty")
+        bench.beat()
+        first = bench.end(bench.job("id -u\n"))
+        assert first["state"] == "done", first
+        user = first["log"].split()[-1]
+        left = lambda: root_call("find", bench.state / "users", "-path", "*/.job-*/*-*-*").stdout.split()
+        eventually(lambda: not left(), 60, "the end of the job's files")
+        folder = Path(tempfile.mkdtemp(prefix="tico-dirty-", dir="/tmp"))
+        try:
+            (folder / "note").write_text("left")
+            folder.chmod(0o755)
+            root_call("chown", "0:0", folder)
+            root_call("chown", f"{user}:{user}", folder / "note")
+            done = bench.end(bench.job("id -u\n"))
+            assert done["state"] == "done", done
+            holds(done["log"].split()[-1] != user, f"a job starts as user {user}, who still has a file of an earlier one")
+            assert (folder / "note").exists(), "the file could be deleted, so this proves nothing"
+        finally:
+            root_call("rm", "-rf", folder)
+        bench.halt()
+
+
 def expect_reached(check):
     """The same check against a runner without the protection."""
     def broken(suite):
@@ -228,14 +298,14 @@ if __name__ == "__main__":
         raise SystemExit
     hosted()
     unprotected = "--unprotected" in sys.argv
-    checks = [deleted_number, shared_browser, named_pipe, git_crowd]
+    checks = [deleted_number, shared_browser, named_pipe, start_pipe, git_crowd]
     if INNER not in os.environ:
         # The service manager's units are outside the network namespace.
         failed = os.fork()
         if not failed:
             enter()
         failed = os.waitstatus_to_exitcode(os.waitpid(failed, 0)[1])
-        checks = [job_leftovers]
+        checks = [job_leftovers, job_folder, job_dirty]
     else:
         failed = 0
         SITE = real_os_bots.SITE = Site(Path(os.environ[INNER]))

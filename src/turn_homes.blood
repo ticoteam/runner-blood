@@ -29,7 +29,7 @@ priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
     if raw == "$n" { n } else { 0 }
 }
 
-priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
+priv fn retire_home(slot: TurnHome) needs { Local, std.sys.Fs } {
     if slot.owner == "real" {
         // One attempt's own credential files. The next start sweeps the rest.
         let _ = try std.sys.Fs.remove_tree(slot.path)
@@ -171,7 +171,7 @@ priv fn codex_for_shell(attempt: std.json.Value) -> bool {
 // switch_host has stopped the old child. Release its process-only home
 // before launching the replacement. A Codex login shared with the shell
 // instead moves with the turn in either direction, including local edits.
-priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { std.sys.Fs } {
+priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { Local, std.sys.Fs } {
     if t.plan_home.is_empty() { return true }
     for i in 0..pool.homes.len() {
         let slot = pool.homes[i]
@@ -192,7 +192,7 @@ priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { s
     false
 }
 
-priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { std.sys.Fs } {
+priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { Local, std.sys.Fs } {
     if !pool.turn_homes || !t.channel.endpoint.model.attempt.is_empty() { return true }
     let runtime = usage_runtime(host)
     if !home_offers(t.attempt) || !switch_home(mut pool, mut t, runtime) { return false }

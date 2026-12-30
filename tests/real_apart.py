@@ -148,15 +148,19 @@ def real_os(suite):
                 journal.touch()
                 journal.chmod(0o666)
 
-        def start(self, prefix=(), **extra):
+        def open_up(self):
             for name in ("journal", "pids", "up"):
                 if (self.root / name).exists():
                     (self.root / name).chmod(0o777)
             settle(self.work)
+
+        def start(self, prefix=(), **extra):
+            self.open_up()
             super().start([word for word in prefix if word != "--user"], **extra)
 
         def send(self, *words, **options):
-            settle(self.work)
+            # A service starts without `start`.
+            self.open_up()
             return super().send(*words, **options)
 
     real_os.Bench = Bench

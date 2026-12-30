@@ -85,12 +85,12 @@ priv fn agy_talk_step(mut talk: AgyTalk, now: u64) -> str needs { Local } {
 
 // The stored sign-in, as the file the command itself reads. Newer versions
 // name the file in use with an empty file beside it.
-priv fn agy_saved(home: str) -> str needs { std.sys.Fs } {
+priv fn agy_saved(home: str) -> str needs { Local, std.sys.Fs } {
     let old = "$home/antigravity-cli/antigravity-oauth-token"
     let unified = (try std.sys.Fs.lstat("$old-unified-session")) is .Ok(_)
     let first = if unified { "$old-unified" } else { old.clone() }
-    let value = std.sys.Fs.read_text(first) ?? ""
-    if value.trim().is_empty() && !unified { value = std.sys.Fs.read_text("$old-unified") ?? "" }
+    let value = bot_text(first) ?? ""
+    if value.trim().is_empty() && !unified { value = bot_text("$old-unified") ?? "" }
     if value.len() <= 65536 && json(value).is_object() { value } else { "" }
 }
 
@@ -175,7 +175,7 @@ test "an Antigravity failure becomes a fixed sentence" {
 }
 
 test "a saved Google sign-in is the one the command would use" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = "${dir.path()}"

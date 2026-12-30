@@ -607,9 +607,9 @@ priv fn urgent_action(row: std.json.Value) -> std.json.Value {
 
 // What an agent's own file on this computer keeps under a name that says it is
 // a secret. A checkout that holds one is not saved to the hub.
-priv fn stored_secrets(workspace: str, bot: str, mut masks: Vec<str>) needs { std.sys.Fs } {
+priv fn stored_secrets(workspace: str, bot: str, mut masks: Vec<str>) needs { Local, std.sys.Fs } {
     if bot.is_empty() || bot.contains("/") || bot.starts_with(".") { return }
-    let vars = env_file(std.sys.Fs.read_text("$workspace/secrets/$bot.env") ?? "")
+    let vars = env_file(bot_text("$workspace/secrets/$bot.env") ?? "")
     for name in vars.keys_view() {
         let value = vars.lookup(name) ?? ""
         if secret_variable(name) && !value.starts_with("op://") && !masks.contains(value) { masks.push(value) }

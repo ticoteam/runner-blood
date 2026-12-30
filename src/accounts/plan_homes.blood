@@ -72,13 +72,13 @@ priv fn plain_folder(root: str, folder: str) -> bool needs { std.sys.Fs } {
 // the hub does not have stays, because removing it would end the plan's
 // sign-in everywhere. The next turn on this home uses it, and returns a Codex
 // one to the hub.
-priv fn plan_home_close(root: str, folder: str, runtime: str) needs { std.sys.Fs } {
+priv fn plan_home_close(root: str, folder: str, runtime: str) needs { Local, std.sys.Fs } {
     if !plain_folder(root, folder) { return }
-    let held = std.sys.Fs.read_text("$root/$folder/.tico-login") ?? ""
+    let held = bot_text("$root/$folder/.tico-login") ?? ""
     for name in plan_login_files(runtime) {
         if name.contains("/") && !plain_folder(root, "$folder/antigravity-cli") { continue }
         let path = "$root/$folder/$name"
-        let refresh = login_refresh(runtime, std.sys.Fs.read_text(path) ?? "")
+        let refresh = login_refresh(runtime, bot_text(path) ?? "")
         if !refresh.is_empty() && !held.is_empty() && digest_bytes(refresh) != held { continue }
         let _ = try std.sys.Fs.remove(path)
     }
@@ -96,7 +96,7 @@ priv fn plan_login_returned(mut pool: Pool, t: Turn, stored: bool) needs { std.s
 
 // Before the first turn of a real run. The state folder has one runner, so
 // whatever is here belongs to one that stopped without cleaning up.
-priv fn sweep_real_homes(root: str) needs { std.sys.Fs } {
+priv fn sweep_real_homes(root: str) needs { Local, std.sys.Fs } {
     if plain_folder(root, "real-turns") { let _ = try std.sys.Fs.remove_tree("$root/real-turns") }
     // The files a stopped runner's commands read their attempt token from, and
     // those they wrote their error output to.
@@ -120,7 +120,7 @@ priv fn folder_entries(root: str, folder: str) -> Vec<std.sys.DirEntry> needs { 
 }
 
 test "a plan's sign-in leaves its home and its sessions stay" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()

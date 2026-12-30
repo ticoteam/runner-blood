@@ -187,7 +187,7 @@ priv fn folder_unmove(folder: str, env: Vec<str>) needs { Local, std.sys.Fs, std
     if place.is_empty() { return }
     let mark = "$place/$FOLDER_MARK"
     if !is_present(mark) { return }
-    let what = std.sys.Fs.read_text(mark) ?? ""
+    let what = bot_text(mark) ?? ""
     let lock = "$place/index.lock"
     if is_present(lock) { let _ = try std.sys.Fs.remove(lock) }
     if is_folder("$place/rebase-merge") || is_folder("$place/rebase-apply") {
@@ -515,7 +515,7 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) 
         }
         let own = git_folder(path, env)
         // Git holds this lock while it makes a worktree and takes it off last.
-        if (std.sys.Fs.read_text("$own/locked") ?? "").trim() == "initializing" {
+        if (bot_text("$own/locked") ?? "").trim() == "initializing" {
             if !is_present("$own/index") {
                 return tree_problem("other", "$path was left by a checkout that never finished; left as it is for a person to save or remove")
             }
@@ -653,8 +653,8 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
 
 // The bots whose folders this one reads: the list `reads` in its bot.yaml,
 // on one line or with an item on each.
-priv fn folder_reads(main: str) -> Vec<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$main/bot.yaml") catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+priv fn folder_reads(main: str) -> Vec<str> needs { Local, std.sys.Fs } {
+    let .Some(text) = bot_text("$main/bot.yaml") else { return [] }
     let found: Vec<str> = []
     for name in reads_listed(text) {
         if !identifier(name) || name.starts_with(".") { continue }
@@ -1004,7 +1004,8 @@ priv fn folder_scrub(ask: std.json.Value) -> std.json.Value
         if !(stat.kind is .File) { continue }
         let stamp = "${stat.len}:${stat.changed}"
         if stat.len > FOLDER_LARGE { left.push(left_row(change.name, "too large to commit", stamp)); continue }
-        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { left.push(left_row(change.name, "contains a secret", stamp)); continue } }
+        let .Some(held) = bot_bytes(path, FOLDER_LARGE) else { left.push(left_row(change.name, "contains a secret", stamp)); continue }
+        let bytes = held.view_of()
         let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" }
         if text.is_empty() || text.contains("\0") {
             if bytes_hold(bytes, forms) { left.push(left_row(change.name, "contains a secret", stamp)) }

@@ -441,10 +441,12 @@ int32_t dev_users_end(void) {
     uid_t uid = dev_users_acting();
     if (users.acting < FIRST_BOT) return 0;
     for (int i = 0; i < 200; ++i) {
-        if (!others_left(uid)) return 1;
+        /* First the signal, which reaches all of them at once, and then the
+         * look, which a program that keeps forking could slip past. */
         pid_t pid = fork();
         if (!pid) _exit(dev_leave_root(uid, group_of(uid), NULL, 0) && !kill(-1, SIGKILL) ? 0 : 1);
         while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        if (!others_left(uid)) return 1;
         usleep(20000);
     }
     return 0;

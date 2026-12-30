@@ -1,6 +1,13 @@
 # A user for each bot
 
-On Linux a runner can give every bot a user of its own. Without this setting nothing changes: every turn runs as the runner's own user.
+On Linux a runner can give every bot a user of its own. Without this setting every turn runs as the runner's own user.
+
+On a Tico cloud machine, which `/etc/tico/cloud-machine.json` marks, these are on even without it, as in the Rust runner:
+
+* Turns run with memory and processor limits where the runner is a service of systemd. `TICO_TURN_LIMITS=0` turns them off.
+* Jobs run only with these limits. One without Docker runs as the account `tico-job` where the computer has it. One at a time may have Docker, where the computer passes the checks for it.
+
+On every computer the runner reads only plain files of a bot, never waits for one, and takes no text larger than 16 MB. The Rust runner did the same with at most 1 MiB.
 
 | Setting | Meaning |
 | --- | --- |
@@ -25,7 +32,7 @@ The child that becomes the provider enters its scope while it is still root, and
 
 ## Jobs
 
-A compute job gets one of 64 users of its own, which no bot has and which the next job may have after it. Its files are in `STATE/users/.job-N/ID` and are gone before the user is given out again. The process that keeps it takes that user's rights for everything but the record of the job and the hub.
+A compute job gets one of 64 users of its own, which no bot has and which the next job may have after it. Its files are in `STATE/users/.job-N/ID`. All of `STATE/users/.job-N`, and what the user has in places like `/tmp`, is gone before the user is given out again. The next job checks this once more before it starts. A user that cannot be cleaned rests for ten minutes, and the job takes another one. The process that keeps it takes that user's rights for everything but the record of the job and the hub.
 
 With `TICO_TURN_LIMITS` each job also gets a scope with the memory it asked for. Only then does the computer say that it keeps plain jobs apart (`compute_jobs_v2`). At the end of a job every process of its user is ended, whatever name or environment it gave itself.
 

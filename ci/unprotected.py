@@ -21,8 +21,10 @@ CUTS = [
     ("src/bot_users.blood", 'usage_runtime(harness) == "pi" || gateway_turn(t)', 'harness.is_empty() || gateway_turn(t)', 1),
     ("src/isolation/users.c", "static gid_t root_group(const char *path, gid_t now, int keep) {\n",
      "static gid_t root_group(const char *path, gid_t now, int keep) {\n    if (users.shared) return FIRST_GROUP;\n", 1),
-    # The look through /tmp after a job.
+    # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
+    ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),
+    ("src/jobs/keeper.blood", "!(quiet && keep_tidied(mut k))", "!(quiet || !quiet)", 1),
 ]
 
 for name, old, new, times in CUTS:
