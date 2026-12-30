@@ -1,0 +1,33 @@
+name: Real image
+# This runner started by the entry point of Tico's published runner image.
+on:
+  push:
+    branches: [mchusma/prod-next-isolation, mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  image:
+    concurrency:
+      group: real-image-${{ github.ref }}
+      cancel-in-progress: true
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/ticoteam/tico-runner:v0.6.618
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - name: The image, and what this runner needs of it
+        run: |
+          docker pull --quiet "$IMAGE"
+          docker run --rm --entrypoint ldd --volume "$BLOOD_RUNNER:/runner:ro" "$IMAGE" /runner | tee libraries
+          if grep 'not found' libraries; then
+            printf 'FROM %s\nUSER 0\nRUN apt-get -qq update && apt-get -qq install --no-install-recommends -y libsqlite3-0 libcurl4t64\n' "$IMAGE" |
+              docker build --quiet --tag tico-runner-with-libraries -
+            echo "IMAGE=tico-runner-with-libraries" >> "$GITHUB_ENV"
+          fi
+      - run: python3 tests/real_image.py "$BLOOD_RUNNER" "$IMAGE"

@@ -204,7 +204,7 @@ priv fn origin_matches(origin: str, w: TaskCheckout) -> bool {
 // This computer's own setting. For a bot with its own user the folders are the
 // bot's, and what leads to the runner's own sign-in is left out.
 priv fn work_setting(name: str) -> str needs { Local } {
-    if Local.users_acting() == 0 { return host_env(name) }
+    if Local.users_acting() == 0 || !users_apart() { return host_env(name) }
     if name == "HOME" { return empty_or(users_told(0), "/nonexistent") }
     if name == "TMPDIR" { return empty_or(users_told(1), "/nonexistent") }
     for own in ["USER", "LOGNAME", "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "VIRTUAL_ENV", "CONDA_PREFIX",
@@ -277,6 +277,8 @@ priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -
     let words: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
+    // Tico's image shares the checkouts between two users of one group.
+    if !host_env(SHARED_USER).is_empty() { words.push("-c"); words.push("safe.directory=*") }
     for arg in args { words.push(arg.clone()) }
     let cmd = bot_command("/usr/bin/git", words)
     cmd.cwd = folder.clone()

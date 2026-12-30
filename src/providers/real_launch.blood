@@ -52,6 +52,10 @@ priv struct RealTurn {
     // a child: relay_bridge.blood lends each turn a token in its place.
     gateway: bool = false
     gateway_key: str = ""
+    // Where such a turn has a user of its own: whether the checkout is ready
+    // for the user of now, and whether that other user ever worked in it.
+    shared: bool = false
+    lent: bool = false
     gateway_url: str = ""
     gateway_bot: str = ""
 }
@@ -145,6 +149,7 @@ priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str
     let gateway = gateway_turn(t)
     if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
+        if t.real.gateway != gateway || t.real.harness.is_empty() { turn_moves(mut t, !t.real.harness.is_empty(), t.real.gateway) }
         t.real.harness = harness.clone()
         t.real.gateway = gateway
         t.real.problem = ""
@@ -210,6 +215,18 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     if t.real.stage == "vault" { return real_vault(mut t.real, now) }
     if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
+        if turn_shares(t) {
+            let run = std.mem.take(mut t.real.run)
+            let state = hand_step(mut run, t, now)
+            t.real.run = move run
+            if state == "waiting" { return false }
+            if state == "failed" {
+                real_fail(mut t.real, "The bot's checkout could not be shared with this turn's own user", false)
+                return true
+            }
+            t.real.shared = true
+            if t.real.gateway { t.real.lent = true }
+        }
         if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"
         let pending = false
@@ -416,7 +433,7 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
 priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
-    if !own_login(mut vars, login_source(t.real.registration), t.real.harness) {
+    if !bot_login(mut vars, t.real.registration, t.real.harness) {
         real_fail(mut t.real, "This computer's own login could not be read from its registration", false)
         return
     }
@@ -539,13 +556,13 @@ priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {
     }
 }
 
-priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillFile>) -> bool needs { Local, std.sys.Fs } {
     if !identifier(t.id) || t.id.starts_with(".") || !real_open_folder(mut pool) || !skill_dir(folder) { return false }
     t.real.private_files = true
     let known = false
     for slot in pool.homes { if slot.owner == "real" && slot.path == folder { known = true } }
     if !known {
-        pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: t.bot.clone(), runtime: "", plan: t.id.clone() })
+        pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: turn_user(t), runtime: "", plan: t.id.clone() })
     }
     for file in files {
         std.sys.Fs.write_durable("$folder/${file.path}", file.content, .Stable) catch { std.sys.IoError { .. } => return false }
@@ -594,7 +611,7 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     let current = bot_text(marker) ?? ""
     let held = value.clone()
     if !lent && !external {
-        plan_home_open(mut pool, folder, bot, runtime, id)
+        plan_home_open(mut pool, folder, turn_user(t), runtime, id)
         // This claim may be older than the login another turn returned.
         if pool.returned.lookup(folder) is .Some(back) {
             if back.revision == revision { held = back.value.clone() }

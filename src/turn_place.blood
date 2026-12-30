@@ -28,6 +28,7 @@ priv struct TurnPlace {
     since: u64 = 0
     again: u64 = 0
     scrub: str = ""
+    handed: bool = false
     // What the runner's own commit leaves out, and whether a commit of the
     // turn must stay on this computer.
     skip: Vec<str> = []
@@ -50,7 +51,8 @@ priv const PLACE_FILES_MS: u64 = 300000
 // runner and that child know.
 priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bot: str, ask: std.json.Value, until: u64) -> str
     needs { Local } {
-    let was = Local.act(bot)
+    // A copy is its turn's, whose user may be another than the bot's.
+    let was = if Local.users_private() == 1 && !string(ask, "copy").is_empty() { -1 } else { Local.act(bot) }
     defer Local.act_back(was)
     let program = own_program()
     let guest = random_name()
@@ -147,7 +149,7 @@ priv fn place_ready(mut t: Turn, folder: str) -> bool {
 }
 
 // An empty private folder below this runner's own state.
-priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { std.sys.Fs } {
+priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { Local, std.sys.Fs } {
     t.place.kind = "scratch"
     let own = "real-turns/${t.id}"
     if !real_private(mut pool, mut t, own, []) || !skill_dir("$own/work") {
@@ -363,6 +365,24 @@ priv fn place_given_up(mut t: Turn, mut desk: CredentialDesk) needs { Local } {
 // True once the turn's changes were looked over. The hub hears of the end only
 // then, because the reply names the files that were left out.
 priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !scrub_look(mut pool, mut t, now) { return false }
+    if !t.real.lent || t.place.handed { return true }
+    let run = std.mem.take(mut t.place.run)
+    let state = hand_step(mut run, t, now)
+    t.place.run = move run
+    if state == "waiting" { return false }
+    t.place.handed = true
+    if state == "failed" {
+        std.sys.Stdio.eprintln("Tico runner: ${t.bot}: some files of this turn are still its own user's; the runner's next start gives them back")
+        return true
+    }
+    let was = Local.act("")
+    let _ = try std.sys.Fs.remove("hand-over/${t.id}")
+    Local.act_back(was)
+    true
+}
+
+priv fn scrub_look(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     if t.place.scrub == "done" { return true }
     if t.place.scrub.is_empty() {
         t.place.scrub = "done"

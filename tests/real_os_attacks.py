@@ -47,7 +47,7 @@ def deleted_number(suite):
             return answer(path, body, token)
 
         bench.answer = staffed
-        left = bench.root / "journal/left-behind"
+        left = bench.root / "pids/left-behind"
         bench.script("leave", f"umask 077; echo secret > {left}; id -u\n")
         bench.script("look", f"id -u; cat {left} 2>/dev/null; true\n")
         bench.script("first", "id -u\n")
@@ -75,7 +75,7 @@ def shared_browser(suite):
     """The browser that agents share runs as a user of its own, and never as root."""
     with bots(suite) as bench:
         browser = bench.root / "bin/browser"
-        browser.write_text(f"#!/bin/bash\nid -u > {bench.root}/journal/browser-$$\nexit 1\n")
+        browser.write_text(f"#!/bin/bash\nid -u > {bench.root}/pids/browser-$$\nexit 1\n")
         browser.chmod(0o755)
         answer, waiting, reports = bench.answer, [], []
         waiting.append(dict(id="one", account="acme", tool="browser", verb="open", args=dict(url="https://form.invalid"),
@@ -95,7 +95,7 @@ def shared_browser(suite):
         bench.answer = browsing
         bench.start(TICO_BROWSER_PATH=str(browser))
         bench.wait(lambda: reports, 90, "the browser's report")
-        started = [int(path.read_text()) for path in (bench.root / "journal").glob("browser-*")]
+        started = [int(root_call("cat", path).stdout) for path in (bench.root / "pids").glob("browser-*")]
         assert started, f"no browser was started: {reports}"
         holds(0 not in started, "the shared browser runs as root")
         assert set(started) == {owners(bench)[".browser"]}, (started, owners(bench))
@@ -142,7 +142,7 @@ CROWD = r"""
 import os, socket, sys, threading, time
 address, release = sys.argv[1:]
 def sit():
-    while not os.path.exists(release):
+    while True:
         try:
             with socket.socket(socket.AF_UNIX) as seat:
                 seat.connect(address)
@@ -150,10 +150,10 @@ def sit():
         except OSError:
             pass
         time.sleep(.1)
-crowd = [threading.Thread(target=sit) for _ in range(300)]
-for each in crowd: each.start()
+for _ in range(300): threading.Thread(target=sit, daemon=True).start()
 open(release + ".crowd", "w").close()
-for each in crowd: each.join()
+while not os.path.exists(release): time.sleep(.1)
+os._exit(0)
 """
 
 

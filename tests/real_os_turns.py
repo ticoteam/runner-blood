@@ -194,7 +194,7 @@ def bot_user(suite):
         if not suite.rust:
             code = bench.process.wait(30)
             bench.process = None
-            assert code == 1 and "TICO_RUNNER_BOT_UID asks for turns as another user" in bench.said(), (code, bench.said())
+            assert code == 1 and "TICO_RUNNER_BOT_UID needs a runner in that user" in bench.said(), (code, bench.said())
             assert not bench.beats, "a refused runner still spoke to the hub"
             return
         bench.beat()

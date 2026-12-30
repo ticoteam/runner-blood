@@ -406,7 +406,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.announcing)
         abandon_channels(mut t)
         abandon(mut t.rotation.poll)
-        let was = Local.act(t.bot)
+        let was = Local.act(turn_user(t))
         real_run_stop(mut t.place.run)
         close_child(mut t)
         close_page(mut t)
@@ -513,7 +513,7 @@ priv fn serve_streams(db: runner.storage.Db, port: u64, mut active: Vec<Turn>, m
         if woke != 1 { return woke }
         for i in 0..active.len() {
             if Local.served(i + 1) == 0 { continue }
-            let was = Local.act(active[i].bot)
+            let was = Local.act(turn_user(active[i]))
             let more = serve_stream(db, port, mut active[i], mut load, mut scratch)?
             Local.act_back(was)
             if !more { return 1 }
@@ -992,7 +992,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
             publish_watch(mut jobs.publish, at / 1000, closing)
             for t in mut active {
-                let was = Local.act(t.bot)
+                let was = Local.act(turn_user(t))
                 hear_errors(db, mut t, at / 1000, false, mut scratch)?
                 Local.act_back(was)
             }
@@ -1057,7 +1057,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             reporting.active = active.len()
             active[i].reporting = reporting.clone()
             // As the turn's bot from here on, until its part is over.
-            let was = Local.act(active[i].bot)
+            let was = Local.act(turn_user(active[i]))
             // A held primary picks its replacement during lane binding.
             // Apply the latest config even before the first start.
             harness_select(harnesses, mut active[i])
