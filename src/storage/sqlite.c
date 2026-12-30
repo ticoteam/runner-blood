@@ -99,6 +99,21 @@ int32_t blood_store_room(void) {
     return room = held && left >= RESERVED / 4;
 }
 
+/* The same question about another runner's state folder, which this only looks
+ * at. A version that is tried there cannot work, or say so, without room. */
+int32_t blood_store_room_in(const char *folder, size_t n) {
+    char path[PATH_MAX];
+    if (!n || n + sizeof "/" RESERVE > sizeof path) return 1;
+    memcpy(path, folder, n);
+    path[n] = 0;
+    struct statvfs space;
+    if (statvfs(path, &space)) return 1;
+    memcpy(path + n, "/" RESERVE, sizeof "/" RESERVE);
+    struct stat st;
+    int held = !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size == RESERVED;
+    return (uint64_t)space.f_bavail * space.f_frsize >= (held ? RESERVED / 4 : 2 * (uint64_t)RESERVED);
+}
+
 /* Under every write of the store. A full disk first costs the reserve. Then
  * the write waits a little, since leases are renewed meanwhile, and after one
  * such wait in vain the next writes fail at once until one succeeds. */

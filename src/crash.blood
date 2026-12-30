@@ -18,7 +18,8 @@ priv struct Crash {
 // The first line is the version that ran, the second what its trap said.
 priv fn crash_body(text: str) -> str {
     let lines = text.lines()
-    if lines.len() < 2 { return "" }
+    // A line that was cut off may name the wrong place.
+    if lines.len() < 2 || !text.ends_with("\n") { return "" }
     let version = lines[0].trim()
     if version.is_empty() || version.len() > 40 || !identifier(version) { return "" }
     let (file, line) = crash_place(lines[1])
@@ -77,5 +78,6 @@ test "a crash is told by version and place and by nothing else" {
     assert crash_body("0.5.4\nblood trap: bounds in runner.f (expr 12)\n") == unknown
     assert crash_body("0.5.4\nsignal 11\n") == unknown
     assert crash_body("0.5.4\ntrap at src/../secret.blood:4\n") == unknown
+    assert crash_body("0.5.4\nblood trap: bounds at src/jobs/keeper.blood:4").is_empty()
     assert crash_body("").is_empty() && crash_body("0.5.4").is_empty() && crash_body("a b\"\nsignal 6").is_empty()
 }

@@ -65,9 +65,16 @@ test "a trial survives its file and no file is no trial" {
     assert trial_named("/f", json("")).staged.is_empty() && trial_named("/f", json("[1]")).staged.is_empty()
 }
 
+// On a full disk what this process must write takes the room that the runner
+// keeps for its turns. Only while no runner is there that could need it.
+priv fn make_way(folder: str) needs { Local, std.sys.Fs } {
+    if Local.store_room_in(folder) == 0 { discard(std.path.join(folder, "reserve")) }
+}
+
 // The outcome is written first and the trial's record goes last. A power cut
 // in between leads to the same end at the next start.
 priv fn undo_trial(t: Trial, why: str) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    make_way(t.folder)
     record_update(t.folder, "rolled_back", t.target, why)
     discard(t.staged)
     discard(std.path.join(t.folder, TRIAL_VOUCHED))
@@ -116,9 +123,8 @@ priv fn forget_trial(t: Trial) needs { std.sys.Fs } {
 // The new version says with this that a hub took its heartbeat.
 priv fn vouch(mut r: Reporting) needs { std.sys.Fs } {
     if r.vouched { return }
-    r.vouched = true
-    if !(std.sys.Fs.exists(TRIAL_FILE) ?? false) { return }
-    let _ = try std.sys.Fs.write_durable(TRIAL_VOUCHED, "", .Stable)
+    // On a full disk the next heartbeat tries again.
+    r.vouched = !(std.sys.Fs.exists(TRIAL_FILE) ?? false) || ((try std.sys.Fs.write_durable(TRIAL_VOUCHED, "", .Stable)) is .Ok(_))
 }
 
 // What a real heartbeat says of an update that did not last.
@@ -169,7 +175,8 @@ priv fn trial_run(r: Registration) -> Option<u8>
     }
     let problem = ""
     // Time in which the hub answered this process but not the new version.
-    // A computer that is offline collects none.
+    // A computer that is offline collects none, and neither does one whose
+    // disk is full: there the new version waits for room.
     let online: u64 = 0
     let said = std.path.join(folder, TRIAL_VOUCHED)
     let taken_back = std.path.join(folder, TRIAL_TAKEN_BACK)
@@ -183,8 +190,9 @@ priv fn trial_run(r: Registration) -> Option<u8>
         if !problem.is_empty() { break }
         discard(said)
         t.tries += 1
-        if !save_trial(t) {
-            std.sys.Stdio.eprintln("Tico runner: version ${t.target} waits for the next start, because $folder cannot be written")
+        // Without room no version can work, so none is judged.
+        if Local.store_room_in(folder) == 0 || !save_trial(t) {
+            std.sys.Stdio.eprintln("Tico runner: version ${t.target} waits for the next start, because $folder has no room or cannot be written")
             Local.let_go()
             return .None
         }
@@ -222,7 +230,7 @@ priv fn trial_run(r: Registration) -> Option<u8>
                 keep_at = at + 60000000
             } else if !vouched && (at >= ask_at || call.handle.is_some()) {
                 if browser_http(mut call, r.port, "runners/assignments", "", "", at / 1000, mut scratch) is .Some(reply) {
-                    if success(reply) {
+                    if success(reply) && Local.store_room_in(folder) != 0 {
                         // A computer that slept in between was not online.
                         if heard != 0 { online += std.num.min<u64>(at - heard, 3 * TRIAL_ASKS_US) }
                         heard = at
@@ -250,7 +258,13 @@ priv fn trial_run(r: Registration) -> Option<u8>
         }
         if clean && lasted { return .Some(code.to_u8()) }
         std.sys.Stdio.eprintln("Tico runner: version ${t.target} ended with $code")
-        if t.tries >= TRIAL_STARTS { problem = "it ended ${t.tries} times soon after its start, the last time with $code" }
+        if Local.store_room_in(folder) == 0 {
+            // It may have ended for want of room, which says nothing against it.
+            make_way(folder)
+            if t.tries > 0 { t.tries -= 1 }
+            let _ = save_trial(t)
+            pause(1000000)
+        } else if t.tries >= TRIAL_STARTS { problem = "it ended ${t.tries} times soon after its start, the last time with $code" }
         else { pause(1000000) }
         if Local.stopping() != 0 { return .Some(clean_exit(true)) }
     }

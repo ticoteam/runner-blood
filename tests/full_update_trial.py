@@ -37,9 +37,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/release/"):
             data = server.files.get(self.path)
             status, data = (404, b"") if data is None else (200, data)
-        elif server.down:
+        elif server.deaf and self.path.endswith(("runners/heartbeat", "runners/errors")):
             if self.path.endswith("runners/heartbeat"):
                 server.unheard.append(body)
+            status, data = 503, b"{}"
+        elif server.down:
             status, data = 503, b"{}"
         elif self.path.endswith("runners/errors"):
             server.crashes.append(body)
@@ -176,7 +178,7 @@ class Computer:
 @contextmanager
 def computer(folder=None):
     hub = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    hub.beats, hub.unheard, hub.crashes, hub.files, hub.down = [], [], [], {}, False
+    hub.beats, hub.unheard, hub.crashes, hub.files, hub.down, hub.deaf = [], [], [], {}, False, False
     hub.url = f"http://127.0.0.1:{hub.server_port}"
     threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="runner-trial-", ignore_cleanup_errors=True) as scratch:
@@ -275,7 +277,7 @@ def crash_is_told_after_the_undo():
     """The version that crashed is named, though the one before it does the telling."""
     with computer() as this:
         this.apply(NEW, good(this.root), settles=60, limit=180)
-        this.hub.down = True
+        this.hub.deaf = True
         this.start()
         for count in (1, 2, 3):
             until(lambda: this.hub.unheard and this.hub.unheard[-1]["version"] == NEW, 30, f"start {count} of the new version")
@@ -286,7 +288,7 @@ def crash_is_told_after_the_undo():
             this.hub.unheard.clear()
         until(lambda: this.status()["state"] == "rolled_back", 30, "the undo")
         assert this.hub.crashes == []
-        this.hub.down = False
+        this.hub.deaf = False
         this.undone(NEW, "3 times", 90)
         until(lambda: this.hub.crashes, 90, "the report of the crash")
         time.sleep(3)
@@ -351,13 +353,13 @@ def full_disk_is_no_bad_version():
 def full_disk_while_it_runs():
     """The disk fills up after the new version has opened its store and before the hub has heard of it."""
     with small_disk() as this:
-        this.apply(NEW, good(this.root))
-        this.hub.down = True
+        this.apply(NEW, good(this.root), limit=20)
+        this.hub.deaf = True
         this.start()
         until(lambda: this.hub.unheard and this.hub.unheard[-1]["version"] == NEW, 30, "the new version runs")
         this.fill()
-        this.hub.down = False
-        time.sleep(20)
+        this.hub.deaf = False
+        time.sleep(35)
         assert "was undone" not in this.said(), "a full disk counted against the new version"
         this.drain()
         this.reports(NEW, 90)

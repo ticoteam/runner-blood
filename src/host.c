@@ -75,12 +75,21 @@ int32_t dev_stopping(void) { return stopping; }
 static char crash_version[48];
 static size_t crash_version_size;
 
+/* On a full disk the room that the store keeps goes to this line. */
+static int crash_put(int fd, const char *text, size_t n) {
+    for (size_t at = 0; at < n; ) {
+        ssize_t wrote = write(fd, text + at, n - at);
+        if (wrote > 0) at += (size_t)wrote;
+        else if (wrote == 0 || (errno != EINTR && ((errno != ENOSPC && errno != EDQUOT) || unlink("reserve")))) return 0;
+    }
+    return 1;
+}
+
 static void crash_write(const char *why, size_t n) {
     if (!crash_version_size) return;
     int fd = open("crash.txt", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return;
-    if (write(fd, crash_version, crash_version_size) == (ssize_t)crash_version_size) (void)!write(fd, why, n);
-    (void)!write(fd, "\n", 1);
+    (void)(crash_put(fd, crash_version, crash_version_size) && crash_put(fd, why, n) && crash_put(fd, "\n", 1));
     close(fd);
 }
 
@@ -2202,6 +2211,7 @@ int64_t dev_trial_start(const char *exe, size_t xn, const char *config, size_t c
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         sigprocmask(SIG_SETMASK, &before, NULL);
+        dev_files_back();
         execv(path, argv);
         _exit(127);
     }
@@ -2643,6 +2653,7 @@ int32_t dev_become(const char *exe, size_t xn, const char *args, size_t n, const
         if (value ? setenv(item, value, 1) : unsetenv(item)) return 0;
         item = next;
     }
+    dev_files_back();
     execv(path, argv);
     return 0;
 }
