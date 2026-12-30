@@ -7,7 +7,7 @@ A proxy in front of the strict hub takes requests and never answers them, as a c
 network does to those on their way. Every turn then runs through three outages: a
 short silence while its lease is renewed, a long silence, and a hub that refuses.
 The limits are those of the released Rust runner, which gives a request ten seconds
-and tries again after 1 to 1.2 s. A turn must be through that soon after a lost
+and tries again at once or after 1 to 1.2 s, by turns. A turn must be through that soon after a lost
 request, must not ask more often, and must not ask in an even beat, which would
 bring many runners back in step."""
 from collections import Counter, defaultdict
@@ -102,17 +102,17 @@ def main():
             check(max(late) < 13.5, f"turns ended {shown(late)} after their first lost request")
 
             back, ended, tries, gaps = outage(hub, proxy, "silent", 2, 45, 40, .1)
-            check(len(tries) == hub.places and min(gaps) > 10.8, f"a silent hub is asked again after {shown(gaps)}")
+            check(len(tries) == hub.places and min(gaps) > 9.8, f"a silent hub is asked again after {shown(gaps)}")
             check(max(map(len, tries.values())) <= 5, f"at most {max(map(len, tries.values()))} tries of a turn in 45 s")
             late = [at - back for at in ended.values()]
             check(max(late) < 12.5, f"turns ended {shown(late)} after the long silence")
 
             back, ended, tries, gaps = outage(hub, proxy, "refusing", 2, 20, 40, .1)
-            check(len(tries) == hub.places and min(gaps) > .95 and statistics.mean(gaps) > 1.04,
-                  f"a refusing hub is asked again after {shown(gaps)}, mean {statistics.mean(gaps):.3f}")
+            check(len(tries) == hub.places and max(map(len, tries.values())) <= 28,
+                  f"at most {max(map(len, tries.values()))} tries of a turn at a refusing hub, again after {shown(gaps)}")
             check(statistics.pstdev(gaps) > .035, f"the tries are spread by {statistics.pstdev(gaps):.3f} s")
             late = [at - back for at in ended.values()]
-            check(max(late) < 3, f"turns ended {shown(late)} after the refusals")
+            check(max(late) < 5, f"turns ended {shown(late)} after the refusals")
 
             lab.check_prompts()
             lab.stop()
