@@ -43,6 +43,9 @@ AGENTS = 20
 # shows that the runner is up has a provider too.
 PLACES = 24
 PATIENCE = 180
+# Five minutes after its start the hub renews its database's statistics, table by table, and again every hour. That
+# takes about five seconds in which requests wait, and would always fall on the build whose turn is last.
+SETTLED = 330
 MS = 1e6
 GOOD = ("completed", "done", "succeeded")
 ID = re.compile(r"/(?:[0-9a-f]{8}-[0-9a-f-]{27}|[a-z]+_[0-9A-Za-z]{8,}|[0-9a-f]{16,})(?=/|$)")
@@ -185,9 +188,22 @@ class Pulse:
         self.thread.join()
 
 
+def age(hub, at):
+    """Seconds since the hub's start."""
+    return at / 1e9 - int(Path(f"/proc/{hub.process.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]) / tico.TICK
+
+
+def late_renewals(requests):
+    """The refused renewals of turns whose end the hub already had, by their place in the list, each with how many ms
+    before its answer that end had arrived. A runner renews by a clock of its own, so one may cross the end."""
+    turn = lambda one: one["path"].rsplit("/", 1)[0]
+    ends = {turn(one): one["arrived"] for one in requests if one["path"].endswith("/complete") and one["status"] < 300}
+    refused = {place: one for place, one in enumerate(requests) if one["status"] == 409 and one["path"].endswith("/renew")}
+    return {place: (one["answered"] - ends[turn(one)]) / MS for place, one in refused.items() if one["answered"] > ends.get(turn(one), 1 << 63)}
+
+
 def work_of_hub(hub, pulse, requests, first):
-    """Whose work the hub did: what it was asked, and its own hourly job. It renews its database's statistics, for the
-    first time five minutes after its start, and every request may wait for that."""
+    """Whose work the hub did: what it was asked, and its own (SETTLED)."""
     asked, seconds = {}, []
     for one in requests:
         took = (one["answered"] - one["arrived"]) / MS
@@ -199,7 +215,7 @@ def work_of_hub(hub, pulse, requests, first):
     began = sorted({one["at"] for one in json.loads(kept[0]["value"]).values()}) if kept else []
     wall = time.time() - (now() - first) / 1e9
     return dict(
-        age_s=first / 1e9 - int(pulse.fields()[19]) / tico.TICK, database_mb=(hub.data / "hub.sqlite").stat().st_size / 1e6,
+        age_s=age(hub, first), database_mb=(hub.data / "hub.sqlite").stat().st_size / 1e6,
         statistics=dict(tables=len(json.loads(kept[0]["value"])) if kept else 0,
                         began_s=[round(datetime.fromisoformat(at).timestamp() - wall, 1) for at in began]),
         # second since the first message, the hub's processor ms, requests that arrived, the longest answer in ms
@@ -241,6 +257,8 @@ def rush(session, heat):
     requests, opened, up, down = relay.take()
     pulse.close()
     served = work_of_hub(hub, pulse, requests, first)
+    late = late_renewals(requests)
+    served["late_renewals_ms"] = [round(ms, 1) for ms in late.values()]
 
     wrong, played, times, tools = [], [], {}, []
     for agent, row, name, head in zip(agents, rows, names, heads, strict=True):
@@ -257,8 +275,8 @@ def rush(session, heat):
             times.setdefault(key, []).append(value / MS)
         if agent in pushed:
             times.setdefault("pushed", []).append(max(0, pushed[agent] - row["done"]) / MS)
-    refused = [f"{one['status']} {one['method']} {one['path'][:90]}" for one in requests if one["status"] >= 400]
-    if turned := [line for line in refused if "/attempts/" in line or "/jobs/" in line]:
+    refused = {place: f"{one['status']} {one['method']} {one['path'][:90]}" for place, one in enumerate(requests) if one["status"] >= 400}
+    if turned := [line for place, line in refused.items() if place not in late and ("/attempts/" in line or "/jobs/" in line)]:
         wrong.append(f"the hub refused {len(turned)} requests about turns: {turned[0]}")
 
     # When the last reply would be there if everything but the model took no time at all.
@@ -278,7 +296,7 @@ def rush(session, heat):
         hub_busy_percent=share(there_before, there_after), runner_busy_percent=share(here_before, here_after),
         hub_p50_ms=rank(waits, 50), hub_p95_ms=rank(waits, 95), hub_max_ms=max(waits),
         model_late_ms=max(model["late_ms"] for model in played))
-    row = dict(case="rush-warm" if heat else "rush", turns=AGENTS, times=times, wrong=wrong, refused=refused,
+    row = dict(case="rush-warm" if heat else "rush", turns=AGENTS, times=times, wrong=wrong, refused=list(refused.values()),
                counts=dict(tool_steps=tools), between=(before["at"], last), totals=totals, hub=served)
     if wrong:
         row["failed"] = f"{len(wrong)} checks failed: " + "; ".join(wrong)[:700]
@@ -358,6 +376,7 @@ def main():
             sessions[build["label"]] = dict(hub=company.hub, relay=relay, computer=computer, letter=letter, worker=worker,
                                             hub_side=hub_side, agents=agents[:AGENTS], ready=agents[AGENTS])
             print(f"set up {build['label']} {time.monotonic() - began:.0f} s", flush=True)
+        time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
         for place, index in enumerate(places[worker % len(places)]):
