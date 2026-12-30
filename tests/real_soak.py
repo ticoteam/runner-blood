@@ -122,7 +122,9 @@ def main():
         hub = Hub(lanes=args.places, lease=60, places=args.places, keep=400)
         lab = Lab(args.runner, Path(scratch) / "lab", hub)
         try:
-            lab.start()
+            heap = os.environ.get("HEAP_LOG")
+            lab.start(**(dict(LD_PRELOAD=os.environ["HEAP_LIBRARY"], HEAP_LOG=heap, HEAP_PROGRAM=str(lab.runner)) if heap else {}),
+                      **{name: os.environ[name] for name in ("MALLOC_ARENA_MAX",) if os.environ.get(name)})
             began = time.monotonic()
             end, due, samples = began + args.minutes * 60, began + step, []
             while (now := time.monotonic()) < end:
@@ -142,6 +144,10 @@ def main():
             turns = hub.settled
             time.sleep(15)
             print(f"15 seconds after the last turn: {json.dumps(sample(lab, args.connection_files))}", flush=True)
+            if heap:
+                Path(f"{heap}.dump").touch()
+                until(lambda: not os.path.exists(f"{heap}.dump"), 120, "the heap was not written")
+                print(f"after a trim: {json.dumps(sample(lab, args.connection_files))}", flush=True)
             lab.stop()
             grown, table = growth(samples[len(samples) // 5:])
             found["growth"] = grown

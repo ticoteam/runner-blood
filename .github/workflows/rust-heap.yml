@@ -1,0 +1,62 @@
+name: Rust heap
+# The Rust soak with every live block counted: does what the runner holds grow, or what its allocator keeps?
+on:
+  push:
+    branches: [mchusma/rust-heap-probe]
+permissions:
+  contents: read
+concurrency:
+  group: rust-heap
+  cancel-in-progress: true
+jobs:
+  heap:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: final, revision: 8a33aaa067aa7a346e163fb24fddd7f9f26d330d, minutes: 90}
+          - {name: final one arena, revision: 8a33aaa067aa7a346e163fb24fddd7f9f26d330d, minutes: 90, arenas: 1}
+          - {name: final long, revision: 8a33aaa067aa7a346e163fb24fddd7f9f26d330d, minutes: 240}
+          - {name: before, revision: 0be9584c97bd2937ee8ec9ce66d6bc188b3bd8a4, minutes: 90}
+          - {name: old, revision: 975f3542995bfadd5a729e461fe0a5568e2b037e, minutes: 90}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      MALLOC_ARENA_MAX: ${{ matrix.arenas }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          git init -q "$RUNNER_TEMP/tico"
+          git -C "$RUNNER_TEMP/tico" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git ${{ matrix.revision }}
+          git -C "$RUNNER_TEMP/tico" checkout -q FETCH_HEAD
+          cd "$RUNNER_TEMP/tico/runner-rs" && env -u MALLOC_ARENA_MAX cargo build --release --locked --target-dir "$RUNNER_TEMP/rust-target"
+          cc -O2 -Wall -Wextra -fPIC -shared -o "$RUNNER_TEMP/heap.so" "$GITHUB_WORKSPACE/ci/heap/heap.c" -lpthread
+          echo "TICO_SOURCE=$RUNNER_TEMP/tico" >> "$GITHUB_ENV"
+      - name: Show that a leak would be seen
+        run: |
+          printf '%s\n' '#include <stdlib.h>' '#include <unistd.h>' 'void *volatile kept;' '__attribute__((noinline)) void leaks(void) { kept = malloc(100); }' \
+            'int main(void) { for (int i = 0; i < 40000; i++) { leaks(); free(malloc(5000)); usleep(1000); } char t[600]; const char *l = getenv("HEAP_LOG"); (void)l; sleep(30); return t[0] = 0; }' > "$RUNNER_TEMP/leak.c"
+          cc -g -O1 -o "$RUNNER_TEMP/leak" "$RUNNER_TEMP/leak.c"
+          (sleep 62; touch "$RUNNER_TEMP/leak.log.dump") &
+          HEAP_LOG="$RUNNER_TEMP/leak.log" HEAP_PROGRAM="$RUNNER_TEMP/leak" LD_PRELOAD="$RUNNER_TEMP/heap.so" "$RUNNER_TEMP/leak"
+          python3 -B ci/heap/report.py "$RUNNER_TEMP/leak.log" "$RUNNER_TEMP/leak" | tee "$RUNNER_TEMP/leak.txt"
+          grep -q 'leaks' "$RUNNER_TEMP/leak.txt"
+      - run: |
+          export HEAP_LIBRARY="$RUNNER_TEMP/heap.so" HEAP_LOG="$RUNNER_TEMP/heap.log"
+          python3 -B tests/real_soak.py "$RUNNER_TEMP/rust-target/release/tico-runner" --seed 52630909382 --minutes ${{ matrix.minutes }} --connection-files 1
+      - if: "!cancelled()"
+        run: python3 -B ci/heap/report.py "$RUNNER_TEMP/heap.log" "$RUNNER_TEMP/rust-target/release/tico-runner"
+      - if: "!cancelled()"
+        run: gzip -c "$RUNNER_TEMP/heap.log" > "$RUNNER_TEMP/heap.log.gz"
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: heap-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/heap.log.gz
+          retention-days: 7
