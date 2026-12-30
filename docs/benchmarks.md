@@ -5,7 +5,11 @@ studies in this folder, including [measurements](measurements.md), used a
 separate Rust rewrite and Blood's synthetic mode. Their numbers do not answer
 this question.
 
-It has three parts. **Use cases** plays what a company's people do in a working
+The headline case is **the rush**: twenty people write to twenty agents within one
+second, and it ends when the last of them has a finished answer. It is the first
+thing on the result's front page.
+
+Behind it are three parts. **Use cases** plays what a company's people do in a working
 day: an hour of twelve agents, the same hour on a busy computer and on a home
 line, and what happens to a turn when somebody stops it, writes into it, or
 updates the runner. **Through Tico** takes one turn at a time and measures it
@@ -53,19 +57,22 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "passes": 2,
   "build_repeats": 3,
   "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
-  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4}
+  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4},
+  "rush": {"workers": 6}
 }
 ```
 
 Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
 for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
 first two were measured in the small run, which does the same work there. The others
-are worked out from it.
+are worked out from it. The rush runs after `tico` on the same six machines and takes
+about 10 minutes there, three of them a wait for the hub (below), so that job takes
+about as long as the use cases and the whole run should take little longer.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
 `"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`,
-and in `cases` `"workers": 1`. It is good when every job is green, each road
+and in `cases` and `rush` `"workers": 1`. It is good when every job is green, each road
 measures what it claims, every cell of all four builds has a number, and no line
 says that text was lost, repeated or refused. Its times mean nothing: one worker is
 never judged. It takes as long as the final one, because the use cases are the same.
@@ -104,6 +111,74 @@ number is a fair one. If another old value turns out to be wrong, name its measu
 (as `PAGE` in `ci/bench/front.py` does) in `"invalid"` in `ci/bench.json`, for
 instance `{"cold_claim_ms": "why it is wrong"}`. The front page then marks the
 number and judges nothing against it.
+
+## The rush
+
+`ci/bench/rush.py`, on the path of the next two sections: Tico's own server, the `far`
+road (40 ms there and back), and two processors for the runner with all it starts.
+Each build has twenty agents, each with a Git checkout and a remote of its own.
+Twenty messages are posted at random moments within one second. The moments and
+every word are the same for each build. There are two rushes:
+
+- `rush`: the runner has just started and keeps no provider.
+- `rush-warm`: the same twenty agents again, right after.
+
+In each turn the model thinks, runs ten commands with 1 to 8 kB of output (eight
+files read, one written, one commit) and answers with about 1,000 characters. Its
+script takes 21 to 26 seconds, so all twenty overlap.
+
+**The provider is the published Codex**, in the version that `real-clis.yml` proves,
+so its start and its memory count. It really runs the commands. Only the model behind it is a script:
+`ci/bench/model.py` answers for the model's address inside the namespace, with a
+certificate and a ChatGPT sign-in made up for the test. It runs on the hub's processors, as a real
+model runs elsewhere.
+
+Each runner is told to run 24 turns at once, by the hub and in its own settings, so
+its own sizing plays no part. By themselves both runners would take ten turns on two
+processors, and keep ten idle providers.
+
+| Row | What it is |
+| --- | --- |
+| first message to last finished reply | the headline: from the first message posted until the last of the twenty stored replies is on its person's stream |
+| the same without the model's script | the headline minus the time it would take if everything but the model took none |
+| most turns really running at once | from the model's first request of a turn to its last word |
+| processors busy | the hub, road, model and people on their two, the runner and its agents on the other two |
+| hub's time for a request | from its arrival to its answer, without claims, which wait for work on purpose |
+
+**A rush that breaks a check has no time.** Each reply must be complete, there
+exactly once and in its own conversation, each piece of text in the hub's database
+once and in order, no piece twice on a person's stream, one run for each message, no
+request about a turn refused, and one commit for each turn with its own file alone,
+in the agent's checkout and at its remote.
+
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52663774230) of
+`tico` and then this case, on one machine with every build, passed all checks. All
+twenty turns ran at once, the hub's processors were 18 to 20 % busy and the runner's
+28 to 34 %.
+
+What to know before reading it:
+
+- The time without the script still has Codex and the commands in it. They are the same
+  for every build, so they hide a part of a difference and make none.
+- If the hub's processors are more than 80 % busy the front page says so, because the
+  case then measures the hub.
+- A runner that keeps fewer than twenty providers starts the others again in
+  `rush-warm`. The row "providers started" shows it, and is 0 where all were kept.
+- The hub has a job of its own that is no build's doing. Five minutes after its start,
+  and then every hour, it renews its database's statistics (`planner_stats.py` in Tico).
+  That takes about 5 s of processor time, and requests wait meanwhile. In the first
+  small runs it always fell on the last build, whichever that was: 19 of 20 requests
+  took up to 138 to 151 ms there and not 20 to 38. The rushes now begin when the hub is
+  330 s old, and there it took 12 to 18 ms for every build. Each row's `hub` says in `statistics` when the job ran, in seconds from the
+  first message, and has the hub's work by request and by second.
+- A runner renews its hold on a turn by a clock of its own, so a renewal may reach the
+  hub just after the end of the turn and be refused. That is listed and breaks no check.
+  Any other refused request about a turn does.
+- The stand-in does not know some addresses that Codex asks beside the model, for
+  plugins, settings and usage, and answers 404. Codex works on, with a few more requests.
+- Processor time is divided between runner and providers by samples 100 ms apart, so
+  what a provider used in its last moment may count for the runner. The sum of the
+  two is exact.
 
 ## Use cases
 
@@ -211,9 +286,10 @@ connections, and a road that is not what it claims stops the session.
 | cut | the long reply on the far road, which loses every packet from 3.5 to 8.5 seconds |
 | back | the short reply again, by an agent whose last turn was before those of 11 others, near road only |
 
-`back` shows what an idle provider kept for the next turn buys. Blood keeps 8. The
+`back` shows what an idle provider kept for the next turn buys. The
 old Rust runner keeps as many as the computer may run turns at once and at least 8,
-which is 20 on these machines. Compare it with `short`, whose provider is always
+which is 20 on these machines. Blood keeps 8, and from `1e2b51c` at the latest as many
+as Rust. Compare it with `short`, whose provider is always
 kept. The row "share of turns whose provider was kept" says which runner had to
 start one, and the peak memory beside it what keeping them costs. The scripted
 model starts in a few hundredths of a second and the published provider commands

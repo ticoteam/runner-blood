@@ -6,7 +6,7 @@ import random
 import re
 
 THINK = 500  # before the first word, about as long as a fast model takes
-ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build)")
+ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build|rush)")
 WORD = re.compile(r"(?<!\d)(\d{4})-")
 WORDS = ("the of and to in is that for it was on are as with they be at one have this from by hot but some what there we "
          "can out other were all your when up use word how said an each she which their time if will way about many then "
@@ -27,6 +27,11 @@ PRINTS = ((0, 100), (.25, 1200), (.5, 5000), (.75, 12000), (.9, 18000), (.95, 24
 CLOSING = (25, 45, 60, 90)
 EVERY, TAKES = 270, 160
 BIG = 400_000
+# A turn of the rush: ordinary coding work by a real provider command, which really runs what the model asks for. The
+# model thinks this long before each step (milliseconds), reads this many files of an agent's checkout, changes one and
+# commits it, and closes with about 1,000 characters.
+THINKS, READS, REPLY, NOTES = (1300, 2600), 8, 42, 24
+RUSH_PRINTS = 1000, 8000  # what one command prints, drawn from PRINTS and kept between these
 
 
 def prints(pick):
@@ -36,9 +41,9 @@ def prints(pick):
     return round(low[1] * (high[1] / low[1]) ** ((share - low[0]) / (high[0] - low[0])))
 
 
-def pieces(first, count):
+def pieces(first, count, seed=None):
     """Numbered so that each can be found again however a runner joins or cuts them."""
-    pick = random.Random(first)
+    pick = random.Random(first if seed is None else seed)
     return [f"{number:04d}-{' '.join(pick.choice(WORDS) for _ in range(4))} " for number in range(first, first + count)]
 
 
@@ -50,6 +55,24 @@ def result(number, size):
         lines.append(f"-rw-r--r--  1 acme  staff  {pick.randrange(10 ** 6):>7}  {pick.choice(WORDS)}-{pick.randrange(999)}.txt\n")
         length += len(lines[-1])
     return "".join(lines)
+
+
+def notes():
+    """The files each checkout of the rush has: {path: text}. Each ends with a line that names it."""
+    pick, made = random.Random("notes"), {}
+    for number in range(NOTES):
+        size = min(max(prints(pick), RUSH_PRINTS[0]), RUSH_PRINTS[1])
+        made[f"notes/{number:02d}.txt"] = result(number, size) + f"end of note {number:02d}\n"
+    return made
+
+
+def rush(name, pick):
+    """The commands of one turn of the rush, each with words that its output must have."""
+    made = [(f"cat notes/{number:02d}.txt", f"end of note {number:02d}") for number in pick.sample(range(NOTES), READS)]
+    made.append((f"mkdir -p work && printf '%s\\n' '{' '.join(pieces(0, 8, name[1:]))}' > work/{name}.txt && wc work/{name}.txt",
+                 f"work/{name}.txt"))
+    made.append((f"git add work/{name}.txt && git commit -q -m {name} && git log -1 --format=%s", name))
+    return made
 
 
 def parts(work, name):
@@ -99,6 +122,19 @@ def parts(work, name):
         say(0, 6, 20, "commentary")
         call(0, BIG, TAKES, EVERY)
         say(6, 12, 25, "final_answer")
+    elif work == "rush":
+        # `at` stands still while a command runs: that time is the computer's and not the model's.
+        at = round(pick.uniform(*THINKS))
+        say(0, 6, 40, "commentary")
+        for number, asked in enumerate(rush(name, pick)):
+            made.append((at, "tool", (number, asked)))
+            at += round(pick.uniform(*THINKS))
+        # Each agent has its own words here, so a reply in another's conversation is seen.
+        text = pieces(6, REPLY, name[1:])
+        for piece in text:
+            made.append((at, "piece", (1, piece)))
+            at += 60
+        made.append((at, "said", (1, "".join(text), "final_answer")))
     elif work == "steady":
         for number in range(40):
             say(number * 4, 4, 15, "commentary")

@@ -2,8 +2,9 @@
 
 `old` names the build that no other may be worse than, and `again` a second copy
 of it. How far the two copies differ is the noise that table.py allows for.
-`tico` is the part through a real hub, `cases` the use cases through the same hub, and `workers` that of the runner
-alone; each may be left out or have 0 workers."""
+`tico` is the part through a real hub, `cases` the use cases through the same hub, `rush` the headline case, and
+`workers` that of the runner alone; each may be left out or have 0 workers. A rush is short, so it runs after `tico` on
+the same machine, and takes one of its own only where `tico` has fewer."""
 import json
 from pathlib import Path
 import re
@@ -24,10 +25,13 @@ assert len({build["sha"] for build in config["builds"] if build["kind"] == "bloo
 # Other branches need the hosted machines too.
 tico = config.get("tico") or dict(workers=0, hub="")
 cases = config.get("cases") or dict(workers=0)
-assert config["workers"] + tico["workers"] + cases["workers"] <= 18, "too many hosted machines at once"
+rush = config.get("rush") or dict(workers=0)
+assert config["workers"] + max(tico["workers"], rush["workers"]) + cases["workers"] <= 18, "too many hosted machines at once"
 if cases["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]), "the use cases run on the hub of `tico`"
     assert 20 <= cases["turns"] <= 60 and 40 <= cases["seconds"] <= 180 and 1 <= cases["things"] <= 5, cases
+if rush["workers"]:
+    assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]), "the rush runs on the hub of `tico`"
 if tico["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]) and 1 <= tico["rounds"] <= 4, "one hub commit serves every build"
     assert tico["turns"].keys() <= {"short", "long", "tools", "file", "cut", "back"} and all(1 <= n <= 50 for n in tico["turns"].values())
@@ -39,7 +43,9 @@ print("repeats=" + json.dumps(list(range(1, config["build_repeats"] + 1))))
 print("sources=" + sources)
 print("workers=" + json.dumps(list(range(config["workers"]))))
 print("rust=" + rust)
-jobs = [dict(part=part, worker=worker) for part, count in (("tico", tico["workers"]), ("cases", cases["workers"]))
-        for worker in range(count)]
+jobs = [dict(part="cases", parts="cases", worker=worker) for worker in range(cases["workers"])]
+for worker in range(max(tico["workers"], rush["workers"])):
+    parts = [part for part, count in (("tico", tico["workers"]), ("rush", rush["workers"])) if worker < count]
+    jobs.append(dict(part=parts[0], parts=" ".join(parts), worker=worker))
 print("tico_jobs=" + json.dumps(jobs))
 print("hub=" + tico["hub"])

@@ -101,7 +101,8 @@ jobs:
           path: ${{ runner.temp }}/relay/release/tico-screen-relay
           if-no-files-found: error
 
-  # `tico` is one turn at a time, `cases` a working hour and what happens in it.
+  # `tico` is one turn at a time, `cases` a working hour and what happens in it, and
+  # `rush` twenty people at once, whose agents run the published Codex.
   tico:
     needs: [plan, build, relay]
     if: needs.plan.outputs.tico_jobs != '[]'
@@ -110,13 +111,15 @@ jobs:
       max-parallel: 14
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.tico_jobs) }}
-    name: through Tico, ${{ matrix.part }} ${{ matrix.worker }}
+    name: through Tico, ${{ matrix.parts }} ${{ matrix.worker }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       RUST: ${{ needs.plan.outputs.rust }}
       HUB: ${{ needs.plan.outputs.hub }}
-      PART: ${{ matrix.part }}
+      PARTS: ${{ matrix.parts }}
+      # The version that real-clis.yml proves.
+      CODEX_VERSION: 0.180.0
       WORKER: ${{ matrix.worker }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -153,11 +156,23 @@ jobs:
           fi
           # The delay on the road is a kernel module that a small image may leave out.
           sudo modprobe sch_netem || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+      - name: Install the published Codex
+        if: contains(matrix.parts, 'rush')
+        run: |
+          mkdir "$RUNNER_TEMP/codex"
+          cd "$RUNNER_TEMP/codex"
+          npm install --no-audit --no-fund --no-save "@openai/codex@$CODEX_VERSION"
+          node_modules/.bin/codex --version
       - run: |
           export TICO_SOURCE="$RUNNER_TEMP/hub" TICO_PYTHON="$RUNNER_TEMP/hub-venv/bin/python"
+          export CODEX_FOLDER="$RUNNER_TEMP/codex"
           export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/tico-screen-relay"
           # The system's own Python, which root can also run: it enters the namespace and reads /proc for the harness.
-          /usr/bin/python3 -B "ci/bench/$PART.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results"
+          bad=0
+          for part in $PARTS; do
+            /usr/bin/python3 -B "ci/bench/$part.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results/$part" || bad=1
+          done
+          exit "$bad"
       - if: "!cancelled()"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

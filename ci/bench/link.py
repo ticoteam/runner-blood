@@ -34,6 +34,9 @@ def root(*command, check=True):
 
 
 def build():
+    # A part before this one on the same machine leaves its road. The kernel takes the cable of a deleted namespace
+    # away a little later, so it goes first.
+    root("ip", "link", "del", OUTSIDE, check=False)
     root("ip", "netns", "del", SPACE, check=False)
     root("ip", "netns", "add", SPACE)
     root("ip", "link", "add", OUTSIDE, "type", "veth", "peer", "name", INSIDE, "netns", SPACE)
@@ -82,12 +85,13 @@ def cut(road, off):
                      f"tc qdisc change dev {OUTSIDE} {shape(road, 'down', lost)}")
 
 
-def inside(command, env, cwd, pid=None, **options):
-    """Start a program in the namespace as this user. `pid` is where its own process number is written."""
+def inside(command, env, cwd, pid=None, cpus=None, **options):
+    """Start a program in the namespace as this user. `pid` is where its own process number is written, and `cpus` are
+    processors for this one alone."""
     spec = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     with spec:
         json.dump(dict(command=[str(word) for word in command], env=env, cwd=str(cwd), uid=os.getuid(), gid=os.getgid(),
-                       groups=os.getgroups(), pid=pid and str(pid), cpus=CPUS), spec)
+                       groups=os.getgroups(), pid=pid and str(pid), cpus=cpus or CPUS), spec)
     return subprocess.Popen(["sudo", "-n", sys.executable, "-B", str(Path(__file__).resolve()), "enter", spec.name], **options)
 
 
