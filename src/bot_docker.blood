@@ -32,6 +32,8 @@ rm -f "$run/docker.sock" "$run/docker.pid"
 { cat /etc/group; echo "tico-$n:x:$n:"; } > "$place/$n.group"
 for list in subuid subgid; do echo "$n:$first:65536" > "$place/$n.$list"; [ -e "/etc/$list" ] || { echo "/etc/$list is missing"; exit 3; }; done
 for list in passwd group subuid subgid; do mount --bind "$place/$n.$list" "/etc/$list"; done
+# Docker looks for the slice that a person who signs in would have.
+systemctl start "user-$n.slice" >/dev/null 2>&1 || true
 exec 3<&0
 HOME=$home USER=tico-$n LOGNAME=tico-$n XDG_RUNTIME_DIR=$run setpriv --reuid "$n" --regid "$n" --clear-groups \
   sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- &
@@ -40,6 +42,7 @@ daemon=$!
 exec 3<&-
 code=0
 wait "$daemon" || code=$?
+systemctl stop "user-$n.slice" >/dev/null 2>&1 || true
 echo "it ended with $code; see .docker-daemon.log in its home"
 exit 4
 "#
