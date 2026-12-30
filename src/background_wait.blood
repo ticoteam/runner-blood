@@ -426,8 +426,8 @@ test "commands left by a turn are written down whole and hold its mark until the
 test "a command that ends just before Claude is killed keeps its exit code" {
     provide { std.sys.Host, Local } {
         // Only Linux gives this process what its child leaves.
-        if !std.sys.Fs.exists("/proc/self/stat") { return }
-        let .Some(child) = spawn_at("/bin/sh", "-c\nsleep 60 & wait; sleep 60", "/", "PATH=/usr/bin:/bin", "") else { fail std.NotFound }
+        if Local.darwin() == 1 { return }
+        let .Some(child) = spawn_at("/bin/sh", "-c\nsleep 60 & wait; sleep 60", "/", "PATH=/usr/bin:/bin", "") else { fail std.NotFound {} }
         let shell: Vec<ProcessRow> = []
         for i in 0..500 {
             let _ = i
