@@ -129,6 +129,9 @@ class Model(vendor.Vendor):
     def any(self):
         if self.command == "GET" and self.path.split("?")[0] in ("/v1/models", "/backend-api/codex/models"):
             return self.reply(200, dict(models=[], data=[], object="list"))
+        if self.path.endswith("/codex/analytics-events/events"):
+            self.content()
+            return self.reply(200, {})
         return self.handle_any()
 
 

@@ -196,7 +196,7 @@ def rush(session, heat):
         wrong += [f"{name}: {line}" for line in checked(hub, agents, agent, row, model) + committed(agent, name, names, head, agent in pushed)]
         steps = [(at, data["output"]) for at, topic, data in agent.watch.events[row["since"]:]
                  if topic == "runs" and data.get("run_id") == row["run"] and data.get("output")]
-        shown = min([at for at, step in steps if script.WORD.search(step["payload"].get("text") or "")] + [row["done"]])
+        shown = min([at for at, step in steps if step["kind"] == "delta" and script.WORD.search(step["payload"].get("text") or "")] + [row["done"]])
         tools.append(sum(step["kind"] == "tool" for _, step in steps))
         played.append(model)
         for key, value in dict(asked=model["asked"] - row["posted"], first=shown - row["posted"],
