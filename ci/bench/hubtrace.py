@@ -94,6 +94,8 @@ def serve():
     part(run_header, "build")
     part(store.Store, "mutate")
 
+    if os.environ.get("HUB_APART"):
+        apart(execution, fleet_runner_routes)
     from backend import app
     create = app.create_app
 
@@ -120,6 +122,42 @@ def serve():
     app.create_app = created
     print("hub trace: GIL", sys._is_gil_enabled(), sys.version, flush=True)
     server.main()
+
+
+def apart(execution, routes):
+    """Two claims of one computer at once never choose the same agent: the second passes over the agent whose turn the
+    first is giving out. When nothing else waits it chooses as it does today."""
+    lock, giving, here = threading.Lock(), {}, threading.local()
+    pick, claim = execution.Execution._candidate, routes._claim
+
+    def candidate(self, c, body, runner, job_id, people_only, failed, skip, assigned_runner, **more):
+        mine = getattr(here, "mine", None)
+        if job_id is not None or mine is None or more:
+            return pick(self, c, body, runner, job_id, people_only, failed, skip, assigned_runner, **more)
+        for turn in range(3):
+            with lock:
+                giving.pop(mine, None)
+                others = [bot for rid, bot in giving.values() if rid == assigned_runner]
+            ids = [row[0] for row in c.execute(f"SELECT id FROM jobs WHERE state='queued' AND bot_id IN ({','.join('?' * len(others))})", others)] if others else []
+            row = pick(self, c, body, runner, job_id, people_only, failed, [*skip, *ids], assigned_runner)
+            if row is None:
+                return pick(self, c, body, runner, job_id, people_only, failed, skip, assigned_runner) if ids else None
+            with lock:
+                if turn == 2 or not any((assigned_runner, row["bot_id"]) == one for one in giving.values()):
+                    giving[mine] = assigned_runner, row["bot_id"]
+                    return row
+
+    def claimed(*words):
+        here.mine = object()
+        try:
+            return claim(*words)
+        finally:
+            with lock:
+                giving.pop(here.mine, None)
+            here.mine = None
+
+    claimed.__qualname__ = "_claim"
+    execution.Execution._candidate, routes._claim = candidate, claimed
 
 
 def threads(pid):
@@ -178,6 +216,7 @@ class Trace:
                     it[2] += (waited - old[2]) / MS
             print(f"      process {number}: on a processor {sum(it[1] for it in used.values()):.0f} ms of {(after[0] - before[0]) / MS:.0f}; threads [count, ran, waited for one]",
                   {name: [it[0], round(it[1]), round(it[2])] for name, it in sorted(used.items(), key=lambda pair: -pair[1][1])[:9]})
+        print("      in all, on a processor ms:", [round(sum(ran for _, ran, _ in self.samples[-1][1][number].values()) / MS - sum(ran for _, ran, _ in self.samples[0][1][number].values()) / MS) for number in range(len(self.pids))])
         inside = [one for one in notes if since <= one["at"] <= until]
         mean = lambda values: round(sum(values) / len(values) / MS, 1)
         groups = collections.defaultdict(list)

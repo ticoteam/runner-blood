@@ -31,7 +31,7 @@ from tico import now
 from tico_table import rank
 
 PLACES = 20  # turns at once, as the runners' own rule gives an ordinary computer
-BURSTS = (1, 5, 20, 20)  # one agent twice, because one ping alone says little
+BURSTS = (5, 20, 40)  # one agent twice, because one ping alone says little
 MANY, CODERS, REGULARS = max(BURSTS), 10, 8
 SPREAD = 21  # seconds that each coding turn lasts at least, by its script
 APART = 3  # seconds between two pings to one agent of the steady stream, at least
@@ -168,10 +168,8 @@ class Pings:
         try:
             link.person(True)
             trip = line_of(self.hub)
-            for turn, load in enumerate(BURSTS):
-                # The second lone ping has agents of its own. In a larger burst everyone has a first turn on this runner too.
-                first, second = (agents[start + turn * 0:][:load] for start in (0, MANY))
-                made += self.life([("computer", first), ("agent", second), ("warm", second)], f"{turn}")
+            for turn, load in enumerate((5, 20, 40)):
+                made += self.life([("computer", agents[:load])] + [("warm", agents[:load])] * 6, f"{turn}")
             for row in made:
                 row["person_ms"] = trip
         except Exception as problem:
@@ -188,6 +186,7 @@ class Pings:
         for row in made:
             said = {name: (round(rank(values, 50)), round(max(values))) for name, values in row["times"].items() if values}
             steps = {name: round(sum(values) / len(values)) for name, values in row["steps"].items() if values}
+            said["means"] = {name: round(sum(values) / len(values)) for name, values in row["times"].items() if values}
             print(f"  {label} ping {row['case']} {row['load']}", said, "steps", steps, "had", row["had"], "waited", [round(ms) for ms in row["waited"]][:20],
                   json.dumps({name: round(value, 1) for name, value in row["totals"].items()}), *row["wrong"][:6], flush=True)
         print(f"pings {label} {time.monotonic() - began:.0f} s", flush=True)
@@ -221,7 +220,7 @@ class Pings:
                 # Only the people of this burst look at their agents.
                 list(pool.map(Agent.sit_down, agents))
                 time.sleep(tico.QUIET)
-                pick = random.Random(f"pings {self.worker} {mark} {heat}")
+                pick = random.Random(f"pings {self.worker // 2} {mark} {heat} {number}")
                 moments = [0] + [pick.uniform(0, 1) for _ in agents[1:]]
                 pick.shuffle(moments)
                 names = [f"{self.name}{mark}x{number}x{index}" for index in range(len(agents))]

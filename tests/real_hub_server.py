@@ -75,7 +75,7 @@ class Hub:
         # Without a sign-in service the hub knows its owner, and one more person by a secret of theirs.
         self.second = secrets.token_hex(32)
         self.env.update(TICO_LOCAL_OWNER_EMAIL="ben@acme.example", TICO_LOCAL_OWNER_TOKEN=self.second)
-        self.env.update(HUB_TRACE_BOOK=str(self.root / "trace"), PYTHON_THREAD_INHERIT_CONTEXT="0", MALLOC_ARENA_MAX="2")
+        self.env.update(HUB_TRACE_BOOK=str(self.root / "trace"), PYTHON_THREAD_INHERIT_CONTEXT="0", MALLOC_ARENA_MAX="2", **({"HUB_APART": "1"} if os.environ.get("HUB_APART") else {}))
         named = subprocess.run([self.python, "-m", "backend.boot", "stored-id"], cwd=self.source, env=self.env,
                                capture_output=True, text=True, timeout=60)
         assert named.returncode == 0, named.stderr[-2000:]
