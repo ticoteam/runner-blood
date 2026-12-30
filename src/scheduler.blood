@@ -646,6 +646,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer worktree_desk_shut(mut trees)
     let watching = open_watch_desk(config, checkup.base, live)
     defer watch_desk_shut(mut watching)
+    let sessions = open_sessions(config, checkup.base.projects, live, now_us() / 1000)
+    defer sessions_shut(mut sessions, mut pool)
     let clones = CheckoutDesk {}
     defer clones_stop(mut clones)
     // A registration can only make this shorter, which costs fetches and no work.
@@ -777,6 +779,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
             if worktree_desk_tick(mut trees, active, open, chores.level == "low", at / 1000) { beat_at = 0 }
             watch_desk_tick(mut watching, negotiation.clock.snapshot, string(config, "runner_id"), open && claims_open && !hub_away(outage), at / 1000)
+            if sessions_tick(mut sessions, mut pool, active, jobs.publish, negotiation.clock.snapshot, port, open && recovering.is_empty(), at / 1000, mut scratch) { beat_at = 0 }
             if fetch_tick(mut fetches, mut desk, pool.tools.socket, stop_at == 0, at / 1000) { idle_since = at }
         }
         if stop_at == 0 {
@@ -797,7 +800,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() || !pool.left.runs.is_empty() || worktree_desk_busy(trees) || watch_desk_busy(watching) { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() || !pool.left.runs.is_empty() || worktree_desk_busy(trees) || watch_desk_busy(watching) || sessions.busy { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
@@ -905,6 +908,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if round.listed && !round.readied && checkup_settled(checkup, at / 1000) && facts_settled(checkup.facts, at / 1000) {
                 let list = negotiation.clock.snapshot.clone()
                 let report = negotiation.clock.report.clone()
+                if sessions.sizes.is_object() { report = command_row(json(report), "session_worktrees", sessions.sizes.clone()).encode() }
                 prepare_instructions(mut book, config, list)
                 negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
                 negotiation.plain = flag(field(config, "synthetic"), "plain_probe")

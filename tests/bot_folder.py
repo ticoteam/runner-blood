@@ -653,15 +653,46 @@ def publish_task(place):
     assert said["finished"] and not remove() and (path / "work.txt").exists(), said
     (path / "work.txt").unlink(), (path / "memory/large.bin").unlink()
     # An ignored file is as much a person's as any other.
-    (place.main / ".git/info/exclude").write_text("*.local\n")
+    (place.main / ".git/info/exclude").write_text("*.local\nnode_modules\n")
     (path / "mine.local").write_text("mine")
     assert ask(closed=True)["finished"] and not remove() and (path / "mine.local").exists()
     (path / "mine.local").unlink()
+    # Git says nothing about an edit of a file that somebody marked as unchanged.
+    place.git("update-index", "--assume-unchanged", "AGENTS.md", cwd=path)
+    (path / "AGENTS.md").write_text("mine\n")
+    assert not remove() and (path / "AGENTS.md").read_text() == "mine\n"
+    place.git("update-index", "--no-assume-unchanged", "AGENTS.md", cwd=path)
+    place.git("checkout", "-q", "AGENTS.md", cwd=path)
+    # What a build made can be made again.
+    (path / "node_modules").mkdir()
+    (path / "node_modules/a.js").write_text("built\n")
     assert not ask()["finished"]
     # The push alone removes nothing, because the reports in it are still to be listed.
     assert ask(closed=True)["finished"] and path.exists()
-    assert remove() and not path.exists()
+    assert remove() and not path.exists() and not list(path.parent.iterdir())
     assert "tico-session/t-1" not in place.git("branch", "--list")
+    # One that makes room for others may be needed again. Its commits wait on its branch, and a file keeps it here.
+    place.task("t-2")
+    path = path.with_name("t-2")
+    room = lambda: request(place, "remove", folder=str(path), task="t-2", because="cap")["removed"]
+    made = place.commit(path, "half.md", "half\n")
+    (path / "draft.txt").write_text("draft\n")
+    assert not room() and (path / "draft.txt").exists()
+    (path / "draft.txt").unlink()
+    assert not request(place, "remove", folder=str(path), task="t-2", because="finished")["removed"] and path.exists()
+    if Path("/proc/self/cwd").exists():
+        with subprocess.Popen(["sleep", "60"], cwd=path) as sleeper:
+            assert not room() and path.exists()
+            sleeper.kill()
+    assert room() and not path.exists()
+    place.task("t-2")
+    assert place.head(path) == made and (path / "half.md").exists()
+    # What a removal that was cut off left is no worktree, and goes by its own name only.
+    rest = path.with_name(".evicted-t-9")
+    rest.mkdir()
+    (rest / "a").write_text("a")
+    ask = lambda folder: request(place, "remove", folder=str(folder), task=folder.name, because="rest")["removed"]
+    assert not ask(path) and path.exists() and ask(rest) and not rest.exists()
 
 
 def clone(place):

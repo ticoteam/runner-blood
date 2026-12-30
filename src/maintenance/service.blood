@@ -126,7 +126,8 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
         if !session_slug(bot) { fail runner.storage.Error.Invalid }
         result.push("pending", .Bool(db.pending_under("publish/$bot")))
     }
-    if all || action == "sizes" { result.push("session_worktrees", session_usage(all)) }
+    // A real runner measures its projects folder in a process of its own.
+    if (all && !live_mode()) || action == "sizes" { result.push("session_worktrees", session_usage(all)) }
     if all || action == "clean" { result.push("cleanup", scratch_cleanup(fixture, all)) }
     // The publisher knows only the test bot's folder. A real hub gets nothing.
     if !live_mode() && (all || action == "scan" || action == "drain") {
