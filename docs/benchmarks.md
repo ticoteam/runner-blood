@@ -97,7 +97,8 @@ number, and nothing was lost, repeated or refused, except for the bytes that are
 which both Rust runners are known to fail: that alone makes the job red. Its times mean
 nothing: one machine is never judged, and the verdict says `NOT DECIDED` for a build without
 a fail. [The proof of 30 December 2026](https://github.com/ticoteam/runner-blood/actions/runs/52828735660)
-was like that with Blood `810cb9b`.
+was like that with Blood `810cb9b`, and so were the faults, the rush and the pings with
+[Blood `225a139`](https://github.com/ticoteam/runner-blood/actions/runs/52845463447).
 
 The table is in the log and summary of the `table` job. The `benchmark` artifact
 holds it with the raw JSON. To print it again, from the revision that ran, as
