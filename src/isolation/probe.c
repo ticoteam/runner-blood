@@ -34,6 +34,7 @@
 #endif
 
 extern char **environ;
+void dev_files_back(void); /* src/host.c */
 #define REFUSED UINT64_MAX
 
 /* The first group acts only on a private slot or a child created in the call. */
@@ -650,6 +651,7 @@ uint64_t dev_isolated_run(const char *cwd, size_t cn, const char *args, size_t a
         if (uid && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(125);
 #endif
         if (uid ? place < 0 || fchdir(place) : chdir(folder)) _exit(126);
+        dev_files_back();
         execve(argv[0], argv, envp);
         _exit(127);
     }
