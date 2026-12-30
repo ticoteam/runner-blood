@@ -3,16 +3,21 @@ name: Real operating system
 # thrown away. See tests/real_os.py.
 on:
   push:
-    branches: [mchusma/prod-real-os, mchusma/prod-next-updates-worktrees, mchusma/prod-merge, mchusma/runner-blood]
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
-concurrency:
-  group: real-os-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   system:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-os-${{ matrix.system }}-${{ matrix.runner }}-${{ github.ref }}
+      cancel-in-progress: true
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]') &&
+      (contains(fromJSON('["mchusma/prod-real-os", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[real os]'))
     strategy:
       fail-fast: false
       matrix:
