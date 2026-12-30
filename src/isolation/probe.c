@@ -522,18 +522,18 @@ static int drop_capabilities(void) {
 #endif
 
 /* Leaves root for good. Fails unless the old identity is unreachable. */
-static int become(uid_t uid, gid_t gid) {
-    if (!uid || !gid || setgroups(0, NULL) || setgid(gid) || setuid(uid)) return 0;
+static int become(uid_t uid, gid_t gid, const gid_t *more, size_t count) {
+    if (!uid || !gid || setgroups(count, more) || setgid(gid) || setuid(uid)) return 0;
     if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) return 0;
 #ifdef __linux__
     uid_t real, effective, saved;
     gid_t group, effective_group, saved_group;
     if (getresuid(&real, &effective, &saved) || getresgid(&group, &effective_group, &saved_group) ||
-        saved != uid || saved_group != gid || getgroups(0, NULL) != 0 || !drop_capabilities()) return 0;
+        saved != uid || saved_group != gid || getgroups(0, NULL) != (int)count || !drop_capabilities()) return 0;
 #endif
     return setuid(0) != 0 && setgid(0) != 0;
 }
-int dev_leave_root(uint32_t uid, uint32_t gid) { return become(uid, gid); }
+int dev_leave_root(uint32_t uid, uint32_t gid, const gid_t *more, size_t count) { return become(uid, gid, more, count); }
 
 struct handover { uint64_t changed, kept; };
 #define MOST_ADOPTED 1000000u
@@ -654,7 +654,7 @@ uint64_t dev_isolated_run(const char *cwd, size_t cn, const char *args, size_t a
         /* The bot user's folder can lie below ones it may not enter. It is
          * opened before the change and entered as the bot user after it. */
         int place = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (uid && !become((uid_t)uid, (gid_t)gid)) _exit(125);
+        if (uid && !become((uid_t)uid, (gid_t)gid, NULL, 0)) _exit(125);
 #ifdef __linux__
         if (uid && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(125);
 #endif
@@ -934,7 +934,7 @@ uint64_t dev_process_table(const char *mark, size_t mn, const char *cgroup, size
     if (pid == 0) {
         close(pipes[0]);
         alarm(10);
-        if (uid != geteuid() && !become((uid_t)uid, (gid_t)gid)) _exit(1);
+        if (uid != geteuid() && !become((uid_t)uid, (gid_t)gid, NULL, 0)) _exit(1);
         FILE *file = fdopen(pipes[1], "w");
         _exit(file && write_table(file, wanted, group, uid, whole != 0) ? 0 : 1);
     }
@@ -1535,7 +1535,7 @@ uint64_t dev_credential_lease(const char *path, size_t n, char *out, size_t cap)
  * question may stay open while its token is fetched. Its folder has a short
  * fixed name, because a socket path has little room. */
 enum { DESK_SEATS = 64, DESK_GUEST = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
-static struct { int fd, asked; uid_t peer; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
+static struct { int fd, asked; uid_t peer; uint64_t id, until; size_t used, whole; char line[DESK_LINE]; } seats[DESK_SEATS];
 static struct { int server; char socket[100], tools[100], gh[110]; } desk = {.server = -1};
 static uint64_t desk_serial;
 
@@ -1591,6 +1591,31 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
     return (uint64_t)size;
 }
 
+/* Takes in what the client sent so far. */
+static void hear_seat(int i) {
+    size_t used = seats[i].used;
+    ssize_t got = recv(seats[i].fd, seats[i].line + used, DESK_LINE - used, 0);
+    if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (got <= 0) { leave_seat(i); return; }
+    char *end = memchr(seats[i].line + used, '\n', (size_t)got);
+    seats[i].used = used + (size_t)got;
+    if (end) seats[i].whole = (size_t)(end - seats[i].line);
+    if (end ? !seats[i].whole : seats[i].used == DESK_LINE) leave_seat(i);
+}
+
+/* Agents can share a user, so a user with too many clients that asked nothing
+ * yet loses the one that waited longest, and never the newest. A client that
+ * asks at once is heard at once, whatever another agent of that user does. */
+static void thin_seats(uid_t peer) {
+    int same = 0, oldest = -1;
+    for (int j = 0; j < DESK_SEATS; ++j) {
+        if (!seats[j].id || seats[j].peer != peer || seats[j].asked || seats[j].whole) continue;
+        ++same;
+        if (oldest < 0 || seats[j].id < seats[oldest].id) oldest = j;
+    }
+    if (same > DESK_GUEST) leave_seat(oldest);
+}
+
 /* The next whole question as id << 16 | length, or 0 when none is ready. */
 uint64_t dev_desk_next(char *out, size_t cap) {
     if (desk.server < 0) return 0;
@@ -1601,29 +1626,20 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         int fd = quiet_socket(accept(desk.server, NULL, NULL));
         if (fd < 0) break;
         uid_t peer = peer_of(fd);
-        int same = 0;
-        for (int j = 0; j < DESK_SEATS; ++j) same += seats[j].id && seats[j].peer == peer;
-        /* One bot that asks and never finishes leaves room for the others. */
-        if (peer != geteuid() && peer && (!dev_users_foreign(peer) || same >= DESK_GUEST)) { close(fd); continue; }
+        if (peer != geteuid() && peer && !dev_users_foreign(peer)) { close(fd); continue; }
         seats[i].peer = peer;
         seats[i].fd = fd;
         seats[i].id = ++desk_serial * DESK_SEATS + (uint64_t)i;
         seats[i].until = now + 2000;
+        hear_seat(i);
+        if (peer != geteuid() && peer) thin_seats(peer);
     }
     for (int i = 0; i < DESK_SEATS; ++i) {
         if (!seats[i].id || seats[i].asked) continue;
-        size_t used = seats[i].used;
-        ssize_t got = recv(seats[i].fd, seats[i].line + used, DESK_LINE - used, 0);
-        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (got <= 0) { leave_seat(i); continue; }
-        char *end = memchr(seats[i].line + used, '\n', (size_t)got);
-        seats[i].used = used + (size_t)got;
-        if (!end) {
-            if (seats[i].used == DESK_LINE) leave_seat(i);
-            continue;
-        }
-        size_t length = (size_t)(end - seats[i].line);
-        if (!length || length > cap) { leave_seat(i); continue; }
+        if (!seats[i].whole) hear_seat(i);
+        size_t length = seats[i].whole;
+        if (!seats[i].id || !length) continue;
+        if (length > cap) { leave_seat(i); continue; }
         memcpy(out, seats[i].line, length);
         memset(seats[i].line, 0, DESK_LINE);
         seats[i].asked = 1;

@@ -1,4 +1,4 @@
-"""Takes five protections out of this checkout, for tests/real_os_attacks.py --unprotected.
+"""Takes out of this checkout what tests/real_os_attacks.py and tests/real_image.py attack with --unprotected.
 
 It changes the source of a throwaway build and nothing else. A text that is not
 there exactly as often as expected ends it, so it cannot fall behind the source."""
@@ -14,8 +14,13 @@ CUTS = [
     # Only plain files are read, and never waited for.
     ("src/host.c", "    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);\n    if (fd < 0) return -1;\n    size_t used = 0;\n    int64_t size = -1;\n",
      "    int fd = open(name, O_RDONLY | O_CLOEXEC);\n    if (fd < 0) return -1;\n    size_t used = 0;\n    int64_t size = -1;\n", 1),
-    # The most places at the Git desk for one agent.
-    ("src/isolation/probe.c", "same >= DESK_GUEST", "same > DESK_SEATS", 1),
+    # The most places at the Git desk for a user that asks nothing, and for an agent that asks.
+    ("src/isolation/probe.c", "same > DESK_GUEST", "same > DESK_SEATS", 1),
+    ("src/credential_desk.blood", "waiting >= DESK_ASKS", "waiting > 1000000", 1),
+    # In Tico's image, Pi's user of its own and the group of each checkout.
+    ("src/bot_users.blood", 'usage_runtime(harness) == "pi" || gateway_turn(t)', 'harness.is_empty() || gateway_turn(t)', 1),
+    ("src/isolation/users.c", "static gid_t gate(const char *path, int keep) {\n",
+     "static gid_t gate(const char *path, int keep) {\n    if (users.on) return 0;\n", 1),
     # The look through /tmp after a job.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
 ]

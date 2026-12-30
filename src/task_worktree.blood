@@ -322,6 +322,22 @@ priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { Loc
 
 // ---- Folders and the local proof ----
 
+// Git makes a checkout, in a folder that nobody else may enter yet.
+priv fn new_tree(base: str, full: str, env: Vec<str>, args: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let made = root_made(full)
+    let _ = asked_git(base, env, args) catch {
+        Kept { reply } => {
+            if made && root_empty(full) { let _ = try std.sys.Fs.remove_tree(full) }
+            fail Kept { reply: reply.clone() }
+        }
+    }
+}
+
+// What a stopped `new_tree` can have left.
+priv fn root_empty(full: str) -> bool needs { Local, std.sys.Fs } {
+    !host_env(SHARED_USER).is_empty() && is_present(full) && free_place(full)
+}
+
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     stat.kind is .Dir
@@ -603,7 +619,7 @@ priv fn work_create(mut w: TaskCheckout, full: str, base: str)
             fail kept("Task branch changed since checkout initialization; left as it is")
         }
     }
-    if !is_present(full) {
+    if !is_present(full) || root_empty(full) {
         let proof = read_proof(w)?
         if work_registered(base, full, w.env)? { fail kept("Git still registers the missing worktree; preserved for recovery") }
         // A new registration may reuse a removed one of the same task. Its
@@ -619,7 +635,7 @@ priv fn work_create(mut w: TaskCheckout, full: str, base: str)
         write_proof(w, "materializing")?
         let args: Vec<str> = if w.target == mine { ["worktree", "add", full.clone(), w.branch.clone()] }
             else { ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), w.target.clone()] }
-        let _ = asked_git(base, w.env, args)?
+        new_tree(base, full, w.env, args)?
     }
     work_complete(w, full)?
     work_report(w, "checkout_ready")?

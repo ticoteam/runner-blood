@@ -112,14 +112,14 @@ class Bots(Bench):
             self.taken[said["attempt"]["id"]] = time.time()
         return status, said
 
-    def send(self, name, leave=False, bot="demo", **config):
+    def send(self, name, leave=False, bot="demo", extra=(), **config):
         self.serial += 1
         attempt = f"t{self.serial}-{bot}-{name}"
         with self.guard:
             self.turns.append(dict(id=attempt, bot=bot, token=f"{attempt}-attempt-token", lease_seconds=LEASE,
                                    credential_vault=True, gateway=bool(config), config={**self.setup(), **config},
                                    message=dict(body=f"Please do this. [[do:{name}{';exit' if leave else ''}]]",
-                                                conversation_id=f"room-{bot}")))
+                                                conversation_id=f"room-{bot}"), **dict(extra)))
         return attempt
 
     def start(self, users=USERS, **extra):

@@ -45,32 +45,82 @@ priv fn users_range() -> str needs { Local } {
     "${user.trim()}:${empty_or(host_env(SHARED_GROUP).trim(), user.trim())}:$SHARED_RANGE"
 }
 
-// Where the bots share a user, a turn on one of Tico's own models still has
-// one that no other bot has, because it may use the company's key. A turn in a
-// folder of its own cannot change its user, so it has that one throughout.
+// Pi reads its key from its settings, and a Tico model costs the company money.
+// Where the bots share a user, neither may run as that one.
+priv fn own_turn(t: Turn) -> bool {
+    let harness = if t.hop is .Some(hop) { hop.provider.harness.clone() } else { t.provider.harness.clone() }
+    usage_runtime(harness) == "pi" || gateway_turn(t)
+}
+
+// Whether this turn is on Pi or can still get there.
+priv fn may_be_pi(t: Turn) -> bool {
+    if usage_runtime(t.provider.harness) == "pi" { return true }
+    let cfg = field(t.attempt, "config")
+    let choices = rows(field(cfg, "fallback_models"))
+    choices.push(field(cfg, "fallback"))
+    choices.push(cfg)
+    for choice in choices { if runner.catalog.resolve(choice) == "pi" { return true } }
+    false
+}
+
+// Where the bots share a user, such a turn still has one that no other bot
+// has. A turn in a folder of its own cannot change its user, so it has that
+// one throughout.
 priv fn turn_user(t: Turn) -> str needs { Local } {
     if Local.users_on() != 2 { return t.bot.clone() }
     let alone = flag(t.attempt, "personal") || page_request(t.attempt) || turn_lane(t.attempt).starts_with("entity:")
-    if gateway_turn(t) || (alone && flag(t.attempt, "gateway")) { ".tico-${t.bot}" } else { t.bot.clone() }
+    if own_turn(t) || (alone && (flag(t.attempt, "gateway") || may_be_pi(t))) { ".tico-${t.bot}" } else { t.bot.clone() }
+}
+
+// From here on the runner works as this turn's user, in the turn's checkouts.
+priv fn act_turn(t: Turn) -> i32 needs { Local } {
+    let was = Local.act(turn_user(t))
+    Local.users_enter(t.place.groups)
+    was
+}
+
+// Each checkout has a group of its own, and nobody else gets in. The turn's
+// user gets those of the checkouts the turn works in.
+priv fn place_gate(mut t: Turn) needs { Local, std.sys.Fs } {
+    if Local.users_on() != 2 || (t.place.kind != "main" && t.place.kind != "task") { return }
+    let paths = turn_checkouts(t)
+    paths.push(t.place.main.clone())
+    paths.push(t.place.folder.clone())
+    let groups: Vec<str> = []
+    for path in paths {
+        let group = "${Local.users_gate(path)}"
+        if group != "0" && !groups.contains(group) { groups.push(group) }
+    }
+    t.place.groups = std.text.join(groups, ",")
+    Local.users_enter(t.place.groups)
+}
+
+// Git fills an empty folder that is there. One that only its owner may enter
+// keeps a new checkout shut until it has its group. Says whether it was made.
+priv fn root_made(path: str) -> bool needs { Local, std.sys.Fs } {
+    if host_env(SHARED_USER).is_empty() || !free_place(path) { return false }
+    if is_present(path) { let _ = try std.sys.Fs.remove_tree(path) }
+    (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)
 }
 
 // The runner looked after a turn as one user and goes on as the other.
-priv fn turn_moves(mut t: Turn, known: bool, lent: bool) needs { Local, std.sys.Fs } {
+priv fn turn_moves(mut t: Turn, known: bool) needs { Local, std.sys.Fs } {
     if Local.users_on() != 2 { return }
+    if !known { t.real.shared = false }
+    let was = act_turn(t)
+    let now = Local.act(turn_user(t))
+    if was == now { return }
     t.real.shared = false
-    if !known { return }
-    let user = turn_user(t)
-    let before = if lent { ".tico-${t.bot}" } else { t.bot.clone() }
-    if before == user || (user == ".tico-${t.bot}" && !gateway_turn(t)) { return }
-    let _ = Local.act(before)
-    if !t.skills.folder.is_empty() { t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? "" }
-    let _ = Local.act(user)
     t.real.root = ""
+    if t.skills.folder.is_empty() { return }
+    Local.act_back(was)
+    t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? ""
+    let _ = act_turn(t)
 }
 
 // Whether a turn needs its checkout opened or given back before it goes on.
 priv fn turn_shares(t: Turn) -> bool needs { Local } {
-    Local.users_on() == 2 && !t.real.shared && (t.real.gateway || t.real.lent) && (t.place.kind == "main" || t.place.kind == "task") &&
+    Local.users_on() == 2 && !t.real.shared && (t.real.own || t.real.lent) && (t.place.kind == "main" || t.place.kind == "task") &&
         t.place.main.starts_with("/")
 }
 
@@ -83,7 +133,10 @@ priv fn hand_step(mut run: RealRun, t: Turn, now: u64) -> str needs { Local, std
         let to = Local.users_number(CHECK_USER)
         if from == 0 || to == 0 || !identifier(t.id) { return "failed" }
         let words: Vec<str> = ["hand-over", "$from", "$to", "${Local.users_group()}", t.place.main.clone()]
-        for path in [t.place.folder.clone(), t.skills.folder.clone()] {
+        let paths = turn_checkouts(t)
+        paths.push(t.place.folder.clone())
+        paths.push(t.skills.folder.clone())
+        for path in paths {
             if path.starts_with("/") && !words.contains(path) { words.push(path.clone()) }
         }
         let was = Local.act("")
@@ -157,7 +210,10 @@ priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command needs { Loc
     }
     // Without its own path this program is not found, and nothing runs.
     let cmd = std.sys.command(empty_or(own_program(), "/nonexistent"))
-    cmd.args = ["as-bot", "$user", "${Local.users_group()}", program.clone()]
+    let room = std.bytes.Bytes.zeroed(1024)
+    let size = Local.users_groups(mut room.slice_mut(0, 1024))
+    let groups = (std.text.from_utf8_slice(room.view_of()[0..size]) ?? "").clone()
+    cmd.args = ["as-bot", "$user", groups, program.clone()]
     for word in args { cmd.args.push(word.clone()) }
     cmd
 }
@@ -165,11 +221,10 @@ priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command needs { Loc
 // The child side of it.
 priv fn as_bot(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
     let user = std.num.parse_u64(arg(args, 1)) ?? 0
-    let group = std.num.parse_u64(arg(args, 2)) ?? 2147483648
-    if args.len() > 3 && user < 2147483648 && group < 2147483648 {
+    if args.len() > 3 {
         let words = std.bytes.Bytes.new()
         for i in 3..args.len() { words.push_bytes(args[i]); words.push_byte(0) }
-        let _ = Local.users_exec(user + group * 4294967296, words.view_of())
+        let _ = Local.users_exec(user, args[2], words.view_of())
     }
     give_up("this command did not start, because it could not become its bot's user")
 }
@@ -267,7 +322,10 @@ priv fn users_sweep() needs { Local, std.sys.Fs } {
         let text = std.sys.Fs.read_text("hand-over/${entry.name}") ?? ""
         let words: Vec<str> = []
         for word in text.lines() { words.push(word.clone()) }
-        if Local.users_on() == 2 { let _ = hand_over(words) }
+        if Local.users_on() == 2 {
+            let _ = hand_over(words)
+            for path in words { let _ = Local.users_gate(path) }
+        }
         let _ = try std.sys.Fs.remove("hand-over/${entry.name}")
     }
     let i: u64 = 0

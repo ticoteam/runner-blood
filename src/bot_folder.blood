@@ -544,6 +544,7 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) 
     let kept_branch = work_git_for(main, env, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"], 15).ok
     let args: Vec<str> = if kept_branch { ["worktree", "add", "--quiet", path.clone(), branch.clone()] }
         else { ["worktree", "add", "--quiet", "--no-track", "-b", branch.clone(), path.clone(), upstream.clone()] }
+    let _ = root_made(path)
     let made = work_git_for(main, env, args, 60)
     if !made.ok {
         // Only what this call began is taken away: the folder was empty before.
@@ -735,6 +736,7 @@ priv fn folder_clone(target: str, url: str, seconds: u64) -> str
     }
     let access = folder_access(url)
     if !access.problem.is_empty() { return "token: ${access.problem}" }
+    let _ = root_made(part)
     let said = work_git_for(parent, access.env, ["clone", "--quiet", "--template=", "--", url.clone(), part.clone()], seconds)
     let why = if said.late { "git clone timed out after $seconds seconds; a large repository or a slow network needs longer" } else { said.why.clone() }
     if said.ok {

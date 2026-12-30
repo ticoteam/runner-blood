@@ -52,6 +52,8 @@ priv struct RealTurn {
     // a child: relay_bridge.blood lends each turn a token in its place.
     gateway: bool = false
     gateway_key: str = ""
+    // Where bots share a user, whether this turn has one of its own.
+    own: bool = false
     // Where such a turn has a user of its own: whether the checkout is ready
     // for the user of now, and whether that other user ever worked in it.
     shared: bool = false
@@ -151,7 +153,8 @@ priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str
     let gateway = gateway_turn(t)
     if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
-        if t.real.gateway != gateway || t.real.harness.is_empty() { turn_moves(mut t, !t.real.harness.is_empty(), t.real.gateway) }
+        turn_moves(mut t, !t.real.harness.is_empty())
+        t.real.own = own_turn(t)
         t.real.harness = harness.clone()
         t.real.gateway = gateway
         t.real.problem = ""
@@ -218,6 +221,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
         if docker_awaited(mut t, now) { return false }
+        if t.real.run.child.is_none() { place_gate(mut t) }
         if turn_shares(t) {
             let run = std.mem.replace(mut t.real.run, RealRun {})
             let state = hand_step(mut run, t, now)
@@ -228,7 +232,8 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
                 return true
             }
             t.real.shared = true
-            if t.real.gateway { t.real.lent = true }
+            if t.real.own { t.real.lent = true }
+            place_gate(mut t)
         }
         if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"

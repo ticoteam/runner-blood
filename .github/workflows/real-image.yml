@@ -31,3 +31,9 @@ jobs:
             echo "IMAGE=tico-runner-with-libraries" >> "$GITHUB_ENV"
           fi
       - run: python3 tests/real_image.py "$BLOOD_RUNNER" "$IMAGE"
+      - name: The same without the protections
+        if: "!cancelled() && env.BLOOD_RUNNER != ''"
+        run: |
+          python3 ci/unprotected.py
+          blood build --release runner.main -o "$RUNNER_TEMP/unprotected"
+          python3 tests/real_image.py "$RUNNER_TEMP/unprotected" "$IMAGE" --unprotected

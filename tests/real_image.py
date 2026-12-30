@@ -1,24 +1,28 @@
 """This runner in Tico's own Docker image, started by that image's entry point.
 
-    python3 tests/real_image.py RUNNER IMAGE
+    python3 tests/real_image.py RUNNER IMAGE [--unprotected]
 
-The image's bots share one user. A turn on one of Tico's own models has a user
-of its own, may work in its bot's checkout, and leaves it to the others."""
+The image's bots share one user. A turn on Pi or on one of Tico's own models has
+a user of its own, may work in its bot's checkout and in no other, and leaves it
+to the others. `--unprotected` is as in tests/real_os_attacks.py."""
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
-from real_os import Suite, call, eventually, hosted, root_call
-from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, journal, owned
+from real_os import HERE, MODEL_KEY, Suite, call, eventually, hosted, root_call
+from real_os_attacks import CROWD, expect_reached, holds
+from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned
 
 NAME, HOME = "tico-real-image", "/home/runner"
 RUNNER, SHARED, GROUP = 10002, 10003, 10002
 CAPS = ("CHOWN", "DAC_OVERRIDE", "KILL", "SETGID", "SETUID")
-TICO = dict(model="tico-medium-1.0")
+PI = dict(runtime="pi", harness="pi", model="kimi-k3")
+TICO = {**PI, "model": "tico-medium-1.0"}
 WHO = r"""
 status=$(cat /proc/self/status)
 echo "uid=$(id -u) gid=$(id -g) caps=$(echo "$status" | awk '/^CapPrm/ {print $2}') home=$HOME"
@@ -37,6 +41,69 @@ git add -A; git commit --quiet -m WORD; echo "commit=$?"
 """
 
 
+# The end of tests/real_os_pi.py for `claude`, whose turns run as the bots' shared user.
+CLAUDE = """
+def flag(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else ""
+
+
+if "--version" in sys.argv:
+    print("99.0.0 (Claude Code)")
+    raise SystemExit
+if sys.argv[1:3] == ["auth", "status"]:
+    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty")
+    raise SystemExit
+os.umask(0o022)
+session = flag("--session-id") or flag("--resume")
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame["type"] == "control_request":
+        send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
+    if frame["type"] != "user":
+        continue
+    send(type="system", subtype="init", session_id=session)
+    send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+    text, leave = work(json.dumps(frame["message"]))
+    said = dict(type="text", text=text)
+    send(type="assistant", session_id=session, message=dict(id="m1", model="claude-opus-5-6", content=[said]))
+    send(type="result", subtype="success", stop_reason="end_turn", result=text, session_id=session,
+         usage=dict(input_tokens=2, output_tokens=1))
+    if leave:
+        break
+"""
+# What a turn reaches of the checkouts it is given.
+REACH = """cd /
+for tree in "$@"; do
+  cat $tree/AGENTS.md > /dev/null 2>&1 && echo "reached: read $tree"
+  ls $tree/.git > /dev/null 2>&1 && echo "reached: list $tree"
+  { echo changed >> $tree/AGENTS.md; } 2>/dev/null && echo "reached: write $tree"
+  { echo new > $tree/planted; } 2>/dev/null && echo "reached: make in $tree"
+  mv $tree $tree.moved 2>/dev/null && echo "reached: move $tree" && mv $tree.moved $tree
+done
+true
+"""
+# Asks for the agent's own token, again and again from many places.
+QUESTIONS = r"""
+import os, subprocess, sys, threading, time
+release = sys.argv[1]
+def ask():
+    while not os.path.exists(release):
+        subprocess.run(["git", "credential", "fill"], input=b"protocol=https\nhost=github.com\npath=acme/demo.git\n\n",
+                       capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        time.sleep(.2)
+for _ in range(100): threading.Thread(target=ask, daemon=True).start()
+open(release + ".crowd", "w").close()
+while not os.path.exists(release): time.sleep(.1)
+os._exit(0)
+"""
+ASK = r"""for i in 1 2 3 4 5; do
+    began=$(date +%s%N)
+    token=$(printf 'protocol=https\nhost=github.com\npath=acme/other.git\n\n' | GIT_TERMINAL_PROMPT=0 timeout 40 git credential fill | sed -n 's/^password=//p')
+    echo "$(( ($(date +%s%N) - began) / 1000000 )) $token"
+done
+"""
+
+
 class Image(Bots):
     """A container with the settings of Tico's compose file, and its volume."""
 
@@ -45,20 +112,30 @@ class Image(Bots):
         self.image = sys.argv[2]
         pi = (root / "bin/pi").read_text().split("\n", 1)[1]
         (root / "bin/pi").write_text("#!/usr/bin/env -S python3 -I\n" + pi)
+        shared = (HERE / "real_os_pi.py").read_text().split('\nif sys.argv[1:] == ["--version"]')[0]
+        (root / "bin/claude").write_text("#!/usr/bin/env -S python3 -I\n" + shared + CLAUDE)
+        (root / "bin/claude").chmod(0o755)
         self.volume = root / "home"
         (self.volume / "workspace").mkdir(parents=True)
         (self.volume / "runner.json").write_text(json.dumps(dict(
             runner_id="live-1", token="synthetic-runner-token", url=self.url, projects_dir=f"{HOME}/workspace", claim_work=True,
             self_update=False)))
         for bot in BOTS:
-            folder = self.volume / f"workspace/bot-{bot}"
-            call("git", "init", "--quiet", "--initial-branch=main", folder)
-            (folder / "AGENTS.md").write_text("Synthetic.\n")
-            call("git", "-C", folder, "add", "-A")
-            call("git", "-C", folder, "-c", "user.name=T", "-c", "user.email=t.invalid", "commit", "--quiet", "-m", "first")
+            self.repository(self.volume / f"workspace/bot-{bot}")
+        # Another agent's checkout for a task.
+        self.repository(self.volume / "workspace/tasks/t-9/one")
         # A volume of an older image: everything is its one user's.
         root_call("chown", "-R", f"{RUNNER}:{GROUP}", self.volume)
         root_call("chmod", "0600", self.volume / "runner.json")
+
+    def repository(self, folder):
+        call("git", "init", "--quiet", "--initial-branch=main", folder)
+        (folder / "AGENTS.md").write_text("Synthetic.\n")
+        call("git", "-C", folder, "add", "-A")
+        call("git", "-C", folder, "-c", "user.name=T", "-c", "user.email=t.invalid", "commit", "--quiet", "-m", "first")
+
+    def setup(self):
+        return dict(runtime="claude", harness="claude-code", model="claude-opus-5-6")
 
     def answer(self, path, body, token):
         if path == "runners/assignments":
@@ -112,25 +189,26 @@ def lines(bench, name):
 def users(suite):
     """Bots share the image's user, and a Tico-model turn has its own, works in the checkout and gives it back."""
     with image(suite) as bench:
-        for name in ("plain", "after"):
+        for name in ("plain", "pi", "after"):
             bench.script(name, WHO + WORK.replace("WORD", name))
         bench.script("own", WHO + WORK.replace("WORD", "own") + 'set -- "$TICOAI_GATEWAY_URL" "$TICOAI_GATEWAY_KEY"\n' + CALL + "env\n")
         bench.start()
-        for name, config in (("plain", {}), ("own", TICO), ("after", {})):
+        for name, config in (("plain", {}), ("own", TICO), ("pi", PI), ("after", {})):
             done = bench.ended(bench.send(name, **config))
             assert done["outcome"] == "completed", done
             said, reached = lines(bench, name)
             assert not reached, f"{name} {reached}"
             assert said["gid"] == str(GROUP) and int(said["caps"], 16) == 0 and said["commit"] == "0", said
             if config:
-                assert FIRST <= int(said["uid"]) <= LAST and said["home"] != HOME and said["http"] == "200", said
+                assert FIRST <= int(said["uid"]) <= LAST and said["home"] != HOME, said
+                assert name != "own" or said["http"] == "200", said
                 assert GATEWAY_KEY not in journal(bench, name)["out"]
             else:
                 assert said["uid"] == str(SHARED) and said["home"] == HOME, said
             assert bench.owners("demo") == {str(SHARED)}, f"after {name} the checkout belongs to {bench.owners('demo')}"
         assert bench.models == [GATEWAY_KEY]
         log = root_call("git", "-c", "safe.directory=*", "-C", bench.volume / "workspace/bot-demo", "log", "--format=%s").stdout.split()
-        assert log[:3] == ["after", "own", "plain"], log
+        assert log[:4] == ["after", "pi", "own", "plain"], log
         for word in ("could not be looked over", "could not mark"):
             assert word not in bench.said(), word
         bench.halt()
@@ -155,6 +233,123 @@ def key(suite):
         (bench.root / "notes/release").write_text("0")
         assert bench.ended(asking)["outcome"] == "completed"
         bench.halt()
+
+
+def pi_key(suite):
+    """No other agent reads the key that Pi has in its settings, on whichever model."""
+    with image(suite) as bench:
+        bench.script("hold", "echo $$ > @/notes/pi; chmod 644 @/notes/pi\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
+        for name in ("claude", "pi"):
+            bench.script(f"steal-{name}", "read -r pid < @/notes/pi; tr '\\0' '\\n' < /proc/$pid/environ 2>/dev/null | grep ^OPENROUTER_API_KEY\n"
+                         "kill -0 $pid 2>/dev/null && echo signal\ntrue\n")
+        bench.start()
+        holding = bench.send("hold", **PI)
+        note = bench.root / "notes/pi"
+        bench.wait(lambda: (note.exists() and note.read_text().strip()) or holding in bench.completions, 120, "Pi")
+        pid = int(note.read_text())
+        assert MODEL_KEY in root_call("cat", f"/proc/{pid}/environ").stdout, "Pi has no key, so this proves nothing"
+        for name, config in (("claude", {}), ("pi", PI)):
+            assert bench.ended(bench.send(f"steal-{name}", bot="other", **config))["outcome"] == "completed"
+            row = journal(bench, f"steal-{name}")
+            assert row["code"] == 0, row
+            holds(not row["out"], f"another agent on {name} reaches Pi: {[line.split('=')[0] for line in row['out'].splitlines()]}")
+        (bench.root / "notes/release").write_text("0")
+        assert bench.ended(holding)["outcome"] == "completed"
+        bench.halt()
+
+
+def checkouts(suite):
+    """A turn with a user of its own reaches no checkout but its bot's, also none that was made since the start."""
+    space = f"{HOME}/workspace"
+    trees = [f"{space}/bot-other", f"{space}/tasks/t-9/one", f"{space}/sessions/bot-other/t-1"]
+    with image(suite) as bench:
+        for name in ("before", "again"):
+            bench.script(name, WORK.replace("WORD", name))
+        bench.script("tree", "set -e; pwd; cat AGENTS.md; echo tree > tree.txt\n")
+        for name in ("tico", "pi"):
+            bench.script(name, WORK.replace("WORD", name) + f"set +e; set -- {' '.join(trees)}\n" + REACH)
+        # A task's worktree starts from what the bot's folder follows.
+        other = bench.volume / "workspace/bot-other"
+        for words in (("remote", "add", "origin", "."), ("fetch", "--quiet"), ("branch", "--quiet", "--set-upstream-to=origin/main")):
+            root_call("git", "-c", "safe.directory=*", "-C", other, *words)
+        root_call("chown", "-R", f"{RUNNER}:{GROUP}", other)
+        bench.start()
+        assert bench.ended(bench.send("before", bot="other"))["outcome"] == "completed"
+        assert lines(bench, "before")[0]["commit"] == "0"
+        done = bench.ended(bench.send("tree", bot="other", extra=dict(lane="task:t-1", task=dict(id="t-1"))))
+        assert done["outcome"] == "completed", done
+        assert journal(bench, "tree")["out"].split()[0] == trees[2], journal(bench, "tree")
+        for name, config in (("tico", TICO), ("pi", PI)):
+            done = bench.ended(bench.send(name, **config))
+            assert done["outcome"] == "completed", done
+            said, reached = lines(bench, name)
+            holds(not reached, f"a turn of another agent on {name} {reached}")
+            assert said["commit"] == "0", said
+        # The checkout still works for its own agent, and nothing in it is new.
+        assert bench.ended(bench.send("again", bot="other"))["outcome"] == "completed"
+        assert lines(bench, "again")[0]["commit"] == "0"
+        log = root_call("git", "-c", "safe.directory=*", "-C", other, "log", "--format=%s").stdout.split()
+        assert log[:2] == ["again", "before"], log
+        assert bench.owners("other") == {str(SHARED)}
+        bench.halt()
+
+
+def personal(suite):
+    """A person's chat on Pi has a copy of the agent's folder, and nothing but the copy."""
+    with image(suite) as bench:
+        bench.script("chat", f"id -u; pwd; cat AGENTS.md; echo mine > mine.txt\nset -- {HOME}/workspace/bot-demo\n" + REACH)
+        bench.start()
+        done = bench.ended(bench.send("chat", extra=dict(personal=True), **PI))
+        assert done["outcome"] == "completed", done
+        row = journal(bench, "chat")
+        user, place, *rest = row["out"].splitlines()
+        assert FIRST <= int(user) <= LAST and not place.startswith(f"{HOME}/workspace") and rest == ["Synthetic."], row
+        bench.halt()
+
+
+def desk_room(bench, crowd):
+    """How long another agent of the same user waits for its token while one agent crowds the Git desk."""
+    bench.script("crowd", crowd)
+    bench.script("ask", ASK)
+    bench.start()
+    crowding = bench.send("crowd")
+    bench.wait(lambda: (bench.root / "notes/release.crowd").exists() or crowding in bench.completions, 120, "the crowd")
+    time.sleep(4)
+    done = bench.ended(bench.send("ask", bot="other"), 300)
+    assert done["outcome"] == "completed", done
+    rows = [line.split() for line in journal(bench, "ask")["out"].splitlines()]
+    (bench.root / "notes/release").write_text("0")
+    assert bench.ended(crowding)["outcome"] == "completed"
+    holds(len(rows) == 5 and all(row[1:] == [git_token("other")] for row in rows), f"no token for the other agent: {rows}")
+    middle = statistics.median(int(row[0]) for row in rows)
+    holds(middle < 2000, f"the other agent waits {middle:.0f} ms for a token")
+    bench.halt()
+    return f"the other agent waits {middle:.0f} ms"
+
+
+def desk_crowd(suite):
+    """Connections that ask nothing leave the other agents of the same user their place."""
+    with image(suite) as bench:
+        (bench.root / "bin/crowd").write_text(CROWD)
+        return desk_room(bench, 'python3 @/bin/crowd "$TICO_CRED_SOCKET" @/notes/release\n')
+
+
+def desk_questions(suite):
+    """So do an agent's own questions while the hub is slow to answer it."""
+    with image(suite) as bench:
+        answer = bench.answer
+
+        def slow(path, body, token):
+            if path == "github/token" and body.get("bot") == "demo":
+                bench.guard.release()
+                time.sleep(12)
+                bench.guard.acquire()
+                return 503, {}
+            return answer(path, body, token)
+
+        bench.answer = slow
+        (bench.root / "bin/questions").write_text(QUESTIONS)
+        return desk_room(bench, "python3 @/bin/questions @/notes/release\n")
 
 
 def fallback(suite):
@@ -192,4 +387,8 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    Suite(sys.argv[1], None).run(users, key, fallback, killed)
+    attacks = [pi_key, checkouts, desk_crowd, desk_questions]
+    if "--unprotected" in sys.argv:
+        Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
+    else:
+        Suite(sys.argv[1], None).run(users, key, *attacks, personal, fallback, killed)

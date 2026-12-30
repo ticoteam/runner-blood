@@ -13,7 +13,9 @@
  * Tico's Docker image starts its runner as a user without root's number that
  * holds five of its privileges. There all bots share one user, their checkouts
  * and their home, as they did under the runner this one replaces. Only a turn
- * on Tico's own models has a user of its own, .tico-BOT, in the same group. */
+ * on Tico's own models or on Pi has a user of its own, .tico-BOT, in the same
+ * group. What keeps that one out of other checkouts is a group for each of
+ * them: only their owner and the turns that work there get in. */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
@@ -43,7 +45,7 @@
 #include <sys/wait.h>
 #endif
 
-enum { RUNNER = 0, NOBODY = 1, FIRST_BOT = 2, NAME = 128, NO_USER = 65534 };
+enum { RUNNER = 0, NOBODY = 1, FIRST_BOT = 2, NAME = 128, NO_USER = 65534, GROUPS = 32, FIRST_GROUP = 30000, LAST_GROUP = 59999 };
 
 int dev_users_become(uint32_t uid);
 int32_t dev_users_on(void);
@@ -51,10 +53,12 @@ uint32_t dev_users_acting(void);
 int dev_users_foreign(uint32_t owner);
 void dev_users_thread(void);
 int32_t dev_users_private(void);
-int dev_leave_root(uint32_t uid, uint32_t gid);
+uint32_t dev_users_group(void);
+int dev_leave_root(uint32_t uid, uint32_t gid, const gid_t *more, size_t count);
 
 #ifdef __linux__
-struct user { char name[NAME + 1]; uid_t uid; int kept; };
+struct user { char name[NAME + 1]; uid_t uid; int kept; size_t held; gid_t groups[GROUPS]; };
+struct root { gid_t gid; char *path; };
 static struct {
     int on, guest, state, folders, homes, acting, book;
     off_t written;
@@ -64,6 +68,9 @@ static struct {
     char root[PATH_MAX], projects[PATH_MAX], problem[PATH_MAX + 256];
     struct user *list;
     size_t count;
+    struct root *roots;
+    size_t gated;
+    gid_t newest;
 } users = {.state = -1, .folders = -1, .homes = -1, .book = -1};
 
 #define PROBLEM(...) (snprintf(users.problem, sizeof users.problem, __VA_ARGS__), 0)
@@ -83,6 +90,12 @@ static int privileges(uint32_t set) {
     return !syscall(SYS_capset, &header, data);
 }
 static const uint32_t FILES = 1u << CAP_CHOWN | 1u << CAP_DAC_OVERRIDE;
+/* What a runner that is root holds over files besides. */
+static const uint32_t MORE_FILES = 1u << CAP_DAC_READ_SEARCH | 1u << CAP_FOWNER | 1u << CAP_FSETID | 1u << CAP_LINUX_IMMUTABLE | 1u << CAP_MKNOD;
+
+/* Of this thread alone, as the file identity is. The library's own call would
+ * change every thread. */
+static int in_groups(const gid_t *groups, size_t count) { return !syscall(SYS_setgroups, count, groups); }
 
 /* The user whose rights hold now: 0 for the runner. */
 uint32_t dev_users_acting(void) {
@@ -103,7 +116,7 @@ int32_t dev_users_private(void) { return users.acting >= FIRST_BOT && users.list
 /* A new thread copies the identity of the moment it was made in. */
 void dev_users_thread(void) {
     if (!users.on) return;
-    if (users.shared && !privileges(users.full)) abort();
+    if (users.shared && (!privileges(users.full) || !in_groups(NULL, 0))) abort();
     setfsuid(users.me);
     setfsgid(group_of(users.me));
 }
@@ -118,7 +131,7 @@ static int plain_name(const char *name) {
 
 static void act_as(int who) {
     if (who == users.acting) return;
-    if (users.shared && !privileges(users.full)) abort();
+    if (users.shared && (!privileges(users.full) || !in_groups(NULL, 0))) abort();
     setfsuid(users.me);
     setfsgid(group_of(users.me));
     uid_t uid = users.me;
@@ -141,7 +154,8 @@ static void act_as(int who) {
     gid_t gid = who == NOBODY ? NO_USER : group_of(uid);
     setfsgid(gid);
     setfsuid(uid);
-    if (users.shared && who != RUNNER) ok = privileges(users.full & ~FILES) && ok;
+    if (users.shared && who >= FIRST_BOT) ok = in_groups(users.list[who - FIRST_BOT].groups, users.list[who - FIRST_BOT].held) && ok;
+    if (users.shared && who != RUNNER) ok = privileges(users.full & ~(FILES | MORE_FILES)) && ok;
     /* Going on with the wrong rights is the one thing that may not happen. */
     if (!ok || (uid_t)setfsuid((uid_t)-1) != uid || (gid_t)setfsgid((gid_t)-1) != gid) abort();
     users.acting = who;
@@ -160,6 +174,7 @@ static int add(const char *name, uid_t uid) {
     users.list = list;
     snprintf(list[users.count].name, sizeof list->name, "%s", name);
     list[users.count].kept = 0;
+    list[users.count].held = 0;
     list[users.count++].uid = uid;
     if (uid != users.shared && uid > users.highest) users.highest = uid;
     return 1;
@@ -322,22 +337,68 @@ uint64_t dev_users_place(int32_t which, char *out, size_t cap) {
     return n > 0 && (size_t)n < sizeof path ? put(out, cap, path) : 0;
 }
 
+/* The groups of the checkouts that the user of now may enter, "30001,30002".
+ * They hold until others are named for this user. */
+void dev_users_enter(const char *list, size_t n) {
+    char text[GROUPS * 12], *rest = text, *word;
+    if (!users.shared || !dev_users_private() || n >= sizeof text) return;
+    memcpy(text, list, n);
+    text[n] = 0;
+    struct user *user = &users.list[users.acting - FIRST_BOT];
+    user->held = 0;
+    while ((word = strsep(&rest, ",")) && user->held < GROUPS) {
+        unsigned long number = strtoul(word, NULL, 10);
+        if (number >= FIRST_GROUP && number <= LAST_GROUP) user->groups[user->held++] = (gid_t)number;
+    }
+    if (!in_groups(user->groups, user->held)) abort();
+}
+
+/* All groups of a command for the user of now, its own first. "0" where each
+ * user has a group with its number. */
+uint64_t dev_users_groups(char *out, size_t cap) {
+    char text[(GROUPS + 1) * 12];
+    size_t used = (size_t)snprintf(text, sizeof text, "%u", dev_users_group());
+    if (users.shared && users.acting >= FIRST_BOT) {
+        const struct user *user = &users.list[users.acting - FIRST_BOT];
+        for (size_t i = 0; i < user->held; ++i) used += (size_t)snprintf(text + used, sizeof text - used, ",%u", user->groups[i]);
+    }
+    return put(out, cap, text);
+}
+
+/* What a command of this program was told to have besides its own. */
+static struct { size_t count; gid_t list[GROUPS]; } told;
+
 /* Leaves root for good, in a child that is about to start a command. The end
  * of the runner still ends it, which a change of user would undo. */
 int dev_users_become(uint32_t uid) {
     pid_t parent = getppid();
+    const gid_t *more = told.list;
+    size_t count = told.count;
+    if (users.acting >= FIRST_BOT && users.list[users.acting - FIRST_BOT].uid == uid) {
+        more = users.list[users.acting - FIRST_BOT].groups;
+        count = users.list[users.acting - FIRST_BOT].held;
+    }
     /* What bots that share their checkouts write stays the group's to change. */
     if (users.shared) umask(002);
-    return dev_leave_root(uid, group_of(uid)) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
+    return dev_leave_root(uid, group_of(uid), more, count) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
         !prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == parent;
 }
 
 /* Replaces this process with a program that runs as this user for good. The
- * words end with a zero byte each, and a group that is named is the one bots
- * share. Returns only when it cannot. */
-int32_t dev_users_exec(uint64_t who, const char *words, size_t n) {
-    uint64_t uid = who & UINT32_MAX;
-    char *argv[256], *copy;
+ * words end with a zero byte each. The first of the groups is the one bots
+ * share, or 0. Returns only when it cannot. */
+int32_t dev_users_exec(uint64_t uid, const char *groups, size_t gn, const char *words, size_t n) {
+    char *argv[256], *copy, list[(GROUPS + 1) * 12], *rest = list, *word;
+    if (!gn || gn >= sizeof list) return 0;
+    memcpy(list, groups, gn);
+    list[gn] = 0;
+    unsigned long shared = strtoul(strsep(&rest, ","), NULL, 10);
+    if (shared > INT32_MAX) return 0;
+    while ((word = strsep(&rest, ",")) && told.count < GROUPS) {
+        unsigned long number = strtoul(word, NULL, 10);
+        if (number < FIRST_GROUP || number > LAST_GROUP) return 0;
+        told.list[told.count++] = (gid_t)number;
+    }
     size_t count = 0;
     if (uid < 1000 || uid > INT32_MAX || uid == NO_USER || !n || words[n - 1] || *words != '/' || !(copy = malloc(n))) return 0;
     memcpy(copy, words, n);
@@ -346,7 +407,7 @@ int32_t dev_users_exec(uint64_t who, const char *words, size_t n) {
         argv[count++] = copy + at;
     }
     argv[count] = NULL;
-    if (who >> 32) { users.shared = (uid_t)uid; users.group = (gid_t)(who >> 32); }
+    if (shared) { users.shared = (uid_t)uid; users.group = (gid_t)shared; }
     if (!dev_users_become((uint32_t)uid)) return 0;
     execv(argv[0], argv);
     return 0;
@@ -382,7 +443,7 @@ int32_t dev_users_end(void) {
     for (int i = 0; i < 200; ++i) {
         if (!others_left(uid)) return 1;
         pid_t pid = fork();
-        if (!pid) _exit(dev_leave_root(uid, group_of(uid)) && !kill(-1, SIGKILL) ? 0 : 1);
+        if (!pid) _exit(dev_leave_root(uid, group_of(uid), NULL, 0) && !kill(-1, SIGKILL) ? 0 : 1);
         while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         usleep(20000);
     }
@@ -396,12 +457,21 @@ uint32_t dev_users_group(void) { return users.shared ? users.group : 0; }
 /* Lets the group use what one user has in a tree, and may give that to another
  * user. An entry that is swapped meanwhile is looked at again by its
  * descriptor, and only what this user has is ever changed. */
+static int checkout_at(int parent, const char *name) {
+    char git[PATH_MAX + 8];
+    struct stat info;
+    snprintf(git, sizeof git, "%s/.git", name);
+    return !fstatat(parent, git, &info, AT_SYMLINK_NOFOLLOW);
+}
+
 static void tend(int parent, const char *name, uid_t from, uid_t to, gid_t group, dev_t device, unsigned depth) {
     struct stat info;
     int entry = openat(parent, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (entry < 0 || fstat(entry, &info) || info.st_dev != device || depth > 128) { if (entry >= 0) close(entry); return; }
     int folder = S_ISDIR(info.st_mode);
     mode_t mode = info.st_mode & 0777, open_to = mode | 0060 | (mode & 0111 || folder ? 0010 : 0);
+    /* A checkout is opened only together with a group of its own, in gate. */
+    if (!depth && folder && checkout_at(parent, name)) open_to = info.st_gid >= FIRST_GROUP && info.st_gid <= LAST_GROUP ? 0770 : 0700;
     if (info.st_uid == from) {
         if ((folder || S_ISREG(info.st_mode)) && mode != open_to) {
             struct stat again;
@@ -435,10 +505,125 @@ int32_t dev_users_hand(const char *path, size_t n, uint64_t from, uint64_t to, u
     return 1;
 }
 
+/* ---- A group for each checkout ---- */
+
+/* Changes a mode as the one user that may. */
+static int mode_as(int fd, uid_t owner, mode_t mode) {
+    uid_t before = (uid_t)setfsuid(owner);
+    int ok = !fchmod(fd, mode);
+    setfsuid(before);
+    return ok;
+}
+
+/* Where checkouts lie, only the owner of one may rename it or take it away. */
+static void seal(int dir) {
+    struct stat info;
+    if (!fstat(dir, &info) && (info.st_mode & 0020) && !(info.st_mode & S_ISVTX) && (info.st_uid == users.me || info.st_uid == users.shared))
+        (void)!mode_as(dir, info.st_uid, (info.st_mode & 07777) | S_ISVTX);
+}
+
+static int group_free(gid_t gid) {
+    for (size_t i = 0; i < users.gated; ++i) if (users.roots[i].gid == gid) return 0;
+    return 1;
+}
+
+/* The group of this checkout. One it already has stays, also over a new start
+ * of the runner, unless another checkout has it. With `keep` it gets no new one. */
+static gid_t root_group(const char *path, gid_t now, int keep) {
+    for (size_t i = 0; i < users.gated; ++i) if (!strcmp(users.roots[i].path, path)) return users.roots[i].gid;
+    gid_t gid = now >= FIRST_GROUP && now <= LAST_GROUP && group_free(now) ? now : 0;
+    if (!gid && keep) return 0;
+    if (!gid) {
+        if (users.newest < FIRST_GROUP) users.newest = FIRST_GROUP - 1;
+        do ++users.newest; while (users.newest <= LAST_GROUP && getgrgid(users.newest));
+        if (users.newest > LAST_GROUP) return 0;
+        gid = users.newest;
+    }
+    struct root *roots = realloc(users.roots, (users.gated + 1) * sizeof *roots);
+    char *copy = strdup(path);
+    if (roots) users.roots = roots;
+    if (!roots || !copy) { free(copy); return 0; }
+    users.roots[users.gated++] = (struct root){gid, copy};
+    if (gid > users.newest) users.newest = gid;
+    return gid;
+}
+
+/* Gives the checkout at this path below the projects folder a group of its own
+ * and shuts everyone else out. No link is followed on the way. 0 for what is
+ * no checkout of the bots' user. */
+static gid_t gate(const char *path, int keep) {
+    char rest[PATH_MAX], *at = rest, *part;
+    struct stat info, git;
+    size_t n = strlen(users.projects);
+    if (strncmp(path, users.projects, n) || path[n] != '/' || strlen(path) >= sizeof rest) return 0;
+    snprintf(rest, sizeof rest, "%s", path + n + 1);
+    int dir = open(users.projects, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    while (dir >= 0 && (part = strsep(&at, "/"))) {
+        int next = -1;
+        seal(dir);
+        if (*part && strcmp(part, ".") && strcmp(part, "..")) next = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dir);
+        dir = next;
+    }
+    if (dir < 0) return 0;
+    gid_t gid = 0;
+    if (!fstat(dir, &info) && info.st_uid == users.shared && !fstatat(dir, ".git", &git, AT_SYMLINK_NOFOLLOW)) gid = root_group(path, info.st_gid, keep);
+    if (gid && ((info.st_gid != gid && fchown(dir, (uid_t)-1, gid)) || ((info.st_mode & 0777) != 0770 && !mode_as(dir, info.st_uid, (info.st_mode & 07000) | 0770)))) gid = 0;
+    close(dir);
+    return gid;
+}
+
+uint32_t dev_users_gate(const char *path, size_t n) {
+    char name[PATH_MAX];
+    if (users.on != 2 || users.guest || !n || n >= sizeof name || memchr(path, 0, n)) return 0;
+    size_t used = 0;
+    for (size_t i = 0; i < n; ++i) if (path[i] != '/' || !used || name[used - 1] != '/') name[used++] = path[i];
+    while (used > 1 && name[used - 1] == '/') --used;
+    name[used] = 0;
+    int before = users.acting;
+    act_as(RUNNER);
+    gid_t gid = gate(name, 0);
+    act_as(before);
+    return gid;
+}
+
+/* Every checkout there is, so that one no turn has worked in yet is shut too. */
+static void gate_below(const char *path, int levels, int keep) {
+    char name[PATH_MAX];
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (strcmp(path, users.projects) ? O_NOFOLLOW : 0));
+    if (fd < 0) return;
+    seal(fd);
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return; }
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        int size = snprintf(name, sizeof name, "%s/%s", path, entry->d_name);
+        if (size < 0 || (size_t)size >= sizeof name) continue;
+        if (levels) gate_below(name, levels - 1, keep); else gate(name, keep);
+    }
+    closedir(dir);
+}
+
+static void gate_all(void) {
+    char name[PATH_MAX + 16];
+    /* First what has a group already, so that no other checkout gets it. */
+    for (int keep = 1; keep >= 0; --keep) {
+        gate_below(users.projects, 0, keep);
+        snprintf(name, sizeof name, "%s/sessions", users.projects);
+        gate_below(name, 1, keep);
+        snprintf(name, sizeof name, "%s/tasks", users.projects);
+        gate_below(name, 1, keep);
+    }
+    snprintf(name, sizeof name, "%s/repos", users.projects);
+    int repos = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (repos >= 0) { seal(repos); close(repos); }
+}
+
 /* ---- The start ---- */
 
 /* "USER:GROUP:RANGE" is Tico's image. The runner is then no root, and has
- * what it needs to act for others. */
+ * what it needs to act for others. A runner that is root may ask for the same. */
 static size_t read_shared(const char *text, size_t n) {
     char copy[64];
     unsigned int uid, gid;
@@ -450,8 +635,8 @@ static size_t read_shared(const char *text, size_t n) {
     if (n >= sizeof copy) return 0;
     memcpy(copy, text, n);
     copy[n] = 0;
-    if (sscanf(copy, "%u:%u:%n", &uid, &gid, &used) != 2 || !used || uid < 1000 || gid < 1000 || uid > INT32_MAX || gid > INT32_MAX ||
-        !geteuid() || uid == geteuid() || gid != getegid() || syscall(SYS_capget, &header, data) || (data[0].effective & need) != need) return 0;
+    if (sscanf(copy, "%u:%u:%n", &uid, &gid, &used) != 2 || !used || uid < 1000 || !gid || uid > INT32_MAX || gid > INT32_MAX ||
+        uid == NO_USER || gid == NO_USER || uid == geteuid() || (geteuid() && (gid < 1000 || gid != getegid())) || syscall(SYS_capget, &header, data) || (data[0].effective & need) != need) return 0;
     users.full = data[0].effective;
     users.shared = uid;
     users.group = gid;
@@ -587,8 +772,15 @@ static int open_projects(void) {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return PROBLEM("the projects folder %s cannot be opened", path);
     if (users.shared) {
+        /* The image's own start made this folder the group's. Root's is made so here. */
+        if (!users.guest && !users.me && !fstat(fd, &info) && !info.st_uid &&
+            (fchown(fd, (uid_t)-1, users.group) || fchmod(fd, (info.st_mode & 0777) | S_ISVTX | 0070) || (fchmodat(fd, "secrets", 0700, 0) && errno != ENOENT))) {
+            close(fd);
+            return PROBLEM("the projects folder %s cannot be shared with the bots' user", path);
+        }
         if (!users.guest) take_over(fd);
         close(fd);
+        if (!users.guest) gate_all();
         return 1;
     }
     if (fstat(fd, &info) || info.st_uid || (info.st_mode & 022)) {
@@ -677,7 +869,7 @@ int32_t dev_users_start(const char *range, size_t rn, const char *projects, size
     size_t lead = read_shared(range, rn);
     users.me = geteuid();
     if (!lead && memchr(range, ':', rn))
-        return PROBLEM("TICO_RUNNER_BOT_UID needs a runner in that user's group with CHOWN, DAC_OVERRIDE, KILL, SETGID and SETUID, as Tico's Docker image starts it");
+        return PROBLEM("TICO_RUNNER_BOT_UID must be a user from 1000 on, for a runner that is root or is in that user's group with CHOWN, DAC_OVERRIDE, KILL, SETGID and SETUID, as Tico's Docker image starts it");
     if (!read_range(range + lead, rn - lead))
         return PROBLEM("TICO_RUNNER_BOT_UIDS must be a range of free user numbers from 1000 on, such as 20000-20999");
     if (!users.shared && (getuid() || geteuid())) return PROBLEM("TICO_RUNNER_BOT_UIDS needs a runner that is root");
@@ -723,7 +915,13 @@ uint32_t dev_users_acting(void) { return 0; }
 int dev_users_foreign(uint32_t owner) { (void)owner; return 0; }
 void dev_users_thread(void) {}
 int dev_users_become(uint32_t uid) { (void)uid; return 0; }
-int32_t dev_users_exec(uint64_t uid, const char *words, size_t n) { (void)uid; (void)words; (void)n; return 0; }
+int32_t dev_users_exec(uint64_t uid, const char *groups, size_t gn, const char *words, size_t n) {
+    (void)uid; (void)groups; (void)gn; (void)words; (void)n;
+    return 0;
+}
+void dev_users_enter(const char *list, size_t n) { (void)list; (void)n; }
+uint32_t dev_users_gate(const char *path, size_t n) { (void)path; (void)n; return 0; }
+uint64_t dev_users_groups(char *out, size_t cap) { if (cap) *out = '0'; return cap ? 1 : 0; }
 int32_t dev_act(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 void dev_act_back(int32_t before) { (void)before; }
 int32_t dev_act_now(void) { return 0; }

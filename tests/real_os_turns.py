@@ -184,19 +184,13 @@ true
 
 
 def bot_user(suite):
-    """A root runner told to use a bot user runs its turns as that user, or refuses to run any."""
+    """A root runner told to use a bot user runs its turns as that user."""
     with suite.bench() as bench:
         root_call("chown", "-R", "0:0", bench.config.parent)
         (bench.root / "journal").chmod(0o777)
         (bench.root / "pids").chmod(0o777)
         extra = dict(TICO_RUNNER_BOT_UID="10100", TICO_RUNNER_BOT_GID="10100")
         bench.start(prefix=["/usr/bin/sudo", "-n"], **extra)
-        if not suite.rust:
-            code = bench.process.wait(30)
-            bench.process = None
-            assert code == 1 and "TICO_RUNNER_BOT_UID needs a runner in that user" in bench.said(), (code, bench.said())
-            assert not bench.beats, "a refused runner still spoke to the hub"
-            return
         bench.beat()
         pid = int(call("pgrep", "-o", "-f", f"^{bench.runner} --config {bench.config}").stdout.split()[0])
         bench.script("look", LOOK.format(config=bench.config, folder=bench.config.parent, pid=pid))

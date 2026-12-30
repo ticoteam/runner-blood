@@ -157,6 +157,16 @@ priv fn mark_checkout(full: str) needs { Local, std.sys.Fs } fails { Kept } {
 
 // Every checkout a turn may have written in, besides its own folder: those the
 // hub gave it, and those it made.
+// The turn's own user may not look into a checkout of its bot yet.
+priv fn tree_there(bot: str, full: str) -> bool needs { Local, std.sys.Fs } {
+    if is_present("$full/.git") { return true }
+    if Local.users_on() != 2 { return false }
+    let was = Local.act(bot)
+    let there = is_present("$full/.git")
+    Local.act_back(was)
+    there
+}
+
 priv fn turn_checkouts(t: Turn) -> Vec<str> needs { Local, std.sys.Fs } {
     let found: Vec<str> = []
     let projects = empty_or(t.real.projects, t.real.root)
@@ -164,13 +174,13 @@ priv fn turn_checkouts(t: Turn) -> Vec<str> needs { Local, std.sys.Fs } {
         let path = string(row, "path")
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { continue }
         let full = "$projects/$path"
-        if !found.contains(full) && is_present("$full/.git") { found.push(full) }
+        if !found.contains(full) && tree_there(t.bot, full) { found.push(full) }
     }
     let entries = std.sys.Fs.list(TURN_NOTES) catch { std.sys.IoError { .. } => return found }
     for entry in entries {
         if !entry.name.starts_with("made-${t.id}-") { continue }
         let full = (bot_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
-        if full.starts_with("/") && !found.contains(full) && is_present("$full/.git") { found.push(full) }
+        if full.starts_with("/") && !found.contains(full) && tree_there(t.bot, full) { found.push(full) }
     }
     found
 }
