@@ -24,6 +24,13 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | `repositories.py` |
 | A person's own chat without the owner's Git access | Such a chat could push as the computer's owner | Every such chat | unit test in `credential_desk.blood` |
 
+These two are on `ai-commands`.
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`, unit tests in `harness_update.blood` and `harness_work.blood` |
+| Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | `real_tools.py`, unit tests in `claude_offers.blood` |
+
 ## Needed, on another branch
 
 | What is missing at `810cb9b` | Branch |
@@ -40,14 +47,12 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
-| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | L | `harness_tools.rs:1367-2595`; `harness_live.blood:79` works on fixtures only |
 | The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | M | `fallback.rs:94,571`; `harness_live.blood:346,561` |
 | `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, has no access | Common | M | `gitcred.rs:528`; `gitcred.blood`, `git_environment` |
 | API keys set on the company, computer or environment for other providers than Codex | A provider that is paid by key shows as signed out | Some companies | M | `launch.rs:138`, `signin.rs:478`; `real_env.blood:7`, `real_signin.blood:89` |
 | Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
 | Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | M | `accounts.rs:75,418`; `checkup.blood`, `check_reply` |
 | "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | M | `subscription_refresh.rs:141-311`; `account_bridge.blood:180` |
-| Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
 | `upload` and `copy` in the live browser | Those two actions are refused | Occasional | M | `host.rs:573,608`; `browser_bridge.blood` |
 | Tools, mail request and warnings from `bot.yaml` | Declared tools are ignored, and Health does not say that a configuration differs | Occasional | M | `perbot.rs:28`, `readiness.rs:1108`; `real_mcp.blood:93` |
 | A person's own Codex tool servers stay out of a bot's turn | A bot gets tools that nobody gave it, and starts more slowly | Computers with a personal Codex | S-M | `hosts/codex.rs:225`; `codex.blood:71` |

@@ -215,7 +215,7 @@ priv fn last_words(text: str) -> str {
     std.text.join(kept, " | ")
 }
 
-priv fn work_run(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { std.sys.Process } {
+priv fn copy_child(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { std.sys.Process } {
     let parts = exe.split("/")
     let name = parts[parts.len()-1].clone()
     let c = std.sys.command(exe)
@@ -249,7 +249,7 @@ priv fn copy_answer(id: str, program: str, vars: Map<str, str>, scratch: str) ->
     drop_tree(place)
     if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return "" }
     own.insert("TMPDIR", place)
-    let said = work_run(program, runner.catalog.version_arguments(id), own, place, 60)
+    let said = copy_child(program, runner.catalog.version_arguments(id), own, place, 60)
     drop_tree(place)
     if said.why.is_empty() { runner.catalog.release_text(said.out) } else { "" }
 }
@@ -318,7 +318,7 @@ priv fn newest_release(install: std.json.Value, vars: Map<str, str>, scratch: st
         let npm = work_program("npm", vars)
         if npm.is_empty() { return WorkSaid { why: NO_NPM.clone() } }
         let words: Vec<str> = ["view", string(install, "package"), "version"]
-        let said = work_run(npm, words, npm_vars(vars), scratch, 60)
+        let said = copy_child(npm, words, npm_vars(vars), scratch, 60)
         if said.why.is_empty() { said.out = runner.catalog.release_text(said.out) }
         return said
     }
@@ -347,7 +347,7 @@ priv fn fill_copy(install: std.json.Value, copy: str, version: str, vars: Map<st
         let pack = string(install, "package")
         let wanted = if version.is_empty() { "latest" } else { version.clone() }
         let words: Vec<str> = ["install", "--prefix", copy.clone(), "--no-audit", "--no-fund", "--loglevel=error", "$pack@$wanted"]
-        return work_run(npm, words, npm_vars(vars), copy, 900).why
+        return copy_child(npm, words, npm_vars(vars), copy, 900).why
     }
     if !version.is_empty() { return "this harness's installer only installs the newest release, so it cannot be moved to $version" }
     for tool in rows(field(install, "requires")) {
@@ -363,7 +363,7 @@ priv fn fill_copy(install: std.json.Value, copy: str, version: str, vars: Map<st
     own.insert("NO_COLOR", "1")
     own.insert(string(install, "prefix_env"), copy.clone())
     let words: Vec<str> = [script.clone()]
-    let said = work_run("/bin/sh", words, own, copy, 900)
+    let said = copy_child("/bin/sh", words, own, copy, 900)
     discard(script)
     said.why
 }
@@ -384,7 +384,7 @@ priv fn stage_copy(ask: std.json.Value, vars: Map<str, str>, scratch: str) -> st
         if !newest.why.is_empty() { return work_error(newest.why) }
         let words: Vec<str> = ["view", string(install, "package"), "versions", "--json"]
         let npm = work_program("npm", vars)
-        let listed = if string(install, "method") == "npm" && !npm.is_empty() { work_run(npm, words, npm_vars(vars), scratch, 60).out } else { "" }
+        let listed = if string(install, "method") == "npm" && !npm.is_empty() { copy_child(npm, words, npm_vars(vars), scratch, 60).out } else { "" }
         let (pick, why) = runner.commands.harness_pick(id, broken, newest.out, json(listed.trim()))
         if !why.is_empty() {
             if pick.is_empty() { return work_error("$why and no earlier release can be taken") }
