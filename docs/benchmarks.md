@@ -182,6 +182,16 @@ For the third step the details also have how long the hub took to answer a reque
 work, how long the runner took until its next one (without the line), how many it had
 open at once and how many got nothing.
 
+**Twenty at once is limited by Tico's server.** In the rush and the pings it has two
+processors, and shares them with the road, the scripted model and the people. It is one
+Python process, so it can hardly use more than one of them. With 20 pings to kept agents
+its own use was 2.9 to 3.7 s of processor time in about three seconds: 1.00 to 1.07 of
+the two processors, for every build. Its answer to a request for work then took 76 to
+106 ms, and 26 to 29 ms with one agent. So the step "turn given out" there says more
+about the server than about the runner. The table has the server's own use beside each
+burst, in processors. The share that is busy, further down, is of both processors and
+has the road, the model and the people in it.
+
 The steps are averages, because medians do not add up. The page names the step in which a
 build falls most behind the quickest one.
 
@@ -196,6 +206,9 @@ once and in order, no request about a turn refused.
 A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52709024096) of the
 rush and the pings, on one machine with every build, passed all checks. Of 40 agents
 asked again, 9 or 10 still had their Codex, in every build. Its times are not results.
+A [later one](https://github.com/ticoteam/runner-blood/actions/runs/52737052434) had
+every part of the benchmark once, with the versions that `ci/bench.json` names. It passed
+all checks too, and the numbers of the server above are from it.
 
 ## The rush
 
