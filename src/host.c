@@ -2621,6 +2621,12 @@ static size_t process_line(const struct process *p, char *out, size_t cap) {
 
 int64_t dev_child_pid(struct child *c) { return c ? c->pid : 0; }
 
+/* Stop this child where it is, or let it go on. It is ours and not reaped, so
+ * the number is still its own. */
+void dev_freeze(struct child *c, int32_t on) {
+    if (c && c->pid > 1) (void)kill(c->pid, on ? SIGSTOP : SIGCONT);
+}
+
 /* One process, or nothing when it has ended. */
 int64_t dev_process(int64_t pid, uint8_t *out, size_t cap) {
     struct process p;

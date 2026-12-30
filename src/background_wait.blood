@@ -167,10 +167,15 @@ priv fn left_save(work: LeftWork) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.write_durable(LEFT_FILE, std.json.encode(records), .Stable)) is .Ok(_)
 }
 
-// What this child runs, found while it is about to be killed. None when that
-// cannot be told.
+// What this child runs, found just before it is killed. The child stands still
+// from here on: it would reap a command that ends meanwhile, and the exit code
+// would go with it. One it cannot reap comes to this runner when it dies. None
+// when the table cannot be read, and then the child goes on.
 priv fn last_family(child: std.ffi.MutPtr<u8>) -> Option<Vec<ProcessRow>> needs { Local } {
-    process_family(Local.child_pid(child))
+    Local.freeze(child, 1)
+    let rows = process_family(Local.child_pid(child))
+    if rows.is_none() { Local.freeze(child, 0) }
+    rows
 }
 
 // End the turn and leave its commands. Claude is killed at once, because it
