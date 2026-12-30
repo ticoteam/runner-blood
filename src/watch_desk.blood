@@ -1,0 +1,396 @@
+// A bot's `watchers`: programs in its repository that look at something on a
+// schedule, without a model. The loop reads what each bot declares and starts
+// what is due. The run itself is a process of its own. See watch_run.
+namespace runner
+
+priv const WATCH_SCAN: u64 = 30000
+priv const WATCH_PARALLEL: u64 = 3
+// What a run may take besides its program: 1Password, and a hub that is slow.
+priv const WATCH_EXTRA: u64 = 420000
+// YAML is read by Tico's own Python, as the hub reads the same file.
+priv const WATCH_YAML: str = "import json,sys,yaml;d=yaml.safe_load(open(sys.argv[1],encoding='utf-8'));print(json.dumps({'watchers':d.get('watchers') if isinstance(d,dict) else None},default=str))"
+
+priv struct WatchSpec {
+    name: str = ""
+    argv: Vec<str> = []
+    // Both in seconds.
+    every: u64 = 0
+    limit: u64 = 0
+}
+
+priv struct WatchBot {
+    bot: str
+    folder: str = ""
+    manifest: str = ""
+    // The file as it was when the declaration was read.
+    stamp: str = ""
+    specs: Vec<WatchSpec> = []
+}
+
+priv struct WatchRun {
+    key: str
+    run: RealRun = RealRun {}
+}
+
+priv struct WatchDesk {
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    root: str = ""
+    projects: str = ""
+    python: str = ""
+    scan_at: u64 = 0
+    bots: Vec<WatchBot> = []
+    // The bot whose declaration is being read.
+    reading: str = ""
+    stamp: str = ""
+    reader: RealRun = RealRun {}
+    runs: Vec<WatchRun> = []
+    next: Map<str, u64> = []
+    // What was said last of each watcher, so that a failing one is told of once.
+    noted: Map<str, str> = []
+}
+
+priv fn open_watch_desk(config: std.json.Value, base: RealTurn, live: bool) -> WatchDesk needs { Local, std.sys.Fs } {
+    if !live || !base.projects.starts_with("/") { return WatchDesk {} }
+    let tools = tico_tools(runner.catalog.search_order(host_env("PATH"), ""))
+    WatchDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(),
+        projects: base.projects.clone(), python: tools.python.clone() }
+}
+
+priv fn watch_desk_busy(d: WatchDesk) -> bool { !d.runs.is_empty() }
+
+// A run that is cut off puts its state back itself. One that does not manage
+// it in time left a note, and the next run does it.
+priv fn watch_desk_shut(mut d: WatchDesk) needs { Local } {
+    real_run_stop(mut d.reader)
+    for i in 0..d.runs.len() { if d.runs[i].run.child is .Some(c) { Local.signal_child(c, 1) } }
+    let until = Local.elapsed_us() + 2000000
+    loop {
+        let left = false
+        for i in 0..d.runs.len() { if d.runs[i].run.child is .Some(c) { if Local.exited(c) == 0 { left = true } } }
+        if !left || Local.elapsed_us() >= until { break }
+        let _ = Local.wait(20000, 20000)
+    }
+    for i in 0..d.runs.len() { real_run_stop(mut d.runs[i].run) }
+    d.runs.clear()
+}
+
+// Words as a shell would take them, with quotes and without comments.
+priv fn shell_words(text: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let inside = false
+    let quote: u8 = 0
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if quote == '\'' {
+            if c == '\'' { quote = 0 } else { word.push_byte(c) }
+        } else if quote == '"' {
+            if c == '"' { quote = 0; continue }
+            if c == '\\' {
+                if i >= bytes.len() { return .None }
+                if bytes[i] != '"' && bytes[i] != '\\' { word.push_byte(c) }
+                word.push_byte(bytes[i])
+                i += 1
+            } else { word.push_byte(c) }
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if inside { words.push(word.to_str() ?? "") }
+            word.clear()
+            inside = false
+        } else {
+            inside = true
+            if c == '\'' || c == '"' { quote = c; continue }
+            if c == '\\' {
+                if i >= bytes.len() { return .None }
+                c = bytes[i]
+                i += 1
+            }
+            word.push_byte(c)
+        }
+    }
+    if quote != 0 { return .None }
+    if inside { words.push(word.to_str() ?? "") }
+    .Some(words)
+}
+
+test "a run line is split as a shell would" {
+    assert shell_words("software/hq watch --since '1 h'") == .Some(["software/hq", "watch", "--since", "1 h"])
+    assert shell_words(r#"a "b \" \n c" d\ e '' f"g"h"#) == .Some(["a", r#"b " \n c"#, "d e", "", "fgh"])
+    assert shell_words("  ") == .Some([])
+    for text in ["a 'b", "a \"b", "a \\"] { assert shell_words(text) is .None }
+}
+
+// `30s`, `5m` and `2h`, or a bare number of seconds.
+priv fn watch_seconds(value: std.json.Value, fallback: u64) -> (u64, str) {
+    let shape = "a duration is like 30s, 5m or 2h"
+    if fallback > 0 && (value.is_null() || value == .Str("")) { return (fallback, "") }
+    if value.is_bool() { return (0, "a duration is like 5m") }
+    if value is .Number(n) { return (std.num.parse_u64(n.text.split(".")[0]) ?? 0, "") }
+    let .Str(raw) = value else { return (0, shape) }
+    let text = raw.trim()
+    if text.len() < 2 { return (0, shape) }
+    let digits = text[0..text.len()-1].trim()
+    let bytes: [u8] = text
+    let unit = bytes[bytes.len()-1]
+    let count = std.num.parse_u64(digits) ?? 0
+    if digits.is_empty() || digits.len() > 5 || (unit != 's' && unit != 'm' && unit != 'h') { return (0, shape) }
+    let marks: [u8] = digits
+    for c in marks { if c < '0' || c > '9' { return (0, shape) } }
+    (if unit == 's' { count } else if unit == 'm' { count * 60 } else { count * 3600 }, "")
+}
+
+priv fn watch_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 || name.starts_with("-") { return false }
+    let bytes: [u8] = name
+    for c in bytes { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+
+priv fn watch_inside(first: str) -> bool {
+    let named = false
+    for part in first.split("/") {
+        if part == ".." { return false }
+        if !part.is_empty() && part != "." { named = true }
+    }
+    named && !first.starts_with("/") && !first.contains("\\")
+}
+
+// The declared watchers, or the first thing wrong with them. One mistake
+// stops them all, so that nobody takes half a declaration for the whole.
+priv fn watch_specs(declared: std.json.Value) -> (Vec<WatchSpec>, str) {
+    let out: Vec<WatchSpec> = []
+    if declared.is_null() { return (out, "") }
+    let entries = rows(declared)
+    if !declared.is_array() || entries.len() > 10 { return ([], "watchers is a list of at most 10") }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let known = false
+        if entry is .Object { keys, .. } {
+            known = true
+            let allowed: Vec<str> = ["enabled", "every", "name", "run", "timeout"]
+            for k in 0..keys.len() { if !allowed.contains(keys[k]) { known = false } }
+        }
+        if !known { return ([], "watcher ${i + 1} has fields other than enabled, every, name, run, timeout") }
+        let name = string(entry, "name")
+        if !watch_name(name) || names.contains(name) { return ([], "watcher ${i + 1}: name is lowercase words with hyphens, once") }
+        names.push(name.clone())
+        let run = string(entry, "run")
+        let .Some(argv) = shell_words(run) else { return ([], "watcher $name: run has an unclosed quote") }
+        let letters: u64 = 0
+        for _ in run.chars() { letters += 1 }
+        if argv.is_empty() || argv.len() > 20 || letters > 300 {
+            return ([], "watcher $name: run is a file in the repository and its arguments")
+        }
+        if !watch_inside(argv[0]) {
+            return ([], "watcher $name: run starts with a path inside the repository, such as software/$name")
+        }
+        let (every, odd) = watch_seconds(field(entry, "every"), 0)
+        if !odd.is_empty() { return ([], "watcher $name: $odd") }
+        let (limit, wrong) = watch_seconds(field(entry, "timeout"), 60)
+        if !wrong.is_empty() { return ([], "watcher $name: $wrong") }
+        if every < 60 || every > 86400 { return ([], "watcher $name: every is between 1m and 24h") }
+        if limit < 1 || limit > 300 { return ([], "watcher $name: timeout is between 1s and 5m") }
+        if field(entry, "enabled") == .Bool(false) { continue }
+        out.push(WatchSpec { name, argv, every, limit })
+    }
+    (out, "")
+}
+
+test "a declaration is taken whole or not at all" {
+    let (specs, none) = watch_specs(json(r#"[{"name":"hq","run":"software/hq watch --since '1 h'","every":"5m"},{"name":"quiet","run":"software/x","every":"1h","enabled":false},{"name":"n","run":"./software/n","every":120,"timeout":"2m"}]"#))
+    assert none.is_empty() && specs.len() == 2 && specs[0].argv.len() == 4 && specs[0].every == 300 && specs[0].limit == 60
+    assert specs[1].name == "n" && specs[1].every == 120 && specs[1].limit == 120
+    assert watch_specs(.Null).1.is_empty() && watch_specs(json("[]")).1.is_empty()
+    let cases = [(r#"{"x":1}"#, "watchers is a list of at most 10"),
+        (r#"["a"]"#, "watcher 1 has fields other than enabled, every, name, run, timeout"),
+        (r#"[{"name":"a","run":"s/a","every":"5m","colour":"red"}]"#, "watcher 1 has fields other than enabled, every, name, run, timeout"),
+        (r#"[{"name":"A","run":"s/a","every":"5m"}]"#, "watcher 1: name is lowercase words with hyphens, once"),
+        (r#"[{"name":"a","run":"s/a","every":"5m"},{"name":"a","run":"s/a","every":"5m"}]"#, "watcher 2: name is lowercase words with hyphens, once"),
+        (r#"[{"name":"a","run":"s/a 'x","every":"5m"}]"#, "watcher a: run has an unclosed quote"),
+        (r#"[{"name":"a","every":"5m"}]"#, "watcher a: run is a file in the repository and its arguments"),
+        (r#"[{"name":"a","run":"s/../../a","every":"5m"}]"#, "watcher a: run starts with a path inside the repository, such as software/a"),
+        (r#"[{"name":"a","run":"/bin/sh","every":"5m"}]"#, "watcher a: run starts with a path inside the repository, such as software/a"),
+        (r#"[{"name":"a","run":"s/a"}]"#, "watcher a: a duration is like 30s, 5m or 2h"),
+        (r#"[{"name":"a","run":"s/a","every":true}]"#, "watcher a: a duration is like 5m"),
+        (r#"[{"name":"a","run":"s/a","every":"30s"}]"#, "watcher a: every is between 1m and 24h"),
+        (r#"[{"name":"a","run":"s/a","every":"5m","timeout":"6m"}]"#, "watcher a: timeout is between 1s and 5m")]
+    for pair in cases { assert watch_specs(json(pair.0)).1 == pair.1 }
+}
+
+priv fn watch_note(mut d: WatchDesk, key: str, text: str) needs { std.sys.Stdio } {
+    if (d.noted.lookup(key) ?? "") == text { return }
+    d.noted.insert(key.clone(), text.clone())
+    std.sys.Stdio.eprintln("Tico runner: $text")
+}
+
+// The bots that work here and are past their setup, each with what was read of
+// its declaration before.
+priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs { Local, std.sys.Fs } {
+    let found: Vec<WatchBot> = []
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        let stage = string(entry, "onboarding_state")
+        if string(entry, "state") != "active" || id.is_empty() || string(entry, "runner_id") != id || !identifier(bot) ||
+            stage == "needs_setup" || stage == "needs_onboarding" { continue }
+        let folder = bot_folder(bot_projects(d.projects, bot), bot, field(entry, "config"))
+        let was = Local.act(bot)
+        let manifest = if !bot_present(folder) { "" }
+            else { std.sys.Fs.resolve("$folder/bot.yaml") ?? (std.sys.Fs.resolve("$folder/employee.yaml") ?? "") }
+        Local.act_back(was)
+        if manifest.is_empty() { continue }
+        let item = WatchBot { bot: bot.clone(), folder, manifest }
+        for old in d.bots {
+            if old.bot == bot { item.stamp = old.stamp.clone(); item.specs = old.specs.clone() }
+        }
+        found.push(item)
+    }
+    d.bots = found
+}
+
+priv fn watch_stamp_of(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
+    if !(stat.kind is .File) || stat.len > 1048576 { return "" }
+    "$path:${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}"
+}
+
+// One changed declaration after another. Most bots declare nothing, and their
+// files start no Python.
+priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !d.reading.is_empty() {
+        let step = real_run_step(mut d.reader, now)
+        if step == "waiting" { return }
+        let said = if step == "done" && d.reader.code == 0 { json(real_run_text(d.reader).trim()) } else { json("null") }
+        real_run_stop(mut d.reader)
+        let (specs, why) = watch_specs(field(said, "watchers"))
+        if !said.is_object() { why = "bot.yaml cannot be read" }
+        let bot = d.reading.clone()
+        d.reading = ""
+        // One that could not be asked is asked again.
+        let stamp = if step == "done" { d.stamp.clone() } else { "" }
+        watch_take(mut d, bot, stamp, specs, why)
+    }
+    for i in 0..d.bots.len() {
+        let bot = d.bots[i].bot.clone()
+        // The bot can change the file, or put a pipe or a link in its place.
+        let was = Local.act(bot)
+        let stamp = watch_stamp_of(d.bots[i].manifest)
+        let text = if stamp.is_empty() || stamp == d.bots[i].stamp { "" } else { bot_text(d.bots[i].manifest) ?? "" }
+        Local.act_back(was)
+        if stamp == d.bots[i].stamp { continue }
+        if !text.contains("watchers") {
+            watch_take(mut d, bot, stamp, [], "")
+            continue
+        }
+        d.reader = RealRun {}
+        let args: Vec<str> = ["-I", "-c", WATCH_YAML.clone(), d.bots[i].manifest.clone()]
+        was = Local.act(bot)
+        let begun = !d.python.is_empty() && real_run_open(mut d.reader, d.python, args, "/", real_inherited(), "", now + 20000)
+        Local.act_back(was)
+        if !begun {
+            watch_take(mut d, bot, stamp, [], "Tico's own Python is not on this computer")
+            continue
+        }
+        d.reading = bot
+        d.stamp = stamp
+        return
+    }
+}
+
+priv fn watch_take(mut d: WatchDesk, bot: str, stamp: str, specs: Vec<WatchSpec>, why: str) needs { std.sys.Stdio } {
+    for i in 0..d.bots.len() {
+        if d.bots[i].bot != bot { continue }
+        d.bots[i].stamp = stamp.clone()
+        d.bots[i].specs = specs.clone()
+    }
+    if why.is_empty() { let _ = d.noted.remove(bot) } else { watch_note(mut d, bot, "$bot watchers ignored: $why") }
+}
+
+// The watcher that has waited the longest, measured from start to start.
+priv fn watch_due(d: WatchDesk, now: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let least = now + 1
+    for i in 0..d.bots.len() {
+        for j in 0..d.bots[i].specs.len() {
+            let key = "${d.bots[i].bot}/${d.bots[i].specs[j].name}"
+            let at = d.next.lookup(key) ?? 0
+            let running = false
+            for run in d.runs { if run.key == key { running = true } }
+            if running || at >= least { continue }
+            least = at
+            best = .Some((i, j))
+        }
+    }
+    best
+}
+
+test "the longest waiting watcher is next, and never one that runs" {
+    let d = WatchDesk { bots: [WatchBot { bot: "a", specs: [WatchSpec { name: "x" }, WatchSpec { name: "y" }] }] }
+    assert watch_due(d, 1000) == .Some((0, 0))
+    d.next.insert("a/x", 900)
+    d.next.insert("a/y", 800)
+    assert watch_due(d, 1000) == .Some((0, 1)) && watch_due(d, 700) is .None
+    d.runs.push(WatchRun { key: "a/y" })
+    assert watch_due(d, 1000) == .Some((0, 0)) && watch_due(d, 899) is .None && watch_due(d, 900) == .Some((0, 0))
+}
+
+priv fn watch_start(mut d: WatchDesk, i: u64, j: u64, now: u64) needs { Local, std.sys.Stdio } {
+    let bot = d.bots[i].clone()
+    let spec = bot.specs[j].clone()
+    let key = "${bot.bot}/${spec.name}"
+    d.next.insert(key.clone(), now + spec.every * 1000)
+    let ask = std.json.object()
+    ask.push("url", .Str(d.url.clone()))
+    ask.push("token", .Str(d.token.clone()))
+    ask.push("projects", .Str(d.projects.clone()))
+    ask.push("python", .Str(d.python.clone()))
+    ask.push("bot", .Str(bot.bot.clone()))
+    ask.push("folder", .Str(bot.folder.clone()))
+    ask.push("name", .Str(spec.name.clone()))
+    ask.push("argv", json(std.json.encode(spec.argv)))
+    ask.push("every", json("${spec.every}"))
+    ask.push("limit", json("${spec.limit}"))
+    let vars = pass_vars()
+    // The one thing 1Password needs that no program gets.
+    let vault = host_env("OP_SERVICE_ACCOUNT_TOKEN")
+    if !vault.is_empty() { vars.insert("OP_SERVICE_ACCOUNT_TOKEN", vault) }
+    let item = WatchRun { key: key.clone() }
+    if real_run_open(mut item.run, own_program(), ["watcher"], d.root, vars, ask.finish().encode(), now + spec.limit * 1000 + WATCH_EXTRA) {
+        d.runs.push(move item)
+    } else { watch_note(mut d, key, "watcher $key failed to run (its process could not be started)") }
+}
+
+priv fn watch_over(mut d: WatchDesk, key: str, step: str, text: str) needs { std.sys.Stdio } {
+    let said = json(text.trim())
+    let why = if step == "done" && said.is_object() { string(said, "problem") } else { "failed to run (the run stopped on an error)" }
+    if why.is_empty() { let _ = d.noted.remove(key) } else { watch_note(mut d, key, "watcher $key $why") }
+}
+
+priv fn watch_desk_tick(mut d: WatchDesk, assignments: std.json.Value, id: str, open: bool, now: u64)
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !d.on { return }
+    let i: u64 = 0
+    while i < d.runs.len() {
+        let step = real_run_step(mut d.runs[i].run, now)
+        if step == "waiting" { i += 1; continue }
+        let key = d.runs[i].key.clone()
+        let text = real_run_text(d.runs[i].run)
+        real_run_stop(mut d.runs[i].run)
+        let _ = d.runs.try_remove(i)
+        watch_over(mut d, key, step, text)
+    }
+    if !open || assignments.is_null() { return }
+    if now >= d.scan_at {
+        d.scan_at = now + WATCH_SCAN
+        watch_scan(mut d, assignments, id)
+        watch_read(mut d, now)
+    } else if !d.reading.is_empty() { watch_read(mut d, now) }
+    while d.runs.len() < WATCH_PARALLEL {
+        let .Some(due) = watch_due(d, now) else { return }
+        watch_start(mut d, due.0, due.1, now)
+    }
+}

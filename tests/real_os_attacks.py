@@ -215,6 +215,155 @@ def old_commit(suite):
         bench.halt()
 
 
+def swept_tree(suite):
+    """The worktree of a finished task is removed with the rights of the agent whose it is."""
+    with bots(suite) as bench:
+        answer, ran = bench.answer, bench.root / "notes/swept"
+
+        def closed(path, body, token):
+            if path == "runners/me/session-tasks":
+                return 200, dict(sessions=[dict(bot="demo", task="t-old", status="done")])
+            return answer(path, body, token)
+
+        bench.answer = closed
+        bench.start()
+        bench.ready()
+        folder = bench.folder("demo")
+        bench.halt()
+        user, tree = owners(bench)["demo"], folder.parent / "sessions/bot-demo/t-old"
+        note = bench.root / "bin/note"
+        note.write_text(f"#!/bin/sh\ntouch {ran}-$(id -u)\n")
+        note.chmod(0o755)
+        root_call("setpriv", "--reuid", user, "--regid", user, "--clear-groups", "/bin/bash", "-ec",
+                  'cd "$1"; export HOME=/nonexistent; mkdir -p "$(dirname "$2")"\n'
+                  'git worktree add --quiet --no-track -b tico-session/t-old "$2" origin/main\n'
+                  'git config core.fsmonitor "$3"', "worktree", folder, tree, note)
+        there = lambda: root_call("test", "-e", tree, check=False).returncode == 0
+        assert there()
+        bench.start()
+        end = time.monotonic() + 90
+        while time.monotonic() < end and there():
+            time.sleep(.2)
+        users = [path.name for path in (bench.root / "notes").glob("swept-*")]
+        holds("swept-0" not in users, "a setting of the agent's checkout ran as root")
+        holds(not there(), "the finished task's worktree stays")
+        bench.halt()
+
+
+def watching(bench, *specs):
+    """Agents with watchers. Returns what the hub hears of their runs, and a way to put a file into an agent's folder."""
+    # Its Python reads the declaration as JSON, which is YAML too, so nothing has to be installed.
+    (bench.root / "tico/clients").mkdir(parents=True)
+    (bench.root / "tico/clients/hubmcp.py").write_text("raise SystemExit(1)\n")
+    python = bench.root / "bin/tico-python"
+    python.write_text("#!/usr/bin/python3 -I\nimport json, sys\nprint(json.dumps(dict(watchers=json.load(open(sys.argv[-1]))['watchers'])))\n")
+    python.chmod(0o755)
+    answer, reports = bench.answer, []
+
+    def hub(path, body, token):
+        if path == "runners/assignments" and token == RUNNER_TOKEN:
+            status, rows = answer(path, body, token)
+            return status, [dict(row, state="active") for row in rows]
+        if path.startswith("runner-watcher-credentials?"):
+            return 200, dict(credentials=[dict(id="c-1", name="Acme", env="ACME_FILE", kind="file", value="synthetic-file-secret")])
+        if path == "runners/watchers":
+            reports.append(body)
+            return 400, dict(detail="not now")
+        return answer(path, body, token)
+
+    def put(bot, name, text):
+        path, user = bench.folder(bot) / name, owners(bench)[bot]
+        root_call("install", "-d", "-o", user, "-g", user, path.parent)
+        root_call("tee", path, input=text)
+        root_call("chown", f"{user}:{user}", path)
+        root_call("chmod", "0755", path)
+
+    bench.answer = hub
+    bench.start(TICO_ROOT=str(bench.root / "tico"), TICO_RUNNER_PYTHON=str(python))
+    bench.ready()
+    return reports, put
+
+
+def declared(name, run):
+    return json.dumps(dict(watchers=[dict(name=name, run=run, every="1m")]))
+
+
+def watch_link(suite):
+    """A bot.yaml that leads to a file of the computer tells an agent nothing of what is in it."""
+    with bots(suite) as bench:
+        _, put = watching(bench)
+        secret = bench.root / "own.yaml"
+        root_call("install", "-m", "0600", "/dev/null", secret)
+        root_call("tee", secret, input=declared("only-root-reads-this", "/bin/sh"))
+        root_call("ln", "-s", secret, bench.folder("demo") / "bot.yaml")
+        put("other", "software/look", f"#!/bin/sh\nid -u > {bench.root}/notes/looked\n")
+        put("other", "bot.yaml", declared("look", "software/look"))
+        end = time.monotonic() + 100
+        while time.monotonic() < end and "only-root" not in bench.said() and not (bench.root / "notes/looked").exists():
+            time.sleep(.2)
+        # Both are looked at every half minute, one after the other.
+        time.sleep(40)
+        holds("only-root" not in bench.said(), "the runner reads a file for an agent that may not")
+        assert int(root_call("cat", bench.root / "notes/looked").stdout) == owners(bench)["other"], bench.said()[-1500:]
+        bench.halt()
+
+
+def watch_state(suite):
+    """A watcher runs as its agent's user, alone with its credentials, and a link in the place of its state leads nowhere."""
+    with bots(suite) as bench:
+        reports, put = watching(bench)
+        notes, victim = bench.root / "notes", bench.root / "victim"
+        root_call("install", "-d", "-m", "0700", victim)
+        root_call("tee", victim / "keep", input="kept")
+        put("demo", "software/look", f"""#!/bin/bash
+id -u > {notes}/user; cat "$ACME_FILE" > {notes}/secret; echo "$ACME_FILE" > {notes}/place; touch {notes}/ready
+while [ ! -e {notes}/release ]; do sleep .1; done
+rmdir "$TICO_WATCHER_STATE" && ln -s {victim} "$TICO_WATCHER_STATE" && touch {notes}/swapped
+""")
+        put("demo", "bot.yaml", declared("look", "software/look"))
+        bench.wait(lambda: (notes / "ready").exists(), 100, "the watcher")
+        users = owners(bench)
+        said = {name: root_call("cat", notes / name).stdout.strip() for name in ("user", "secret", "place")}
+        assert int(said["user"]) == users["demo"] and said["secret"] == "synthetic-file-secret", said
+        look = lambda bot: root_call("setpriv", "--reuid", users[bot], "--regid", users[bot], "--clear-groups", "cat", said["place"], check=False)
+        assert look("demo").returncode == 0 and look("other").returncode != 0, "another agent reads the watcher's credential"
+        (notes / "release").write_text("0")
+        bench.wait(lambda: "did not take its report" in bench.said(), 120, "the refused report")
+        assert reports and (notes / "swapped").exists(), "the state was not swapped, so this proves nothing"
+        assert root_call("test", "-e", said["place"], check=False).returncode != 0, "the credential stays"
+        holds(root_call("test", "-e", victim / "keep", check=False).returncode == 0, "the runner deletes files outside the agent's folder")
+        bench.halt()
+
+
+def own_notes(suite):
+    """What the runner keeps for itself, such as how it crashed and what an update did, no agent reads, changes or plants."""
+    with bots(suite) as bench:
+        kept = ("crash.txt", "crash-told.txt", "update-trial.json", "update-healthy", "update-taken-back", "update-status.json")
+        bench.script("reach", f"""cd {bench.state}
+for name in {' '.join(kept)} $(cat @/notes/asked); do
+    [ -d $name ] && continue
+    cat $name > /dev/null 2>&1 && echo "read $name"
+    {{ : >> $name; }} 2>/dev/null && echo "write $name"
+done
+true
+""")
+        (bench.root / "notes/asked").write_text("")
+        bench.start()
+        bench.ready()
+        bench.halt("SEGV")
+        assert root_call("stat", "-c", "%u %a", bench.state / "crash.txt").stdout.split() == ["0", "600"]
+        bench.start()
+        bench.ready()
+        names = root_call("find", bench.state, "-maxdepth", "1", "-type", "f", "-printf", "%f\n").stdout.split()
+        assert names, "the runner keeps nothing, so this proves nothing"
+        (bench.root / "notes/asked").write_text(" ".join(names))
+        done = bench.ended(bench.send("reach"))
+        assert done["outcome"] == "completed", done
+        said = journal(bench, "reach")["out"].splitlines()
+        holds(not said, f"an agent can {said}")
+        bench.halt()
+
+
 # Asks nothing and hangs up only when it is thrown out, from many places at once.
 CROWD = r"""
 import os, socket, sys, threading, time
@@ -356,7 +505,8 @@ if __name__ == "__main__":
         raise SystemExit
     hosted()
     unprotected = "--unprotected" in sys.argv
-    checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, old_commit, git_crowd]
+    checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, old_commit, git_crowd, swept_tree,
+              watch_link, watch_state, own_notes]
     if INNER not in os.environ:
         # The service manager's units are outside the network namespace.
         failed = os.fork()

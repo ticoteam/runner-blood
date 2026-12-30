@@ -1,0 +1,141 @@
+// Contract adapted from Tico runner-rs/src/profiles.rs at fb3fb1333a.
+namespace runner
+
+// The accounts a registration lists by name. Turns use the computer's own
+// login alone, so any other is there only until a person removes it in Tico.
+
+priv struct NamedAccount {
+    // Where its logins are. Empty when `problem` says why it cannot be used.
+    folder: str = ""
+    problem: str = ""
+}
+
+priv fn named_account(data: std.json.Value, name: str, home: str, removing: bool) -> NamedAccount {
+    let entry = field(field(data, "profiles"), name)
+    if !entry.is_object() { return NamedAccount { problem: "Subscription $name is not on this computer" } }
+    if removing && string(data, "default_profile") == name {
+        return NamedAccount { problem: "Subscription $name is this computer's own login; sign it out instead" }
+    }
+    if flag(entry, "share_operator") {
+        return NamedAccount { problem: "Profile $name shares the operator's own logins; sign in normally" }
+    }
+    let folder = expand_home(string(entry, "dir"), home)
+    if !folder.starts_with("/") || !variable_value(folder) {
+        return NamedAccount { problem: "The folder of subscription $name is not a full path" }
+    }
+    NamedAccount { folder }
+}
+
+// Point one tool at an account's own folder and at nothing else.
+priv fn named_variables(mut vars: Map<str, str>, folder: str, harness: str) {
+    let runtime = usage_runtime(harness)
+    drop_competing(mut vars, runtime)
+    let _ = vars.remove("CLAUDE_CONFIG_DIR")
+    vars.insert(if runtime == "codex" { "CODEX_HOME" } else { "HOME" }, "$folder/$runtime")
+}
+
+// Whether a tool's folder holds nothing but what `profile add` put there. One
+// that cannot be read is taken to hold a login.
+priv fn account_empty(path: str, top: bool) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return true }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        if top && entry.name == ".gitconfig" { continue }
+        let inner = "$path/${entry.name}"
+        let info = std.sys.Fs.lstat(inner) catch { std.sys.IoError { .. } => return false }
+        if !(info.kind is .Dir) || !account_empty(inner, false) { return false }
+    }
+    true
+}
+
+// The registration without an account, and without the bots once put on it.
+priv fn account_left(data: std.json.Value, name: str) -> std.json.Value {
+    let next = command_row(data, "profiles", without_field(field(data, "profiles"), name))
+    if field(data, "bot_profiles") is .Object { keys, values } {
+        let bots = std.json.object()
+        for i in 0..keys.len() {
+            if (values[i].as_str() ?? "") != name { bots.push(keys[i], values[i]) }
+        }
+        next = command_row(next, "bot_profiles", bots.finish())
+    }
+    next
+}
+
+// Take an account off this computer. The file is read again, because a person
+// may have changed it since. A folder is deleted only where Tico makes them,
+// and under the account's own name. Returns what went wrong, or nothing.
+priv fn account_remove(registration: str, name: str, home: str) -> str needs { Local, std.sys.Fs } {
+    let data = json(std.sys.Fs.read_text(registration) ?? "")
+    let known = named_account(data, name, home, true)
+    if !known.problem.is_empty() { return known.problem }
+    let place = "${canonical(parent_folder(registration))}/profiles/$name"
+    let ours = canonical(known.folder) == place
+    if !replace_private(registration, pretty(account_left(data, name))) { return "Subscription $name could not be taken off this computer's list" }
+    if ours { let _ = try std.sys.Fs.remove_tree(place) }
+    ""
+}
+
+// What the hub lists for this computer. It is read from the files alone: no
+// tool is started for it, and a removal asks the tool itself. The own login
+// is left unsaid here, because readiness says it.
+priv fn accounts_field(registration: str, home: str, mac: bool) -> str needs { std.sys.Fs } {
+    let data = json(std.sys.Fs.read_text(registration) ?? "")
+    // The hub keeps what it heard last.
+    if !data.is_object() { return "" }
+    let listed: Vec<str> = []
+    if field(data, "profiles") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let folder = expand_home(string(values[i], "dir"), home)
+            if !profile_label(keys[i]) || folder.is_empty() || i >= 100 { continue }
+            let unsaid = flag(values[i], "share_operator") || string(data, "default_profile") == keys[i]
+            let runtimes = std.json.object()
+            for runtime in ["claude", "codex"] {
+                let file = if runtime == "codex" { "$folder/codex/auth.json" } else { "$folder/claude/.claude/.credentials.json" }
+                let there = std.sys.Fs.exists(file) ?? false
+                // A Mac may keep Claude's login in its keychain.
+                let known = !unsaid && (there || runtime == "codex" || !mac)
+                let state = std.json.object()
+                state.push("signed_in", if known { .Bool(there) } else { .Null })
+                runtimes.push(runtime, state.finish())
+            }
+            let row = std.json.object()
+            row.push("name", .Str(keys[i].clone()))
+            row.push("runtimes", runtimes.finish())
+            listed.push(row.finish().encode())
+        }
+    }
+    ",\"profiles\":[${std.text.join(listed, ",")}]"
+}
+
+test "only an account beside the computer's own can be removed" {
+    let data = json(r#"{"default_profile":"own","profiles":{"own":{"dir":"/p/own"},"team":{"dir":"~/team"},"plain":{"dir":"/p/plain","share_operator":true},"odd":{"dir":"odd"}},"bot_profiles":{"a":"team","b":"own"},"url":"kept"}"#)
+    assert named_account(data, "team", "/home/acme", true).folder == "/home/acme/team"
+    for name in ["own", "plain", "odd", "gone"] { assert !named_account(data, name, "/home/acme", true).problem.is_empty() }
+    assert named_account(data, "own", "/home/acme", false).folder == "/p/own"
+    let left = account_left(data, "team")
+    assert field(field(left, "profiles"), "team").is_null() && field(field(left, "profiles"), "own").is_object()
+    assert field(left, "bot_profiles").encode() == "{\"b\":\"own\"}" && string(left, "url") == "kept"
+}
+
+test "a removed account takes only its own folder with it" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())
+        let file = "$root/runner.json"
+        for name in ["team", "own", "other"] { assert profile_folders("$root/profiles", name, false, "[user]\n") }
+        std.sys.Fs.create_dir_mode("$root/away", 448)?
+        let text = r#"{"default_profile":"own","profiles":{"own":{"dir":"ROOT/profiles/own"},"team":{"dir":"ROOT/profiles/team"},"away":{"dir":"ROOT/away"},"alias":{"dir":"ROOT/profiles/other"}}}"#
+        std.sys.Fs.write_durable(file, text.replace("ROOT", root), .Stable)?
+        assert account_empty("$root/profiles/team/claude", true) && account_empty("$root/none", true)
+        std.sys.Fs.write_durable("$root/profiles/team/claude/.claude/.credentials.json", "{}", .Stable)?
+        assert !account_empty("$root/profiles/team/claude", true)
+        assert accounts_field(file, "/", false).contains(r#"{"name":"team","runtimes":{"claude":{"signed_in":true},"codex":{"signed_in":false}}}"#)
+        for name in ["team", "away", "alias"] { assert account_remove(file, name, "/").is_empty() }
+        assert !account_remove(file, "own", "/").is_empty() && !account_remove(file, "team", "/").is_empty()
+        assert !(std.sys.Fs.exists("$root/profiles/team") ?? true)
+        for name in ["away", "profiles/own/codex", "profiles/other/codex"] { assert std.sys.Fs.exists("$root/$name") ?? false }
+        assert accounts_field(file, "/", false).contains("own") && !accounts_field(file, "/", false).contains("team")
+        assert accounts_field("$file.gone", "/", false).is_empty()
+    }
+}

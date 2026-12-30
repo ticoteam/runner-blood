@@ -10,7 +10,7 @@ CUTS = [
     ("src/isolation/users.c", "static int read_book(void) {\n", "static int read_book(void) {\n    if (users.state >= 0) return 1;\n", 1),
     ("src/isolation/users.c", "    if (user->kept) return 1;\n", "    if (user->uid) return 1;\n", 1),
     # The user of the shared browser.
-    ("src/browser_bridge.blood", "Local.act(BROWSER_USER)", "Local.act(BROWSER_USER[0..0])", 2),
+    ("src/browser_bridge.blood", "Local.act(BROWSER_USER)", "Local.act(BROWSER_USER[0..0])", 3),
     # Only plain files are read, and never waited for.
     ("src/host.c", "    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);\n    if (fd < 0) return -1;\n    size_t used = 0;\n    int64_t size = -1;\n",
      "    int fd = open(name, O_RDONLY | O_CLOEXEC);\n    if (fd < 0) return -1;\n    size_t used = 0;\n    int64_t size = -1;\n", 1),
@@ -30,6 +30,14 @@ CUTS = [
     ("src/repository_desk.blood", "Local.act(CHECK_USER)\n            bring_base", "Local.act(\"\")\n            bring_base", 1),
     ("src/repository_desk.blood", "if Local.users_on() == 2 { own_turn_users() }", "if Local.users_on() == 9 { own_turn_users() }", 1),
     ("src/spare_tree.blood", "folders_in_use(other, other)", "folders_in_use(0, 0)", 1),
+    # A task's worktree that goes between turns: whose rights that has, and in the image whether a program works in it.
+    ("src/session_sweep.blood", "Local.act(session_user(tree.bot))", 'Local.act("")', 1),
+    ("src/session_sweep.blood", 'if Local.users_on() == 2 { ask.push("other_user"', 'if Local.users_on() == 9 { ask.push("other_user"', 1),
+    # Whose rights the runner reads an agent's bot.yaml with, and takes back what its watcher wrote.
+    ("src/watch_desk.blood", "Local.act(bot)", 'Local.act("")', 3),
+    ("src/watch_run.blood", "    let was = Local.act(bot)\n    state_back(", '    let was = Local.act("")\n    state_back(', 1),
+    # The runner's own folder, which agents pass through and change nothing in.
+    ("src/isolation/users.c", "fchmod(users.state, 0711)", "fchmod(users.state, 0777)", 1),
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),

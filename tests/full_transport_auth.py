@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import shutil
 import signal
 import sqlite3
 import ssl
@@ -453,11 +454,21 @@ def check_update():
             assert "already holds" in call(root, "--config", path, "run", expected=1).stderr
             assert json.loads(call(root, *apply).stdout)["applied"] is True
             assert process.wait(30) == 0
+        # The new version is only on trial, and tests/full_update_trial.py runs one.
+        status = json.loads((state / "update-status.json").read_text())
+        assert status["state"] == "updating" and status["target"] == VERSION
+        assert not (state / "update-handoff.json").exists()
+        staged, = (entry for entry in folder.iterdir() if entry != installed)
+        assert installed.read_bytes() == program("1.0.0") and staged.read_bytes() == program(VERSION) and mode(staged) == 0o755
+        call(root, *update, "--rollback")
+        assert [entry.name for entry in folder.iterdir()] == ["tico-runner"]
+        assert json.loads((state / "update-status.json").read_text())["state"] == "rolled_back"
+
+        # Where no runner has worked yet there is nothing to try it with.
+        shutil.rmtree(state)
+        call(root, *apply)
         assert installed.read_bytes() == program(VERSION) and mode(installed) == 0o755
         assert (folder / "tico-runner.previous").read_bytes() == program("1.0.0")
-        status = json.loads((state / "update-status.json").read_text())
-        assert status["state"] == "healthy" and status["target"] == VERSION
-        assert not (state / "update-handoff.json").exists()
         call(root, *update, "--rollback")
         assert installed.read_bytes() == program("1.0.0")
         assert (folder / "tico-runner.previous").read_bytes() == program(VERSION)
@@ -494,9 +505,11 @@ def check_follow():
         hub.seen.clear()
         with running(root, path, installed, TICO_SUPERVISED="1") as process:
             assert process.wait(60) == 0, (root / "run.log").read_text()
-        assert installed.read_bytes() == program(VERSION), (root / "run.log").read_text()
-        assert (folder / "tico-runner.previous").read_bytes() == RUNNER.read_bytes()
-        assert sorted(entry.name for entry in folder.iterdir()) == ["tico-runner", "tico-runner.previous"]
+        # Its next start has the new one on trial. tests/full_update_trial.py goes on from here.
+        status = json.loads((path.parent / "state-live-1/update-status.json").read_text())
+        assert status["state"] == "updating" and status["target"] == VERSION, (status, (root / "run.log").read_text())
+        staged, = (entry for entry in folder.iterdir() if entry != installed)
+        assert staged.read_bytes() == program(VERSION) and installed.read_bytes() == RUNNER.read_bytes()
         beats = [row[2] for row in hub.requests("runners/heartbeat")]
         assert beats[-1]["entry"] == "runner_support" and beats[-1]["release"] == "dev"
         # An idle runner installs within a second, so it may be gone before a heartbeat says "updating".

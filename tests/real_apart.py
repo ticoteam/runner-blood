@@ -25,6 +25,7 @@ NOT_HERE = dict.fromkeys(("bot_new_to_the_computer", "a_turn_with_a_slow_remote"
 NOT_HERE.update(
     a_computer_with_a_login_folder_of_its_own="it is about the computer's own sign-ins, which no agent has here",
     an_inbox_summary_on_the_persons_own_plan="the runner writes no inbox summaries here",
+    old_session_folders="its folders lie elsewhere here, and real_os_attacks.py checks how one goes",
     fallback_the_hub_can_follow="an agent whose payer is chosen, as each is here, never falls back, with neither runner",
     tico_models_on_a_cloud_machine="Tico's models run on every such computer, which real_os_bots.py checks")
 NOT_HERE.update(dict.fromkeys((
@@ -207,8 +208,11 @@ def hub(suite, runner):
         import real_jobs  # noqa: F401  It puts its own cases in the place of the others.
 
     commands(lambda words: words)
+    at_home = 'pathlib.Path(os.environ["HOME"])'
+    assert real_hub.STOCK.count(at_home) == 1
+    real_hub.STOCK = real_hub.STOCK.replace(at_home, 'pathlib.Path.cwd().parents[3] / "home"')
     sources = (HERE / "real_hub.py").read_text() + (HERE / "real_jobs.py").read_text()
-    slugs = set(re.findall(r'(?:\.bot\(|slug=|folder\(|ready\()"([a-z0-9-]+)"|"bot-([a-z0-9-]+)"', sources))
+    slugs = set(re.findall(r'(?:\.bot\(|slug=|folder\(|ready\(|Stock\(company, )"([a-z0-9-]+)"|"bot-([a-z0-9-]+)"', sources))
     slugs = {one or other for one, other in slugs} | {"assistant"}
     for line in sources.splitlines():
         if "company.computer(name)" in line:
@@ -234,6 +238,9 @@ def hub(suite, runner):
             self.root.chmod(0o777)
             (self.root / "journal").touch()
             (self.root / "journal").chmod(0o666)
+            # A watcher has its agent's home, so it finds the one of the test by its place.
+            (self.home / "stock.log").touch()
+            (self.home / "stock.log").chmod(0o666)
             (self.home / ".config").mkdir()
             self.seeds()
             computers.append(self)
@@ -246,10 +253,10 @@ def hub(suite, runner):
             self.last = slug
             return super().folder(slug)
 
-        def start(self):
+        def start(self, browser=False):
             self.seeds()
             tidy()
-            return super().start()
+            return super().start(browser)
 
     def tidy():
         """Every repository, also one that stands for GitHub, belongs to the agent that uses it."""

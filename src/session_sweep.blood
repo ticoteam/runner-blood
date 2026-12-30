@@ -1,0 +1,463 @@
+// Session folders that no turn's end takes away: a task that was finished while
+// its turn did not run, a bot with more of them than it may keep, a bot that
+// now works on another computer. The hub is told how many there are and how
+// large they are, because a pile of them fills the disk.
+//
+// One goes only when nothing works in it and nothing in it would be lost. The
+// Git work and the measuring are child processes, one of each at a time.
+namespace runner
+
+priv const SESSIONS_FIRST: u64 = 20000
+priv const SESSIONS_EVERY: u64 = 60000
+priv const SESSIONS_MEASURE: u64 = 1800000
+// One that had to stay is looked at again after this time.
+priv const SESSIONS_AGAIN: u64 = 3600000
+priv const SESSIONS_ASKED: u64 = 500
+// Removing many at once slows the disk that every bot shares.
+priv const SESSIONS_BATCH: u64 = 10
+priv const SESSIONS_AWAY_S: i64 = 86400
+// A folder on its way out has this name, so a removal that was cut off is
+// finished later and is never taken for a task's worktree.
+priv const PARKED_TREE: str = ".evicted-"
+
+priv struct SessionTree {
+    bot: str
+    task: str
+    path: str
+    main: str = ""
+    // When it was last used, in seconds since 1970.
+    used: i64 = 0
+    // Why it may go: "finished", "cap", "moved", or "rest" for what is left of
+    // a removal.
+    why: str = ""
+}
+
+priv struct SessionDesk {
+    on: bool = false
+    projects: str = ""
+    mine: str = ""
+    sizing: RealRun = RealRun {}
+    measuring: bool = false
+    measure_at: u64 = 0
+    // The last whole measurement, as the hub takes it.
+    sizes: std.json.Value = .Null
+    trees: Vec<SessionTree> = []
+    asking: bool = false
+    asked: u64 = 0
+    call: Flight = Flight {}
+    closed: Map<str, bool> = []
+    last: Map<str, i64> = []
+    due: Vec<SessionTree> = []
+    run: RealRun = RealRun {}
+    busy: bool = false
+    path: str = ""
+    next: u64 = 0
+    moved_at: u64 = 0
+    kept: Map<str, u64> = []
+    complaint: str = ""
+}
+
+priv fn open_sessions(config: std.json.Value, projects: str, live: bool, now: u64) -> SessionDesk {
+    if !live || !flag(config, "claim_work") || !projects.starts_with("/") { return SessionDesk {} }
+    SessionDesk { on: true, projects: projects.clone(), mine: string(config, "runner_id"),
+        measure_at: now + SESSIONS_FIRST, next: now + SESSIONS_FIRST }
+}
+
+priv fn sessions_shut(mut d: SessionDesk, mut pool: Pool) needs { Local } {
+    real_run_stop(mut d.sizing)
+    real_run_stop(mut d.run)
+    abandon(mut d.call)
+    d.measuring = false
+    d.busy = false
+    d.asking = false
+    pool.tidying = ""
+}
+
+priv fn sessions_say(mut d: SessionDesk, note: str) needs { std.sys.Stdio } {
+    if note == d.complaint { return }
+    d.complaint = note.clone()
+    if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: $note") }
+}
+
+// ---- What is here ----
+
+priv fn seconds_of(path: str) -> i64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    stat.modified.ns / 1000000000
+}
+
+// The repository a worktree belongs to, and when it was last used. Nothing
+// unless each of the two names the other.
+priv fn session_link(path: str) -> Option<(str, i64)> needs { Local, std.sys.Fs } {
+    let stat = std.sys.Fs.lstat("$path/.git") catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is .File) || stat.len > 8192 { return .None }
+    let text = (bot_text("$path/.git") ?? "").trim()
+    let own = std.text.strip_prefix(text, "gitdir: ") ?? ""
+    let at = own.find("/.git/worktrees/") ?? 0
+    if at == 0 || !own.starts_with("/") { return .None }
+    let back = (bot_text("$own/gitdir") ?? "").trim()
+    let there = std.sys.Fs.resolve(back) ?? ""
+    if there.is_empty() || there != (std.sys.Fs.resolve("$path/.git") ?? "?") { return .None }
+    let used = std.num.max<i64>(seconds_of(path), std.num.max<i64>(seconds_of("$own/index"), seconds_of("$own/logs/HEAD")))
+    .Some((own[0..at].clone(), used))
+}
+
+// The user that looks into a bot's folders and removes them. A bot can put a
+// link in the way at any moment, and it leads that user no further than the
+// bot could go itself.
+priv fn session_user(bot: str) -> str needs { Local } {
+    let kind = Local.users_on()
+    if kind == 0 { return "" }
+    if kind == 1 { bot.clone() } else { CHECK_USER.clone() }
+}
+
+priv fn session_trees(projects: str) -> Vec<SessionTree> needs { Local, std.sys.Fs } {
+    if Local.users_on() != 1 {
+        let was = if Local.users_on() == 0 { 0 } else { Local.act(CHECK_USER) }
+        let found = trees_below(projects, "")
+        if Local.users_on() != 0 { Local.act_back(was) }
+        return found
+    }
+    let found: Vec<SessionTree> = []
+    for entry in std.sys.Fs.list("$projects/.bots") ?? [] {
+        if !(entry.kind is .Dir) || !session_slug(entry.name) { continue }
+        let was = Local.act(entry.name)
+        for tree in trees_below(bot_projects(projects, entry.name), entry.name) { found.push(tree.clone()) }
+        Local.act_back(was)
+    }
+    found
+}
+
+// `only` is the one bot that may have folders here. Empty for any.
+priv fn trees_below(projects: str, only: str) -> Vec<SessionTree> needs { Local, std.sys.Fs } {
+    let found: Vec<SessionTree> = []
+    let root = "$projects/sessions"
+    if !is_folder(root) { return found }
+    let owners = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return found }
+    for owner in owners {
+        if !(owner.kind is .Dir) || !owner.name.starts_with("bot-") { continue }
+        let bot = owner.name[4..owner.name.len()].clone()
+        if !session_slug(bot) || (!only.is_empty() && bot != only) { continue }
+        let entries = std.sys.Fs.list("$root/${owner.name}") catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !(entry.kind is .Dir) { continue }
+            let path = "$root/${owner.name}/${entry.name}"
+            if entry.name.starts_with(PARKED_TREE) {
+                found.push(SessionTree { bot: bot.clone(), task: entry.name.clone(), path, main: projects.clone(), why: "rest" })
+                continue
+            }
+            if !session_slug(entry.name) || entry.name.contains("..") { continue }
+            let .Some(link) = session_link(path) else { continue }
+            found.push(SessionTree { bot: bot.clone(), task: entry.name.clone(), path, main: link.0.clone(), used: link.1 })
+        }
+    }
+    found
+}
+
+// Each bot that works here, with its folder. Nothing while that is not known,
+// because then every bot would look as if it had moved away.
+priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Option<Map<str, str>> needs { Local, std.sys.Fs } {
+    let list = if snapshot.is_array() { snapshot.clone() } else { field(snapshot, "assignments") }
+    if !list.is_array() { return .None }
+    let here: Map<str, str> = []
+    for row in rows(list) {
+        let owner = string(row, "runner_id")
+        let bot = string(row, "bot")
+        if bot.is_empty() || (!owner.is_empty() && owner != mine) { continue }
+        here.insert(bot.clone(), bot_folder(bot_projects(projects, bot), bot, field(row, "config")))
+    }
+    .Some(here)
+}
+
+// ---- Which may go ----
+
+priv fn tree_key(tree: SessionTree) -> str { "${tree.bot}/${tree.task}" }
+
+priv fn idle_first(mut trees: Vec<SessionTree>) {
+    trees.sort_by { a, b => if a.used == b.used { a.path.cmp(b.path) } else { a.used.cmp(b.used) } }
+}
+
+// Finished tasks first. Then so many of a bot's idle ones that a new task finds
+// a place. Then those of bots that moved away and left them alone for a day.
+priv fn sessions_due(d: SessionDesk, here: Map<str, str>, mains: Vec<str>, moved: bool, seconds: i64, now: u64) -> Vec<SessionTree> {
+    let due: Vec<SessionTree> = []
+    let away: Vec<SessionTree> = []
+    let bots: Vec<str> = []
+    for tree in d.trees {
+        let row = tree.clone()
+        let waits = (d.kept.lookup(tree.path) ?? 0) > now
+        if tree.why == "rest" {
+            if !waits { due.push(row) }
+            continue
+        }
+        if here.lookup(tree.bot) is .Some(main) {
+            if !bots.contains(tree.bot) { bots.push(tree.bot.clone()) }
+            if waits || !d.closed.contains(tree_key(tree)) { continue }
+            row.main = main.clone()
+            row.why = "finished"
+            due.push(row)
+        } else if moved && !waits && !mains.contains(tree.main) && seconds - tree.used >= SESSIONS_AWAY_S {
+            row.why = "moved"
+            away.push(row)
+        }
+    }
+    let room = SESSIONS_BATCH
+    for bot in bots {
+        let count: u64 = 0
+        let idle: Vec<SessionTree> = []
+        for tree in d.trees {
+            if tree.bot != bot || tree.why == "rest" { continue }
+            let waits = (d.kept.lookup(tree.path) ?? 0) > now
+            let over = d.closed.contains(tree_key(tree))
+            if over && !waits { continue }
+            count += 1
+            if waits { continue }
+            let row = tree.clone()
+            row.main = here.lookup(bot) ?? ""
+            row.used = d.last.lookup(tree_key(tree)) ?? tree.used
+            row.why = "cap"
+            idle.push(row)
+        }
+        idle_first(mut idle)
+        for tree in idle {
+            if count < FOLDER_TREES || room == 0 { break }
+            due.push(tree.clone())
+            count -= 1
+            room -= 1
+        }
+    }
+    idle_first(mut away)
+    for i in 0..std.num.min<u64>(away.len(), SESSIONS_BATCH) { due.push(away[i].clone()) }
+    due
+}
+
+priv fn stands_in(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+// Whatever this runner knows to be at work in the folder, or still to be read
+// from it. What cannot be told apart counts as at work.
+priv fn session_held(tree: SessionTree, active: Vec<Turn>, pool: Pool, files: RealPublish) -> bool needs { std.sys.Fs } {
+    for t in active {
+        if stands_in(t.provider.cwd, tree.path) { return true }
+        if t.bot != tree.bot { continue }
+        let own = field(t.attempt, "task")
+        if t.place.task == tree.task || turn_lane(t.attempt) == "task:${tree.task}" ||
+            string(own, "id") == tree.task || string(own, "session_task_id") == tree.task { return true }
+    }
+    for saved in pool.children { if stands_in(saved.session.cwd, tree.path) { return true } }
+    for run in pool.left.runs {
+        if run.record.bot != tree.bot { continue }
+        for item in run.record.commands { if !item.ended { return true } }
+    }
+    if files.running { return true }
+    for order in files.waiting { if string(json(order.text), "root") == tree.path { return true } }
+    publish_waits(publish_load(tree.bot), tree.path)
+}
+
+// ---- The run loop's side ----
+
+priv fn sessions_measure(mut d: SessionDesk, open: bool, now: u64) -> bool needs { Local, std.sys.Stdio } {
+    if !d.measuring {
+        if !open || now < d.measure_at { return false }
+        d.measure_at = now + SESSIONS_MEASURE
+        d.sizing = RealRun {}
+        d.measuring = real_run_open(mut d.sizing, own_program(), ["housekeeping", "sizes"], d.projects, real_inherited(), "", now + SESSIONS_MEASURE)
+        return false
+    }
+    let step = real_run_step(mut d.sizing, now)
+    if step == "waiting" { return false }
+    let said = if step == "done" && d.sizing.code == 0 { json(real_run_text(d.sizing).trim()) } else { std.json.Value.Null }
+    real_run_stop(mut d.sizing)
+    d.measuring = false
+    if !field(said, "bots").is_object() {
+        sessions_say(mut d, "the session worktrees could not be measured; the last measurement stays")
+        return false
+    }
+    let changed = field(said, "bots").encode() != field(d.sizes, "bots").encode()
+    d.sizes = said
+    changed
+}
+
+priv fn session_start(mut d: SessionDesk, mut pool: Pool, tree: SessionTree, now: u64) needs { Local } {
+    let ask = std.json.object()
+    ask.push("what", .Str("remove"))
+    ask.push("main", .Str(tree.main.clone()))
+    ask.push("folder", .Str(tree.path.clone()))
+    ask.push("task", .Str(tree.task.clone()))
+    ask.push("bot", .Str(tree.bot.clone()))
+    ask.push("because", .Str(tree.why.clone()))
+    // A program of a turn with a user of its own hides where it works.
+    if Local.users_on() == 2 { ask.push("other_user", std.json.Value.from_u64(Local.users_number(".tico-${tree.bot}").to_u64())) }
+    d.run = RealRun {}
+    let program = own_program()
+    let was = Local.act(session_user(tree.bot))
+    d.busy = real_run_open(mut d.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + PLACE_MS)
+    Local.act_back(was)
+    d.path = tree.path.clone()
+    // A turn of this task waits for its folder until this is over.
+    if d.busy { pool.tidying = tree_key(tree) }
+}
+
+// The hub's word about each task, in as many questions as it takes.
+priv fn sessions_ask(mut d: SessionDesk, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Stdio } {
+    let names: Vec<str> = []
+    let end = std.num.min<u64>(d.trees.len(), d.asked + SESSIONS_ASKED)
+    for i in d.asked..end {
+        if d.trees[i].why == "rest" { continue }
+        let row = std.json.object()
+        row.push("bot", .Str(d.trees[i].bot.clone()))
+        row.push("task", .Str(d.trees[i].task.clone()))
+        names.push(row.finish().encode())
+    }
+    if !names.is_empty() {
+        let body = "{\"sessions\":[${std.text.join(names, ",")}]}"
+        let .Some(reply) = hub_ask(mut d.call, false, port, "runners/me/session-tasks", body, "", mut scratch) else { return }
+        if !success(reply) {
+            d.asking = false
+            d.trees.clear()
+            if reply.status == 404 || reply.status == 405 { d.next = now + 6 * SESSIONS_EVERY }
+            else { sessions_say(mut d, "could not ask which tasks' worktrees are finished (${reply.status}); trying again") }
+            return
+        }
+        for row in rows(field(reply.body, "sessions")) {
+            let key = "${string(row, "bot")}/${string(row, "task")}"
+            let status = string(row, "status")
+            if status == "done" || status == "closed" || status == "declined" { d.closed.insert(key.clone(), true) }
+            let ended = std.time.parse_rfc3339(string(row, "last_turn_at")) catch { std.Malformed { .. } => continue }
+            d.last.insert(key, ended.ns / 1000000000)
+        }
+    }
+    d.asked = end
+    if end < d.trees.len() { return }
+    d.asking = false
+    d.complaint = ""
+}
+
+// True when there is something new to tell the hub.
+priv fn sessions_tick(mut d: SessionDesk, mut pool: Pool, active: Vec<Turn>, files: RealPublish, snapshot: std.json.Value, port: u64, open: bool, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !d.on { return false }
+    let changed = sessions_measure(mut d, open, now)
+    if d.busy {
+        let step = real_run_step(mut d.run, now)
+        if step == "waiting" { return changed }
+        let said = if step == "done" && d.run.code == 0 { json(real_run_text(d.run)) } else { std.json.Value.Null }
+        real_run_stop(mut d.run)
+        folder_notes(said)
+        if flag(said, "removed") { let _ = d.kept.remove(d.path) } else { d.kept.insert(d.path.clone(), now + SESSIONS_AGAIN) }
+        d.busy = false
+        pool.tidying = ""
+    }
+    if !open {
+        abandon(mut d.call)
+        d.asking = false
+        d.due.clear()
+        return changed
+    }
+    // A group on its way out may still work anywhere.
+    if !d.due.is_empty() && !pool.reaping.is_empty() { return changed }
+    while !d.due.is_empty() {
+        let tree = d.due[0].clone()
+        let _ = d.due.try_remove(0)
+        // The next look finds it again.
+        if session_held(tree, active, pool, files) { continue }
+        session_start(mut d, mut pool, tree, now)
+        return changed
+    }
+    if d.asking {
+        sessions_ask(mut d, port, now, mut scratch)
+        if d.asking || d.trees.is_empty() { return changed }
+        let .Some(here) = session_owners(snapshot, d.projects, d.mine) else { return changed }
+        let mains: Vec<str> = []
+        for bot in here.keys_view() { mains.push(std.sys.Fs.resolve(here.lookup(bot) ?? "") ?? "") }
+        // Only a repository beside the bots' own folders is one that this
+        // runner made worktrees for.
+        for i in 0..d.trees.len() {
+            let main = std.sys.Fs.resolve(d.trees[i].main) ?? ""
+            let place = std.sys.Fs.resolve(bot_projects(d.projects, d.trees[i].bot)) ?? ""
+            if d.trees[i].why.is_empty() && (std.path.parent(main) ?? "") != place { main = "" }
+            if main.is_empty() { mains.push("") }
+            d.trees[i].main = main
+        }
+        let moved = now >= d.moved_at
+        d.due = sessions_due(d, here, mains, moved, std.time.wall_ns() / 1000000000, now)
+        let away: u64 = 0
+        for tree in d.due { if tree.why == "moved" { away += 1 } }
+        // A full batch is followed by the next one at the next look.
+        if moved && away < SESSIONS_BATCH { d.moved_at = now + SESSIONS_AGAIN }
+        d.trees.clear()
+        return changed
+    }
+    if now < d.next { return changed }
+    d.next = now + SESSIONS_EVERY
+    d.trees = session_trees(d.projects)
+    d.closed = []
+    d.last = []
+    d.asked = 0
+    d.asking = !d.trees.is_empty()
+    changed
+}
+
+priv fn tree_sample(bot: str, task: str, used: i64) -> SessionTree {
+    SessionTree { bot: bot.clone(), task: task.clone(), path: "/p/sessions/bot-$bot/$task", main: "/p/bot-$bot", used }
+}
+
+test "finished ones go first, then a crowded bot's longest idle, then those of a bot that moved away" {
+    let d = SessionDesk { on: true }
+    for i in 0..31 { d.trees.push(tree_sample("a", "t$i", 1000 + i.to_i64())) }
+    d.trees.push(tree_sample("b", "x", 5000))
+    d.trees.push(tree_sample("gone", "old", 10))
+    d.trees.push(tree_sample("gone", "new", 99000))
+    d.closed.insert("a/t9", true)
+    d.closed.insert("gone/new", true)
+    // The hub knows of a later turn than the folder shows.
+    d.last.insert("a/t0", 90000)
+    let here: Map<str, str> = []
+    here.insert("a", "/p/bot-a")
+    here.insert("b", "/p/bot-b")
+    let due = sessions_due(d, here, ["/p/bot-a", "/p/bot-b"], true, 100000, 5)
+    let names: Vec<str> = []
+    for tree in due { names.push("${tree.why}:${tree.task}") }
+    assert std.text.join(names, " ") == "finished:t9 cap:t1 moved:old"
+    // One that had to stay is left alone for a while, and still fills a place.
+    d.kept.insert("/p/sessions/bot-a/t9", 10)
+    due = sessions_due(d, here, ["/p/bot-a", "/p/bot-gone"], true, 100000, 5)
+    names.clear()
+    for tree in due { names.push("${tree.why}:${tree.task}") }
+    assert std.text.join(names, " ") == "cap:t1 cap:t2"
+    assert sessions_due(d, here, [], false, 100000, 5).len() == 2
+}
+
+test "no bot counts as moved away before the hub has said who works here" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert session_owners(.Null, "/p", "r").is_none() && session_owners(json("{}"), "/p", "r").is_none()
+        let .Some(here) = session_owners(json(r#"{"assignments":[{"bot":"a","runner_id":"r"},{"bot":"b","runner_id":"other"},{"bot":"c"}]}"#), "/p", "r") else { assert false; return }
+        assert here.contains("a") && !here.contains("b") && here.contains("c")
+    }
+}
+
+test "a folder that anything of this runner uses is never taken" {
+    provide { std.sys.SystemFs } {
+        let tree = tree_sample("fixture", "t1", 0)
+        let turn = real_sample("codex")
+        turn.bot = "fixture"
+        turn.attempt = json(r#"{"id":"a","lane":"task:t2","task":{"id":"t2"}}"#)
+        let pool = Pool {}
+        let files = RealPublish {}
+        let active: Vec<Turn> = [turn]
+        assert !session_held(tree, active, pool, files)
+        active[0].attempt = json(r#"{"id":"a","lane":"task:t1"}"#)
+        assert session_held(tree, active, pool, files)
+        active[0].attempt = json(r#"{"id":"a","lane":"main","task":{"id":"t2","session_task_id":"t1"}}"#)
+        assert session_held(tree, active, pool, files)
+        active[0].attempt = json(r#"{"id":"a","lane":"main"}"#)
+        active[0].provider.cwd = "/p/sessions/bot-fixture/t1/src"
+        assert session_held(tree, active, pool, files)
+        active[0].provider.cwd = "/p/sessions/bot-fixture/t10"
+        assert !session_held(tree, active, pool, files)
+        files.waiting.push(PublishOrder { attempt: "b", text: r#"{"root":"/p/sessions/bot-fixture/t1"}"# })
+        assert session_held(tree, active, pool, files)
+        files.waiting.clear()
+        files.running = true
+        assert session_held(tree, active, pool, files)
+    }
+}

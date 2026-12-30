@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
 
@@ -58,6 +60,127 @@ static int32_t as_opener(int32_t who) {
     int32_t before = dev_act_now();
     if (who != before) dev_act_back(who);
     return before;
+}
+
+/* Room that is kept for the turns that already run. New work begins only while
+ * it is there. When the disk is full it is given up, so that what those turns
+ * say and how they end can still be saved. */
+#define RESERVE "reserve"
+enum { RESERVED = 16 << 20 };
+
+static int64_t steady_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int reserved(void) {
+    struct stat st;
+    return !lstat(RESERVE, &st) && S_ISREG(st.st_mode) && st.st_size == RESERVED;
+}
+
+static int reserve(void) {
+    if (unlink(RESERVE) && errno != ENOENT) return 0;
+    int fd = open(RESERVE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+#ifdef __APPLE__
+    fstore_t want = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_length = RESERVED};
+    int ok = fcntl(fd, F_PREALLOCATE, &want) != -1 && !ftruncate(fd, RESERVED);
+#else
+    int ok = !posix_fallocate(fd, 0, RESERVED);
+#endif
+    close(fd);
+    if (!ok) (void)unlink(RESERVE);
+    return ok;
+}
+
+/* 1 while new work can be saved, looked at twice a second. A filesystem that
+ * cannot tell or cannot set room aside is judged by its free space alone. */
+int32_t blood_store_room(void) {
+    static int64_t next;
+    static int32_t room = 1;
+    int64_t now = steady_ms();
+    if (now < next) return room;
+    next = now + 500;
+    struct statvfs space;
+    if (statvfs(".", &space)) return room = 1;
+    uint64_t left = (uint64_t)space.f_bavail * space.f_frsize;
+    int held = reserved();
+    if (!held && left >= 2 * (uint64_t)RESERVED) return room = reserve() || left >= 3 * (uint64_t)RESERVED;
+    return room = held && left >= RESERVED / 4;
+}
+
+/* The same question about another runner's state folder, which this only looks
+ * at. A version that is tried there cannot work, or say so, without room. */
+int32_t blood_store_room_in(const char *folder, size_t n) {
+    char path[PATH_MAX];
+    if (!n || n + sizeof "/" RESERVE > sizeof path) return 1;
+    memcpy(path, folder, n);
+    path[n] = 0;
+    struct statvfs space;
+    if (statvfs(path, &space)) return 1;
+    memcpy(path + n, "/" RESERVE, sizeof "/" RESERVE);
+    struct stat st;
+    int held = !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size == RESERVED;
+    return (uint64_t)space.f_bavail * space.f_frsize >= (held ? RESERVED / 4 : 2 * (uint64_t)RESERVED);
+}
+
+/* Under every write of the store. A full disk first costs the reserve. Then
+ * the write waits a little, since leases are renewed meanwhile, and after one
+ * such wait in vain the next writes fail at once until one succeeds. */
+typedef ssize_t (*put_fn)(int, const void *, size_t, off_t);
+typedef ssize_t (*append_fn)(int, const void *, size_t);
+static put_fn put_at[2];
+static append_fn put_next;
+static int in_vain, starved;
+
+static int again(ssize_t wrote, int64_t *until) {
+    if (wrote >= 0) { in_vain = 0; return 0; }
+    if (errno != ENOSPC && errno != EDQUOT) return 0;
+    int why = errno;
+    if (!unlink(RESERVE)) return 1;
+    int64_t now = steady_ms();
+    if (!*until) *until = now + 10000;
+    if (in_vain || now >= *until) {
+        in_vain = starved = 1;
+        errno = why;
+        return 0;
+    }
+    struct timespec pause = {.tv_nsec = 50000000};
+    nanosleep(&pause, NULL);
+    return 1;
+}
+
+static ssize_t guarded(put_fn put, int fd, const void *from, size_t n, off_t at) {
+    int64_t until = 0;
+    ssize_t wrote;
+    do wrote = put(fd, from, n, at); while (again(wrote, &until));
+    return wrote;
+}
+static ssize_t guarded_pwrite(int fd, const void *from, size_t n, off_t at) { return guarded(put_at[0], fd, from, n, at); }
+static ssize_t guarded_pwrite64(int fd, const void *from, size_t n, off_t at) { return guarded(put_at[1], fd, from, n, at); }
+static ssize_t guarded_write(int fd, const void *from, size_t n) {
+    int64_t until = 0;
+    ssize_t wrote;
+    do wrote = put_next(fd, from, n); while (again(wrote, &until));
+    return wrote;
+}
+
+/* 1 once a write has failed for want of room. */
+int32_t blood_store_starved(void) { return starved; }
+
+/* Only for a real runner, whose folder is its own. Before the first open. */
+int32_t blood_store_guard(void) {
+    sqlite3_vfs *vfs = sqlite3_vfs_find(NULL);
+    if (put_next || !vfs || vfs->iVersion < 3 || !vfs->xSetSystemCall || !vfs->xGetSystemCall) return 0;
+    put_next = (append_fn)vfs->xGetSystemCall(vfs, "write");
+    put_at[0] = (put_fn)vfs->xGetSystemCall(vfs, "pwrite");
+    put_at[1] = (put_fn)vfs->xGetSystemCall(vfs, "pwrite64");
+    int set = 0;
+    if (put_next) set += !vfs->xSetSystemCall(vfs, "write", (sqlite3_syscall_ptr)guarded_write);
+    if (put_at[0]) set += !vfs->xSetSystemCall(vfs, "pwrite", (sqlite3_syscall_ptr)guarded_pwrite);
+    if (put_at[1]) set += !vfs->xSetSystemCall(vfs, "pwrite64", (sqlite3_syscall_ptr)guarded_pwrite64);
+    return set > 0;
 }
 
 /* One compiled statement. A kept one owns its text and returns to its slot.

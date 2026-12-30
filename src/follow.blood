@@ -143,7 +143,7 @@ test "a pin or an opt-out stops an update in either place" {
 
 // Without --apply this only proves that the release is good. A supervised
 // runner sees the handoff file, finishes its work and exits for its service
-// manager to start the new binary.
+// manager. The installed version then tries the new one, see trial_run.
 priv fn update_command(r: Registration, args: Vec<str>) -> u8
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let options = read_options(args, 1, ["--target", "--releases", "--install"], ["--apply", "--rollback", "--follow"])
@@ -165,11 +165,21 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
     let running = std.sys.Fs.exists(state) ?? false
     if running {
         let held = Local.hold(std.path.join(state, "update-process.lock"))
+        if held == 0 && rollback && read_trial(state).state == "trial" && Local.write_new(std.path.join(state, TRIAL_TAKEN_BACK), "") == 1 {
+            // The version before it is watching the new one, and undoes it.
+            return if output("{\"target\": \"previous\", \"install\": ${std.json.encode(install)}, \"verified\": false, \"applied\": true}") { 0 } else { 1 }
+        }
         if held == 0 { return give_up("Another update of this runner is in progress") }
         if held < 0 { return give_up("cannot open the update lock in $state") }
     }
     let label = if rollback { "previous" } else { target.clone() }
-    if rollback {
+    // Without a state folder no runner has worked here, and nothing is on trial.
+    let trial = running && !rollback && (std.sys.Fs.exists(install) ?? false)
+    let pending = if running { read_trial(state) } else { Trial {} }
+    let withdrawn = !pending.staged.is_empty() && pending.state == "trial"
+    if rollback && withdrawn {
+        undo_trial(pending, "an operator took it back")
+    } else if rollback {
         if Local.swap("$install.previous", install) != 1 { return give_up("there is no previous binary to restore beside $install") }
     } else {
         let trust = Trust {}
@@ -179,7 +189,11 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
         } else if !releases.starts_with("http://127.0.0.1:") { return usage_error("releases must come from an https:// address") }
         let staged = stage_release(releases, target, install, trust.path)
         let problem = staged.problem.clone()
-        if problem.is_empty() && apply && Local.swap(staged.path, install) != 1 { problem = "cannot replace $install" }
+        if problem.is_empty() && apply && trial {
+            let next = Trial { folder: state.clone(), target: target.clone(), install: install.clone(), staged: staged.path.clone() }
+            if !save_trial(next) { problem = "cannot write to $state" }
+            else if withdrawn { discard(pending.staged) }
+        } else if problem.is_empty() && apply && Local.swap(staged.path, install) != 1 { problem = "cannot replace $install" }
         if !staged.path.is_empty() && (!apply || !problem.is_empty()) { discard(staged.path) }
         if !problem.is_empty() {
             if apply || follows { record_update(state, "failed", target, problem) }
@@ -187,8 +201,8 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
         }
     }
     let changed = apply || rollback
-    if changed && running {
-        record_update(state, "healthy", label, "")
+    if changed && running && !(rollback && withdrawn) {
+        record_update(state, if trial { "updating" } else { "healthy" }, label, "")
         // The older version leaves the one that was taken back alone for a while.
         if rollback && install == canonical(own_program()) {
             record_update(state, "rolled_back", program_version(), "an operator took it back")

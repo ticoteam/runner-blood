@@ -26,6 +26,8 @@ It fails closed. The runner does not start when the range, a folder or systemd i
 
 The runner stays root. For work in a bot's folders (Git, files, starting a provider) it takes that bot's rights for the moment, so a link that a bot planted leads nowhere that the bot could not go itself. The SQLite store, the relay with the real keys and the vault are used with the runner's own rights. The code is in `src/isolation/users.c` and `src/bot_users.blood`.
 
+A bot's watchers run as the bot's user. Their credential files are in that user's folder and gone after the run. `bot.yaml` and the watcher's state are read and written with that user's rights, and what the runner has to remember of a run stays its own. The worktree of a finished task is looked over and removed as the bot too. The runner's other files, such as the notes of a crash and of an update, are in the state folder, where no bot may read, change or make anything.
+
 A bot that Tico sets up from a template gets its files from Tico's own Python, which runs as the bot's user too, also in Tico's image. It never sees the computer's registration. The runner asks the hub for what the template needs beforehand, and tells it afterwards which files changed.
 
 ## Memory

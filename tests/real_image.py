@@ -557,6 +557,44 @@ def tree_busy(suite):
         bench.halt()
 
 
+def sweep_busy(suite):
+    """A finished task's worktree stays between turns while a program of a turn on Pi may be at work in it."""
+    with image(suite) as bench:
+        answer, tree = bench.answer, "workspace/sessions/bot-other/t-old"
+
+        def closed(path, body, token):
+            if path == "runners/me/session-tasks":
+                return 200, dict(sessions=[dict(bot="other", task="t-old", status="done")])
+            return answer(path, body, token)
+
+        bench.answer = closed
+        for words in (("remote", "add", "origin", "."), ("fetch", "--quiet"), ("branch", "--quiet", "--set-upstream-to=origin/main")):
+            root_call("git", "-c", "safe.directory=*", "-C", bench.volume / "workspace/bot-other", *words)
+        root_call("chown", "-R", f"{RUNNER}:{GROUP}", bench.volume / "workspace/bot-other")
+        for name in ("own", "first"):
+            bench.script(name, "id -u\n")
+        bench.start()
+        for name, more in (("own", TICO), ("first", dict(extra=dict(lane="task:t-first", task=dict(id="t-first"))))):
+            done = bench.ended(bench.send(name, bot="other", **more), 300)
+            assert done["outcome"] == "completed", done
+        user = int(journal(bench, "own")["out"])
+        assert FIRST <= user <= LAST, user
+        # It gets its name with the program already in it. The runner looks at none whose name starts with a dot.
+        new = "workspace/sessions/bot-other/.t-new"
+        call("docker", "exec", NAME, "setpriv", "--reuid", SHARED, "--regid", GROUP, "--clear-groups", "bash", "-ec",
+             f"cd {HOME}/workspace/bot-other; git worktree add --quiet --no-track -b tico-session/t-old {HOME}/{new} origin/main")
+        with bench.program(user, new):
+            call("docker", "exec", NAME, "setpriv", "--reuid", SHARED, "--regid", GROUP, "--clear-groups", "git", "-C",
+                 f"{HOME}/workspace/bot-other", "worktree", "move", f"{HOME}/{new}", f"{HOME}/{tree}")
+            bench.wait(lambda: "task t-old is finished" in bench.said() or not bench.there(tree), 150, "the look at the worktree")
+            holds(bench.there(tree), "a task's worktree went while a program worked in it")
+            assert "stays, because a program works in it" in bench.said()
+        bench.halt()
+        bench.start()
+        eventually(lambda: not bench.there(tree), 120, "the end of the worktree")
+        bench.halt()
+
+
 def killed(suite):
     """What a killed runner's Tico-model turn wrote is given back at the next start."""
     with image(suite) as bench:
@@ -578,7 +616,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, checkouts, base_owner, base_busy, tree_busy, desk_crowd, desk_questions]
+    attacks = [pi_key, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:

@@ -55,6 +55,7 @@ void dev_users_thread(void);
 int32_t dev_users_private(void);
 uint32_t dev_users_group(void);
 int dev_leave_root(uint32_t uid, uint32_t gid, const gid_t *more, size_t count);
+void dev_users_last(void);
 
 #ifdef __linux__
 struct user { char name[NAME + 1]; uid_t uid; int kept; size_t held; gid_t groups[GROUPS]; };
@@ -159,6 +160,16 @@ static void act_as(int who) {
     /* Going on with the wrong rights is the one thing that may not happen. */
     if (!ok || (uid_t)setfsuid((uid_t)-1) != uid || (gid_t)setfsgid((gid_t)-1) != gid) abort();
     users.acting = who;
+}
+
+/* The runner itself again, in a process that is about to die. It may be called
+ * from a signal handler: every call here goes to the kernel alone. */
+void dev_users_last(void) {
+    if (!users.on || users.acting == RUNNER) return;
+    if (users.shared) (void)!privileges(users.full);
+    setfsuid(users.me);
+    setfsgid(group_of(users.me));
+    (void)!fchdir(users.state);
 }
 
 static int known(const char *name) {
@@ -927,6 +938,7 @@ uint64_t dev_users_groups(char *out, size_t cap) { if (cap) *out = '0'; return c
 int32_t dev_act(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 void dev_act_back(int32_t before) { (void)before; }
 int32_t dev_act_now(void) { return 0; }
+void dev_users_last(void) {}
 int32_t dev_users_end(void) { return 0; }
 int32_t dev_act_next(uint64_t at) { (void)at; return 0; }
 uint32_t dev_users_number(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
