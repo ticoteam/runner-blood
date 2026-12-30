@@ -34,6 +34,9 @@ def root(*command, check=True):
 
 
 def build():
+    # A part before this one on the same machine leaves its road. The kernel takes the cable of a deleted namespace
+    # away a little later, so it goes first.
+    root("ip", "link", "del", OUTSIDE, check=False)
     root("ip", "netns", "del", SPACE, check=False)
     root("ip", "netns", "add", SPACE)
     root("ip", "link", "add", OUTSIDE, "type", "veth", "peer", "name", INSIDE, "netns", SPACE)

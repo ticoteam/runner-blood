@@ -65,12 +65,14 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
 Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
 for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
 first two were measured in the small run, which does the same work there. The others
-are worked out from it.
+are worked out from it. The rush runs after `tico` on the same six machines and takes
+about 7 minutes there, so that job stays shorter than the use cases and the whole run
+should take no longer.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
 `"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`,
-and in `cases` `"workers": 1`. It is good when every job is green, each road
+and in `cases` and `rush` `"workers": 1`. It is good when every job is green, each road
 measures what it claims, every cell of all four builds has a number, and no line
 says that text was lost, repeated or refused. Its times mean nothing: one worker is
 never judged. It takes as long as the final one, because the use cases are the same.
@@ -149,6 +151,10 @@ once and in order, no piece twice on a person's stream, one run for each message
 request about a turn refused, and one commit for each turn with its own file alone,
 in the agent's checkout and at its remote.
 
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52654837865) of
+this case alone, on one machine with every build, passed all checks. All twenty turns
+ran at once, the hub's processors were 24 to 33 % busy and the runner's 33 to 41 %.
+
 What to know before reading it:
 
 - The time without the script still has Codex and the commands in it. They are the same
@@ -157,6 +163,12 @@ What to know before reading it:
   case then measures the hub.
 - A runner that keeps fewer than twenty providers starts the others again in
   `rush-warm`. The row "providers started" shows it, and is 0 where all were kept.
+- The hub sometimes has work of its own. In that run it used 12 s of processor time in
+  one rush and about 7 in every other, and 19 of 20 requests took up to 151 ms there and
+  not 20 to 31. It was the last build's turn, five minutes after the hub had started.
+  Each build comes last on another machine, so look at the hub's rows beside a surprise.
+- The stand-in does not know some addresses that Codex asks beside the model, for
+  plugins, settings and usage, and answers 404. Codex works on, with a few more requests.
 - Processor time is divided between runner and providers by samples 100 ms apart, so
   what a provider used in its last moment may count for the runner. The sum of the
   two is exact.
@@ -267,9 +279,10 @@ connections, and a road that is not what it claims stops the session.
 | cut | the long reply on the far road, which loses every packet from 3.5 to 8.5 seconds |
 | back | the short reply again, by an agent whose last turn was before those of 11 others, near road only |
 
-`back` shows what an idle provider kept for the next turn buys. Blood keeps 8. The
+`back` shows what an idle provider kept for the next turn buys. The
 old Rust runner keeps as many as the computer may run turns at once and at least 8,
-which is 20 on these machines. Compare it with `short`, whose provider is always
+which is 20 on these machines. Blood keeps 8, and from `1e2b51c` at the latest as many
+as Rust. Compare it with `short`, whose provider is always
 kept. The row "share of turns whose provider was kept" says which runner had to
 start one, and the peak memory beside it what keeping them costs. The scripted
 model starts in a few hundredths of a second and the published provider commands
