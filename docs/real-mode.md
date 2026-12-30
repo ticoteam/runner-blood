@@ -10,7 +10,7 @@ This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the
 | `status`, `adopt` | Same output and scope rules as the fixture commands. |
 | `doctor` | Checks assignments against this computer. No model calls. |
 | `run` | Holds one lock per registration, migrates older state, sends heartbeats and follows events. **It takes no work unless the registration has `"claim_work": true`.** |
-| `update --target VERSION --releases URL [--install PATH] [--apply]` | Downloads one named version, checks its SHA-256 and that it starts as that version. Only `--apply` replaces the binary, atomically, keeping the old one for `update --rollback`. |
+| `update --target VERSION --releases URL [--install PATH] [--apply]` | Downloads one named version, checks its SHA-256 and that it starts as that version. Only `--apply` goes on to use it. The installed version then starts the new one on trial, and installs it, atomically, once it has reached the hub and run for a minute. The old one stays for `update --rollback`, which also ends a trial. |
 | `service print\|install [--kind systemd\|launchd]` | Writes a user unit or launch agent. It never loads, starts or stops one. |
 | `live browser\|relay` | The [live browser and relays](live.md), one JSON command a line. `run` starts these itself. |
 | `profile add NAME [--share-operator]`, `profile list`, `profile login NAME RUNTIME` | A folder of logins that belong to the runner and not to the person. Turns, the sign-in report and a sign-out use it once it is the registration's `default_profile`. It touches this computer only. |
@@ -98,7 +98,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * State lives beside it in `state-RUNNER_ID`, with the lock, SQLite store and update status.
 * The hub URL must be an HTTPS origin. Plain HTTP is accepted only for loopback and private one-label hosts.
 * TLS is 1.2 or later with certificate and host checks always on. Roots come from `TICO_CA_BUNDLE`, then the system store, then `tico-ca-bundle.pem` beside the binary. A named bundle that cannot be read is an error, not a reason to fall back.
-* `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts the new binary. Until then, and without a manager, the running process keeps its own version and starts its helpers from the updated file.
+* `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts it again, with the new version on trial. Without a manager the running process keeps its version until somebody restarts it.
 * `"clean_caches": false` keeps every cache. `"browser": false` turns the browser off, and `"browser_window": true` shows its window.
 
 ## Upgrades on the first run
@@ -133,6 +133,6 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark.
 * On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up and keeps taking turns it cannot save. It neither starts nor reports them, so each ends as failed once its lease has lapsed three times.
-* An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
+* A new version on trial is undone when it ends three times soon after its start, or when the hub answers the version before it for 180 seconds and never hears from the new one. A computer that is offline waits. A power cut leaves the old version installed, and the trial goes on at the next start. A version that fails later than that needs `update --rollback`. What a new version changed in the store is not taken back. Without a state folder there is nothing to try a version with, and it is installed at once. A version from before trials existed cannot say that it works, so going back to one is undone as well. After a successful trial the old version waits as a small parent process until the next restart.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
 * `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.

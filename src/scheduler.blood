@@ -897,7 +897,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
-                if live { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"))) }
+                if live {
+                    reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind")))
+                    reports.push(undone_fields(reporting, std.sys.Fs.read_text("update-status.json") ?? "", std.time.wall_ns().to_u64() / 1000000000))
+                }
                 reports.push(restart_field(restart))
                 reports.push(trees.reports.clone())
                 let kept = kept_working(pool)
@@ -920,6 +923,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     let _ = runner.commands.record(config, "runner.heartbeat", fields)
                 }
                 if ok {
+                    if live && !quiet { vouch(mut reporting) }
                     if prepared_burst(field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     if newly_ready(mut claims_clock, field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, false) }
                     jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)

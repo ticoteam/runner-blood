@@ -209,6 +209,9 @@ def updating(suite):
         assert done["outcome"] == "completed" and "slow ended with 0" in json.dumps(done), done
         second = service.pid(first, 90)
         eventually(lambda: bench.beats[-1]["version"] == NEW.decode(), 60, "the new version's heartbeat")
+        # It is installed once it has reached the hub and lasted for a minute.
+        assert service.installed.read_bytes() == before
+        eventually(lambda: json.loads((bench.state / "update-status.json").read_text())["state"] == "healthy", 120, "the end of the trial")
         assert service.installed.read_bytes() != before
         assert Path(f"{service.installed}.previous").read_bytes() == before
         eventually(lambda: not alive(left), 60, "what the last turn of the old binary left")

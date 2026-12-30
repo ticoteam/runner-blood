@@ -1,0 +1,260 @@
+namespace runner
+
+// A new version is on trial until it has reached the hub. The version before
+// it stays installed until then and starts the new one as its child, so what
+// judges and undoes a bad version never depends on that version's own code.
+// Whatever ends this computer in between, the installed file still works.
+priv const TRIAL_FILE: str = "update-trial.json"
+priv const TRIAL_VOUCHED: str = "update-healthy"
+priv const TRIAL_TAKEN_BACK: str = "update-taken-back"
+priv const TRIAL_SETTLES: u64 = 60
+priv const TRIAL_LIMIT: u64 = 180
+priv const TRIAL_STARTS: u64 = 3
+priv const TRIAL_ASKS_US: u64 = 5000000
+// As long as Tico's own updater, a hub hears for this long of a failed update.
+priv const TRIAL_TOLD: u64 = 21600
+
+priv struct Trial {
+    folder: str = ""
+    target: str = ""
+    install: str = ""
+    // Empty when there is no trial.
+    staged: str = ""
+    // "trial", "keeping" while the file is installed, or "kept".
+    state: str = "trial"
+    // Starts that did not last. It is saved before each one, so that a
+    // version which takes the whole computer down is counted too.
+    tries: u64 = 0
+    settles: u64 = TRIAL_SETTLES
+    limit: u64 = TRIAL_LIMIT
+}
+
+priv fn trial_named(folder: str, body: std.json.Value) -> Trial {
+    Trial {
+        folder: folder.clone(), target: string(body, "target"), install: string(body, "install"), staged: string(body, "staged"),
+        state: string(body, "state"), tries: number(body, "tries", 0),
+        settles: number(body, "settles", TRIAL_SETTLES), limit: number(body, "limit", TRIAL_LIMIT)
+    }
+}
+
+priv fn trial_body(t: Trial) -> str {
+    let row = std.json.object()
+    row.push("target", .Str(t.target.clone()))
+    row.push("install", .Str(t.install.clone()))
+    row.push("staged", .Str(t.staged.clone()))
+    row.push("state", .Str(t.state.clone()))
+    row.push("tries", std.json.Value.from_u64(t.tries))
+    row.push("settles", std.json.Value.from_u64(t.settles))
+    row.push("limit", std.json.Value.from_u64(t.limit))
+    row.finish().encode()
+}
+
+priv fn read_trial(folder: str) -> Trial needs { std.sys.Fs } {
+    trial_named(folder, json(std.sys.Fs.read_text(std.path.join(folder, TRIAL_FILE)) ?? ""))
+}
+
+priv fn save_trial(t: Trial) -> bool needs { Local, std.sys.Fs } {
+    replace_private(std.path.join(t.folder, TRIAL_FILE), trial_body(t))
+}
+
+test "a trial survives its file and no file is no trial" {
+    let t = Trial { folder: "/f", target: "1.2.3", install: "/b/r", staged: "/b/r.staged-1", tries: 2, settles: 4, limit: 9 }
+    let back = trial_named("/f", json(trial_body(t)))
+    assert back.target == "1.2.3" && back.install == "/b/r" && back.staged == "/b/r.staged-1" && back.state == "trial"
+    assert back.tries == 2 && back.settles == 4 && back.limit == 9
+    assert trial_named("/f", json("")).staged.is_empty() && trial_named("/f", json("[1]")).staged.is_empty()
+}
+
+// The outcome is written first and the trial's record goes last. A power cut
+// in between leads to the same end at the next start.
+priv fn undo_trial(t: Trial, why: str) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    record_update(t.folder, "rolled_back", t.target, why)
+    discard(t.staged)
+    discard(std.path.join(t.folder, TRIAL_VOUCHED))
+    discard(std.path.join(t.folder, TRIAL_FILE))
+    discard(std.path.join(t.folder, TRIAL_TAKEN_BACK))
+    std.sys.Stdio.eprintln("Tico runner: version ${t.target} was undone: $why")
+}
+
+priv fn same_file(one: str, two: str) -> bool needs { std.sys.Fs } {
+    let first = std.sys.Fs.read(one) catch { _ => return false }
+    let second = std.sys.Fs.read(two) catch { _ => return false }
+    std.enc.hex_32(std.crypto.sha256(first)) == std.enc.hex_32(std.crypto.sha256(second))
+}
+
+// Install a copy. The running version keeps the file it was started from,
+// whose path it hands to its helpers.
+priv fn keep_trial(mut t: Trial) -> bool needs { Local, std.sys.Fs, std.sys.Clock } {
+    let copy = "${t.staged}.copy"
+    discard(copy)
+    let bytes = std.sys.Fs.read(t.staged) catch { _ => return false }
+    t.state = "keeping"
+    let ready = Local.write_new(copy, bytes) == 1 && Local.seal(copy) == 1 && save_trial(t)
+    if !ready || Local.swap(copy, t.install) != 1 {
+        discard(copy)
+        t.state = "trial"
+        let _ = save_trial(t)
+        return false
+    }
+    settle_trial(mut t)
+    true
+}
+
+priv fn settle_trial(mut t: Trial) needs { Local, std.sys.Fs, std.sys.Clock } {
+    record_update(t.folder, "healthy", t.target, "")
+    t.state = "kept"
+    let _ = save_trial(t)
+    discard(std.path.join(t.folder, TRIAL_VOUCHED))
+}
+
+// A later update may have a trial of its own by now. Its record stays.
+priv fn forget_trial(t: Trial) needs { std.sys.Fs } {
+    discard(t.staged)
+    if read_trial(t.folder).staged == t.staged { discard(std.path.join(t.folder, TRIAL_FILE)) }
+}
+
+// The new version says with this that a hub took its heartbeat.
+priv fn vouch(mut r: Reporting) needs { std.sys.Fs } {
+    if r.vouched { return }
+    r.vouched = true
+    if !(std.sys.Fs.exists(TRIAL_FILE) ?? false) { return }
+    let _ = try std.sys.Fs.write_durable(TRIAL_VOUCHED, "", .Stable)
+}
+
+// What a real heartbeat says of an update that did not last.
+priv fn undone_fields(r: Reporting, status: str, now: u64) -> str {
+    let row = json(status)
+    let state = string(row, "state")
+    if !r.answered || (state != "rolled_back" && state != "failed") || now >= number(row, "at", 0) + TRIAL_TOLD { return "" }
+    let error = string(row, "error")
+    let target = string(row, "target")
+    ",\"update\":{\"state\":${std.json.encode(state)},\"target\":${std.json.encode(target)},\"error\":${std.json.encode(error[0..error.floor_char_boundary(300)].to_owned())}}"
+}
+
+test "the hub hears of a failed update for six hours" {
+    let r = Reporting { answered: true }
+    let body = r#"{"state":"rolled_back","target":"1.2.3","error":"it \"ended\"","at":100}"#
+    let said = json("{\"a\":1${undone_fields(r, body, 200)}}")
+    assert string(field(said, "update"), "state") == "rolled_back" && string(field(said, "update"), "error") == "it \"ended\""
+    assert undone_fields(r, body, 100 + TRIAL_TOLD).is_empty() && undone_fields(Reporting {}, body, 200).is_empty()
+    assert undone_fields(r, r#"{"state":"healthy","at":100}"#, 200).is_empty() && undone_fields(r, "", 200).is_empty()
+}
+
+// Ask it to end at once, and make sure that it did.
+priv fn end_trial_child(pid: i64) needs { Local, std.sys.Clock } {
+    Local.trial_tell(pid, 2)
+    let since = now_us()
+    while Local.trial_wait(pid, 100) < 0 {
+        if now_us() >= since + 20000000 { Local.trial_tell(pid, 9) }
+    }
+}
+
+// Run the new version until it ends or is undone. .None means that this
+// process, which is the installed version, serves the registration itself.
+priv fn trial_run(r: Registration) -> Option<u8>
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let folder = state_folder(r)
+    if !(std.sys.Fs.exists(std.path.join(folder, TRIAL_FILE)) ?? false) { return .None }
+    // Another runner of this registration, or an update that is being made. The
+    // start that follows says so, or waits for the next one.
+    if canonical(own_program()) != read_trial(folder).install || Local.held(std.path.join(folder, "runner.lock")) != 0 { return .None }
+    if Local.hold(std.path.join(folder, "update-process.lock")) != 1 { return .None }
+    let t = read_trial(folder)
+    if t.staged.is_empty() || Local.trial_ready() != 1 { Local.let_go(); return .None }
+    if t.state == "keeping" && same_file(t.staged, t.install) { settle_trial(mut t) }
+    if t.state == "kept" {
+        forget_trial(t)
+        Local.let_go()
+        return .None
+    }
+    let problem = ""
+    // Time in which the hub answered this process but not the new version.
+    // A computer that is offline collects none.
+    let online: u64 = 0
+    let said = std.path.join(folder, TRIAL_VOUCHED)
+    let taken_back = std.path.join(folder, TRIAL_TAKEN_BACK)
+    discard(taken_back)
+    let call = Flight {}
+    defer abandon(mut call)
+    let scratch = std.bytes.Bytes.zeroed(2000000)
+    loop {
+        if !(std.sys.Fs.exists(t.staged) ?? false) { problem = "its file is gone" }
+        else if t.tries >= TRIAL_STARTS { problem = "it was started ${t.tries} times and did not last" }
+        if !problem.is_empty() { break }
+        discard(said)
+        t.tries += 1
+        if !save_trial(t) {
+            std.sys.Stdio.eprintln("Tico runner: version ${t.target} waits for the next start, because $folder cannot be written")
+            Local.let_go()
+            return .None
+        }
+        std.sys.Stdio.eprintln("Tico runner: trying version ${t.target}")
+        let pid = Local.trial_start(t.staged, r.path)
+        let born = now_us()
+        let code: i32 = if pid > 0 { -1 } else { 127 }
+        let told: i32 = 0
+        let kept = false
+        let vouched = false
+        let lasted = false
+        let keep_at: u64 = 0
+        let ask_at: u64 = born
+        let heard: u64 = 0
+        while code < 0 {
+            code = Local.trial_wait(pid, if kept { 5000 } else { 250 })
+            if code >= 0 { break }
+            let signal = Local.stopping()
+            if signal != told {
+                Local.trial_tell(pid, signal)
+                told = signal
+            }
+            if kept || told != 0 { continue }
+            let at = now_us()
+            if !vouched { vouched = std.sys.Fs.exists(said) ?? false }
+            if !lasted && at >= born + t.settles * 1000000 {
+                lasted = true
+                t.tries = 0
+                let _ = save_trial(t)
+            }
+            if std.sys.Fs.exists(taken_back) ?? false { problem = "an operator took it back" }
+            else if vouched && lasted && at >= keep_at {
+                kept = keep_trial(mut t)
+                if kept { abandon(mut call); Local.let_go() }
+                keep_at = at + 60000000
+            } else if !vouched && (at >= ask_at || call.handle.is_some()) {
+                if browser_http(mut call, r.port, "runners/assignments", "", "", at / 1000, mut scratch) is .Some(reply) {
+                    if success(reply) {
+                        // A computer that slept in between was not online.
+                        if heard != 0 { online += std.num.min<u64>(at - heard, 3 * TRIAL_ASKS_US) }
+                        heard = at
+                    } else { heard = 0 }
+                    ask_at = at + TRIAL_ASKS_US
+                }
+                if online >= t.limit * 1000000 { problem = "it did not reach the hub in ${t.limit} seconds, and the version before it did" }
+            }
+            if !problem.is_empty() {
+                end_trial_child(pid)
+                code = 0
+            }
+        }
+        if !problem.is_empty() { break }
+        if kept {
+            forget_trial(t)
+            return .Some(code.to_u8())
+        }
+        // An end that was asked for says nothing against the version.
+        let clean = code == clean_exit(true).to_i32()
+        if told != 0 || (clean && (vouched || (std.sys.Fs.exists(said) ?? false))) {
+            if t.tries > 0 { t.tries -= 1 }
+            let _ = save_trial(t)
+            return .Some(code.to_u8())
+        }
+        if clean && lasted { return .Some(code.to_u8()) }
+        std.sys.Stdio.eprintln("Tico runner: version ${t.target} ended with $code")
+        if t.tries >= TRIAL_STARTS { problem = "it ended ${t.tries} times soon after its start, the last time with $code" }
+        else { pause(1000000) }
+        if Local.stopping() != 0 { return .Some(clean_exit(true)) }
+    }
+    undo_trial(t, problem)
+    Local.let_go()
+    .None
+}
