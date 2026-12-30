@@ -23,9 +23,19 @@ HOUR = [("Delay before the first words, usually", "added", 50, MS), ("Delay befo
         ("Text on its way to the screen, slowest 1 in 20", "piece", 95, MS),
         ("Processor time of the runner, whole hour", "cpu_s", None, CPU), ("Memory of the runner at its peak", "peak_pss_mib", None, SIZE),
         ("Requests to Tico, whole hour", "requests", None, COUNT), ("Sent to Tico, whole hour", "up_mb", None, SENT)]
+RUSH = [("From the first message until the last answer is there", "all_ms", None, MS),
+        ("Of that, what the model's own script does not explain", "overhead_ms", None, MS),
+        ("First words, usually", "first", 50, MS), ("First words, slowest of the 20", "first", 100, MS),
+        ("Finished answer, usually", "complete", 50, MS), ("Finished answer, slowest of the 20", "complete", 100, MS),
+        ("Memory of the runner at its peak", "peak_pss_mib", None, SIZE), ("Memory of runner and agents at its peak", "peak_total_pss_mib", None, SIZE),
+        ("Processor time of the runner", "cpu_s", None, CPU), ("Processor time of runner and agents", "total_cpu_s", None, CPU)]
 # Where the rows come from, the title, what happens, and the lines. A place is a use case, a (road, work) of
 # tico_table.py, or a kind of trial of the runner alone.
 PAGE = [
+    ("rush", "Twenty people write to twenty agents in the same second", "How long until all twenty have their finished answer? "
+     "The runner has just started, so each agent's Codex must start too. Each agent does a small piece of coding work: it reads files, "
+     "changes one, commits, and answers with about 1,000 characters.", RUSH),
+    ("rush-warm", "The same twenty people write again", "The agents have just worked, so a runner can go on with each Codex it kept.", RUSH),
     ("hour", "A working hour", "Twelve agents on one computer: coding turns, short questions, long answers, pictures and "
      "follow-up questions, many at once. The hour passes in two minutes.", HOUR),
     ("busy", "The same hour on a busy computer", "A build keeps every processor of that computer loaded all the time.", HOUR),
@@ -59,7 +69,7 @@ PAGE = [
     ("cold", "The computer starts with a question waiting", "", [
         ("Until the runner has taken the question", "cold_claim_ms", None, MS), ("Until the agent's model runs", "cold_provider_ms", None, MS)]),
 ]
-CASES = {"hour": "working hour", "busy": "busy computer", "home": "home line", "stop": "Stop pressed", "steer": "message in a turn",
+CASES = {"rush": "20 at once", "rush-warm": "20 at once, again", "hour": "working hour", "busy": "busy computer", "home": "home line", "stop": "Stop pressed", "steer": "message in a turn",
          "update": "runner replaced", "crash": "runner killed", "big": "400 kB printed"}
 KINDS = {"code": "coding turn", "short": "short question", "follow": "follow-up", "reply": "long answer", "file": "picture"}
 TIMES = {"first": "Message posted to first text", "added": "The same without the model's own time", "complete": "Message posted to finished reply", "ending": "Model's end to finished reply",
@@ -68,11 +78,16 @@ TIMES = {"first": "Message posted to first text", "added": "The same without the
          "tool_gone": "Stop pressed to the command gone", "obeyed": "Runner told of the Stop to the command gone", "after_first": "Next message: delay before first text",
          "got": "Message posted to read by the agent", "away": "Asked to end until ended", "silence": "Longest silence in the turn",
          "other_first": "Other agent's message: delay before first text", "text_again": "Killed until text flows",
-         "reply": "Signal until the finished reply"}
-TOTALS = [("cpu_s", "Runner CPU, s", 2), ("cpu_ms", "Runner CPU a turn, ms", 0), ("peak_pss_mib", "Peak memory, runner, MiB", 1),
+         "reply": "Signal until the finished reply", "pushed": "Finished reply to the commit at the remote"}
+TOTALS = [("all_ms", "First message to last finished reply, ms", 0), ("overhead_ms", "The same without the model's script, ms", 0), ("cpu_s", "Runner CPU, s", 2), ("total_cpu_s", "CPU, runner and providers, s", 2), ("cpu_ms", "Runner CPU a turn, ms", 0), ("peak_pss_mib", "Peak memory, runner, MiB", 1),
           ("peak_total_pss_mib", "Peak memory, runner and providers, MiB", 1), ("requests", "Requests", 0), ("connections", "Connections opened", 0),
           ("up_mb", "Sent, MB", 2), ("up_kb", "Sent a turn, kB", 1), ("down_mb", "Received, MB", 2), ("hub_cpu_s", "Hub CPU, s", 1)]
-NOTES = [("kept_providers", "Share of turns whose provider was kept", 2), ("machine_busy_percent", "Whole machine busy, %", 0)]
+NOTES = [("kept_providers", "Share of turns whose provider was kept", 2), ("machine_busy_percent", "Whole machine busy, %", 0),
+         ("script_ms", "The model's script alone, ms", 0), ("posted_ms", "First to last message posted, ms", 0),
+         ("most_at_once", "Most turns really running at once", 0), ("provider_starts", "Providers started", 0),
+         ("hub_busy_percent", "Processors of hub, road and person busy, %", 0), ("runner_busy_percent", "Processors of runner and providers busy, %", 0),
+         ("hub_p50_ms", "Hub's time for a request p50, ms", 1), ("hub_p95_ms", "Hub's time for a request p95, ms", 1),
+         ("hub_max_ms", "Hub's time for a request, slowest, ms", 0), ("model_late_ms", "Model behind its script at worst, ms", 1)]
 COUNTS = {"again": "Times the model was asked again", "runs": "Runs of the message", "lost": "Pieces of text lost with the runner",
           "lost_ms": "Age of the oldest lost piece, ms", "shown_twice": "Pieces shown again by a later run",
           "into": "Messages that went into the running turn", "sent": "Messages sent"}
@@ -132,6 +147,21 @@ def verdict(each, label, old, again, digits):
     return 0, found[1], found[2]
 
 
+def server(rows, place, names):
+    """Whether the hub had room to spare. If not, its own pace is what the lines above show, for every runner."""
+    mine = [row["totals"] for row in rows if row["kind"] == "case" and row.get("case") == place and "failed" not in row]
+    if not mine:
+        return
+    most = "; ".join(f"{name} {min(row['totals']['most_at_once'] for row in those)}" for label, name in names.items()
+                     if (those := [row for row in rows if row.get("case") == place and row["build"] == label and "failed" not in row]))
+    top = lambda key: max(row[key] for row in mine)
+    print(f"\nMost turns really running at once, on the machine with the fewest: {most}. Tico's server and the person used at most "
+          f"{top('hub_busy_percent'):.0f} % of their processors, the runner and its agents {top('runner_busy_percent'):.0f} % of theirs. "
+          f"19 of 20 requests were answered by the server within {top('hub_p95_ms'):.0f} ms.")
+    if top("hub_busy_percent") > 80:
+        print("\n**Tico's server had no room to spare in at least one round, so this case cannot tell the runners apart there.**")
+
+
 def page(config, rows):
     old, again, builds = config.get("old"), config.get("again"), config["builds"]
     if not old:
@@ -153,7 +183,8 @@ def page(config, rows):
     for row in rows:
         if "failed" in row and row["kind"] in ("case", "tico"):
             what = row.get("case") or f"one turn at a time, {row['road']} road"
-            print(f"**{names.get(row['build'], 'Old Rust')} did not finish on machine {row['worker']} ({what}). See the end of the tables.**\n")
+            how = "broke a check, so it has no time," if row.get("wrong") else "did not finish"
+            print(f"**{names.get(row['build'], 'Old Rust')} {how} on machine {row['worker']} ({what}). See the end of the tables.**\n")
     totals = {label: ([], []) for label in names}
     for place, title, story, lines in PAGE:
         shown, less_done = [], left_out(rows, place)
@@ -195,9 +226,11 @@ def page(config, rows):
         for label in names:
             if label in less_done:
                 print(f"\n**{names[label]} sent no picture, so it did less work than the others here. No lower number of it counts as better.**")
+        if place in ("rush", "rush-warm"):
+            server(rows, place, {old: "Old Rust", **names})
         bad = {}
         for row in rows:
-            if row.get("wrong") and reader(place, "", None)[0](row):
+            if row.get("wrong") and "failed" not in row and reader(place, "", None)[0](row):
                 bad.setdefault(row["build"], []).append(row)
         for label, those in bad.items():
             print(f"\n**{names.get(label, 'Old Rust')}: text lost, repeated or out of order, or a wrong ending, in {len(those)} of its rounds. "
@@ -274,7 +307,8 @@ def details(config, rows):
                            if sum(row["no_picture"] for row in homes if row["build"] == label)) or "none") + ".")
     wrong, failed = [row for row in good if row["wrong"]], [row for row in rows if "failed" in row]
     print(f"\n{sum(row['turns'] for row in good)} turns and things, {len(failed)} use cases failed. "
-          + ("Nothing was lost, repeated or out of order, but for what a killed runner takes with it." if not wrong else "Wrong:"))
+          + ("Nothing was lost, repeated or out of order, but for what a killed runner takes with it."
+             if not wrong and not any(row.get("wrong") for row in failed) else "Wrong:"))
     for row in wrong:
         print(f"- worker {row['worker']}, {row['build']}, {CASES[row['case']]}: {'; '.join(row['wrong'][:5])}")
     for row in failed:

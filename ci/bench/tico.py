@@ -142,8 +142,9 @@ def picture(path, name):
                      + chunk(b"IDAT", zlib.compress(lines, 1)) + chunk(b"IEND", b""))
 
 
-def computer_of(real_hub, company, build, python):
-    """The real hub suite's computer, with its runner in the namespace and the scripted model for Codex."""
+def computer_of(real_hub, company, build, python, providers=None):
+    """The real hub suite's computer, with its runner in the namespace and the scripted model for Codex. With `providers`,
+    the program files of a real one, whoever asks puts its command there."""
 
     class Computer(real_hub.Computer):
         def start(self):
@@ -162,7 +163,7 @@ def computer_of(real_hub, company, build, python):
                 assert self.process.poll() is None and time.monotonic() < end, "the runner did not start"
                 time.sleep(.01)
             self.pid = int(said.read_text())
-            self.probe = subprocess.Popen(["sudo", "-n", sys.executable, "-B", HERE / "probe.py", str(self.pid), python],
+            self.probe = subprocess.Popen(["sudo", "-n", sys.executable, "-B", HERE / "probe.py", str(self.pid), *(providers or [python])],
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             assert self.probe.stdout.readline() == "ready\n", "the probe did not start"
             return self
@@ -208,8 +209,9 @@ def computer_of(real_hub, company, build, python):
     company.computers.append(made)
     for name in ("turns", "pictures"):
         (made.root / name).mkdir()
-    (made.bin / "codex").write_text(f"#!{python} -IS\nimport runpy, sys\nsys.argv.insert(1, {str(made.root)!r})\n"
-                                    f"runpy.run_path({str(HERE / 'codex.py')!r}, run_name='__main__')\n")
+    if not providers:
+        (made.bin / "codex").write_text(f"#!{python} -IS\nimport runpy, sys\nsys.argv.insert(1, {str(made.root)!r})\n"
+                                        f"runpy.run_path({str(HERE / 'codex.py')!r}, run_name='__main__')\n")
     if build["kind"] == "rust":
         # The Rust runner reads files of its own revision's checkout.
         made.env["TICO_ROOT"] = str(build["folder"] / "source")

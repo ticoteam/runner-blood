@@ -82,12 +82,13 @@ def cut(road, off):
                      f"tc qdisc change dev {OUTSIDE} {shape(road, 'down', lost)}")
 
 
-def inside(command, env, cwd, pid=None, **options):
-    """Start a program in the namespace as this user. `pid` is where its own process number is written."""
+def inside(command, env, cwd, pid=None, cpus=None, **options):
+    """Start a program in the namespace as this user. `pid` is where its own process number is written, and `cpus` are
+    processors for this one alone."""
     spec = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     with spec:
         json.dump(dict(command=[str(word) for word in command], env=env, cwd=str(cwd), uid=os.getuid(), gid=os.getgid(),
-                       groups=os.getgroups(), pid=pid and str(pid), cpus=CPUS), spec)
+                       groups=os.getgroups(), pid=pid and str(pid), cpus=cpus or CPUS), spec)
     return subprocess.Popen(["sudo", "-n", sys.executable, "-B", str(Path(__file__).resolve()), "enter", spec.name], **options)
 
 

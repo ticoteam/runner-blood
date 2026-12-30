@@ -2,7 +2,8 @@
 
 It runs as root, because a runner may hide its files in /proc from its own user.
 The stand-in provider is recognised by its program file and kept apart, with
-everything it starts: only its memory is reported, in a number of its own. One
+everything it starts: its memory and its processor time are numbers of their own.
+PROVIDER_EXE may be several files. One
 command a line on stdin: `mark` answers with a full reading, `seen` with
 every sample taken since the start, and `stop` does the same and ends."""
 import json
@@ -45,27 +46,49 @@ class Tree:
     def __init__(self, root, provider):
         self.root, self.provider = root, provider
         self.own, self.providers, self.tids, self.names = [root], [], set(), set()
+        # Each provider the runner started, with what it and all it started had used when last seen, and those that ended.
+        self.heads, self.started, self.ended_ms = {}, set(), 0
 
     def scan(self):
-        children = {}
+        children, heads = {}, {}
         for name in os.listdir("/proc"):
             row = stat(name) if name.isdigit() else None
             if row:
                 children.setdefault(row[0], []).append(int(name))
-        own, providers, queue = [], [], [(self.root, False)]
+        own, providers, queue = [], [], [(self.root, 0)]
         while queue:
-            pid, lent = queue.pop()
+            pid, lent = queue.pop()  # `lent` is the provider it belongs to
             try:
-                lent = lent or os.readlink(f"/proc/{pid}/exe") == self.provider
+                if not lent and os.readlink(f"/proc/{pid}/exe") in self.provider:
+                    lent, heads[pid] = pid, []
             except OSError:
                 pass
             (providers if lent else own).append(pid)
+            if lent:
+                heads[lent].append(pid)
             queue += [(child, lent) for child in children.get(pid, [])]
         self.own, self.providers = own, providers
+        for pid in heads.keys() - self.started:
+            if "app-server" in read(f"/proc/{pid}/cmdline"):
+                self.started.add(pid)
+        self.heads = {pid: (those, self.heads.get(pid, (None, 0))[1]) for pid, those in heads.items()} | {
+            pid: held for pid, held in self.heads.items() if pid not in heads}
+        self.lent()
         for pid in own:
             for tid in {int(name) for name in listed(f"/proc/{pid}/task")} - self.tids:
                 self.names.add(read(f"/proc/{pid}/task/{tid}/comm").strip())
                 self.tids.add(tid)
+
+    def lent(self):
+        """Milliseconds used by the providers that live. One that ended goes over to its parent's ended children, and
+        what it had when last seen to `ended_ms`."""
+        for pid, (those, _) in list(self.heads.items()):
+            row = stat(pid)
+            if row is None:
+                self.ended_ms += self.heads.pop(pid)[1]
+                continue
+            self.heads[pid] = those, sum(used[1] + used[2] for used in map(stat, those) if used) * 1000 / TICK
+        return sum(used for _, used in self.heads.values())
 
     def cpu(self):
         """Milliseconds used by the live processes, and by children that have ended."""
@@ -86,6 +109,7 @@ class Tree:
         disk = dict(line.split(": ") for line in read(f"/proc/{self.root}/io").splitlines())
         live, gone = self.cpu()
         return dict(at=time.monotonic_ns(), cpu_ms=live, gone_ms=gone, syncs=syncs(self), **self.size(),
+                    provider_ms=self.lent(), provider_ended_ms=self.ended_ms, provider_starts=len(self.started),
                     programs=sorted(read(f"/proc/{pid}/comm").strip() for pid in self.own),
                     providers=len(self.providers), written=int(disk.get("write_bytes", 0)),
                     write_calls=int(disk.get("syscw", 0)))
@@ -125,7 +149,7 @@ def machine():
 
 
 def main():
-    tree, samples, count = Tree(int(sys.argv[1]), sys.argv[2]), [], 0
+    tree, samples, count = Tree(int(sys.argv[1]), sys.argv[2:]), [], 0
     trace(True)
     try:
         tree.scan()
@@ -140,6 +164,8 @@ def main():
             count += 1
             if count % 5 == 0:
                 tree.scan()
+            else:
+                tree.lent()
             busy, whole = machine()
             row = dict(at=time.monotonic_ns(), cpu_ms=tree.cpu()[0], busy=busy, whole=whole)
             samples.append(row | (tree.size() if count % 10 == 0 else {}))
