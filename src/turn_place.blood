@@ -378,7 +378,7 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         let program = own_program()
         if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + 180000) {
             drop_turn_note(t)
-            scrub_failed(mut t)
+            scrub_failed(mut pool, mut t)
             return true
         }
         t.place.scrub = "asking"
@@ -393,7 +393,7 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     for folder in texts(field(said, "staying")) {
         std.sys.Stdio.eprintln("Tico runner: ${t.bot}: the commits in $folder stay on this computer, because one may hold a secret")
     }
-    if !said.is_object() || flag(said, "unread") { scrub_failed(mut t); return true }
+    if !said.is_object() || flag(said, "unread") { scrub_failed(mut pool, mut t); return true }
     let changed = false
     for row in rows(field(said, "left")) {
         let name = string(row, "name")
@@ -406,14 +406,63 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         changed = true
     }
     if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
-    let earlier = string(said, "earlier")
+    let held = texts(field(said, "held"))
+    let unchecked = texts(field(said, "unchecked"))
+    let causes = held.clone()
+    for mark in unchecked { causes.push(mark.clone()) }
+    let news = hold_news(mut pool, t, causes, true)
     if string(said, "committed") == "secret" {
         t.place.held = true
         t.place.notes.push("not pushed: a commit made this turn contains a secret")
         std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn contains a granted secret; it was not pushed")
-    } else if earlier == "secret" { t.place.notes.push("not pushed: an earlier commit contains a secret") }
-    else if earlier == "unchecked" { t.place.notes.push(CUT_OFF.clone()) }
+    } else if any_of(news, held) { t.place.notes.push("not pushed: an earlier commit contains a secret") }
+    if any_of(news, unchecked) { t.place.notes.push(CUT_OFF.clone()) }
     true
+}
+
+priv fn any_of(some: Vec<str>, list: Vec<str>) -> bool {
+    for one in some { if list.contains(one) { return true } }
+    false
+}
+
+// How the cause begins that stands for a look without an answer. The commit
+// that the folder was on follows.
+priv const UNREAD: str = "unread "
+
+// Which causes no reply has given yet for the commits that stay here. They are
+// kept beside the files that were left out, under the folder alone.
+priv fn hold_news(mut pool: Pool, t: Turn, causes: Vec<str>, whole: bool) -> Vec<str> needs { std.sys.Fs } {
+    // The words of a turn that goes on later may reach nobody.
+    if t.yielded { return causes.clone() }
+    let place = empty_or(t.place.folder, t.bot)
+    let before = pool.left_out.lookup(place) ?? ""
+    let (news, kept) = hold_told(folder_lines(before), causes, whole)
+    let after = std.text.join(kept, "\n")
+    if after == before { return news }
+    if after.is_empty() { let _ = pool.left_out.remove(place) } else { pool.left_out.insert(place, after) }
+    let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable)
+    news
+}
+
+// The causes that are new, and all to remember. One that is gone is forgotten,
+// unless the look had no answer.
+priv fn hold_told(told: Vec<str>, causes: Vec<str>, whole: bool) -> (Vec<str>, Vec<str>) {
+    let news: Vec<str> = []
+    for cause in causes { if !told.contains(cause) { news.push(cause.clone()) } }
+    let kept = causes.clone()
+    if !whole { for cause in told { if !kept.contains(cause) && !cause.starts_with(UNREAD) { kept.push(cause.clone()) } } }
+    (news, kept)
+}
+
+test "why commits stay here is news once, and a look without an answer forgets nothing" {
+    let (first, one) = hold_told([], ["change"], true)
+    assert first == ["change"] && one == ["change"]
+    let (second, two) = hold_told(one, ["unread 1", "mark"], false)
+    assert second == ["unread 1", "mark"] && two == ["unread 1", "mark", "change"]
+    let (third, three) = hold_told(two, ["change", "mark"], true)
+    assert third.is_empty() && three == ["change", "mark"]
+    let (_, four) = hold_told(three, [], true)
+    assert four.is_empty()
 }
 
 priv const CUT_OFF: str = "not pushed: what a turn that was cut off committed is not checked for secrets yet"
@@ -444,9 +493,14 @@ priv fn mark_turn(t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
     if !marked { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: could not mark this turn's commits as unchecked") }
 }
 
-priv fn scrub_failed(mut t: Turn) needs { std.sys.Stdio } {
+priv fn scrub_failed(mut pool: Pool, mut t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
     t.place.held = true
-    t.place.notes.push(CUT_OFF.clone())
+    // Each such turn leaves a mark of its own, so only the commit tells whether
+    // this is a new one. A later look finds the marks and has no news in them.
+    let cause = "$UNREAD${written_head(t.place.folder)}"
+    let causes: Vec<str> = [cause.clone()]
+    for mark in folder_marks(t.place.folder) { causes.push(folder_leaf(mark.file)) }
+    if hold_news(mut pool, t, causes, false).contains(cause) { t.place.notes.push(CUT_OFF.clone()) }
     std.sys.Stdio.eprintln("Tico runner: ${t.bot}: what this turn changed could not be looked over; nothing was committed or pushed")
 }
 
