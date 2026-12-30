@@ -121,6 +121,7 @@ jobs:
       # The version that real-clis.yml proves.
       CODEX_VERSION: 0.180.0
       WORKER: ${{ matrix.worker }}
+      HUB_AFTER: "2b01a463ebe73f3bc5d5d1b92eb565eb7094f2b0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -151,6 +152,8 @@ jobs:
             git -C "$RUNNER_TEMP/builds/$label/source" tag "v$release"
           done
           fetch "$RUNNER_TEMP/hub" "$HUB"
+          fetch "$RUNNER_TEMP/hub-after" "$HUB_AFTER"
+          cmp "$RUNNER_TEMP/hub/backend/requirements.txt" "$RUNNER_TEMP/hub-after/backend/requirements.txt"
           python3 -m venv "$RUNNER_TEMP/hub-venv"
           python3 -m pip install --disable-pip-version-check -q uv==0.13.9
           if true; then  # as the Dockerfile makes venv-ft
@@ -176,12 +179,18 @@ jobs:
       - run: |
           export TICO_SOURCE="$RUNNER_TEMP/hub" TICO_PYTHON="$RUNNER_TEMP/hub-venv/bin/python"
           export CODEX_FOLDER="$RUNNER_TEMP/codex"
-          if [ $((WORKER % 2)) = 1 ]; then export HUB_APART=1; fi
           export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/tico-screen-relay"
           # The system's own Python, which root can also run: it enters the namespace and reads /proc for the harness.
           bad=0
-          for part in $PARTS; do
-            /usr/bin/python3 -B "ci/bench/$part.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results/$part" || bad=1
+          # Both hubs on one machine, and every other machine in the other order.
+          sides="hub hub-after"; if [ $((WORKER % 2)) = 1 ]; then sides="hub-after hub"; fi
+          for side in $sides; do
+            export TICO_SOURCE="$RUNNER_TEMP/$side"
+            echo "SIDE $side $(git -C "$TICO_SOURCE" rev-parse HEAD)"
+            into=results; if [ "$side" = hub-after ]; then into=results-after; fi
+            for part in $PARTS; do
+              /usr/bin/python3 -B "ci/bench/$part.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/$into/$part" || bad=1
+            done
           done
           exit "$bad"
       - if: "!cancelled()"
