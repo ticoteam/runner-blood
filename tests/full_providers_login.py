@@ -822,8 +822,12 @@ def unprepared():
         signed, bot, _ = readiness(hub)
         assert signed["pi"] == (False, "missing") and signed["claude"] == (True, "ready"), signed
         assert not bot["ready"] and not bot["repository_present"], bot
-        assert bot["problems"] == ["Missing bot repository or AGENTS.md", "Runtime executable is not on PATH"], bot
-        assert len(hub.beats) == 1 or json.loads(hub.beats[0])["readiness"]["bots"]["demo"] == bot, "the first report"
+        # Tico tries to bring the command. There is no npm here, so the report names the attempt or its end.
+        for beat in hub.beats:
+            told = json.loads(beat)["readiness"]["bots"]["demo"]
+            assert told.pop("problems") in [["Missing bot repository or AGENTS.md", why] for why in
+                ("Runtime executable is not on PATH", "pi (multi-provider) is installing")], beat
+            assert told == {name: value for name, value in bot.items() if name != "problems"}, "the first report"
 
 
 def plan_jobs():
