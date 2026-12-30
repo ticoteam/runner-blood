@@ -10,6 +10,7 @@ import subprocess
 from real_os import LINUX, Bench, suite
 
 TURNS, LIMIT = 60, 256
+BOTS = [f"t{number}" for number in range(1, TURNS + 1)]
 HOLD = """ulimit -Sn
 touch "@/up/$$"
 until [ -e @/go ]; do sleep .5; done
@@ -25,44 +26,46 @@ def open_files(pid):
 
 def many_turns(suite):
     """Sixty turns run at once in a service that starts with 256 open files, and each command gets the 256."""
-    answer = Bench.answer
+    with suite.bench() as bench:
+        def answer(path, body, token):
+            """Each turn is of a bot of its own, since one bot has one turn at a time in its folder."""
+            code, value = Bench.answer(bench, path, body, token)
+            if path == "runners/heartbeat":
+                value["turns_at_once"] = TURNS
+            if path == "runners/assignments":
+                value = [{**value[0], "bot": bot} for bot in BOTS]
+            if path == "jobs/claim" and value["attempt"]:
+                turn = value["attempt"]
+                turn["bot"] = turn["id"].split("-")[0]
+                turn["message"]["conversation_id"] = f"room-{turn['bot']}"
+            return code, value
 
-    def roomy(bench, path, body, token):
-        code, value = answer(bench, path, body, token)
-        if path == "runners/heartbeat":
-            value["turns_at_once"] = TURNS
-        if path == "jobs/claim" and value["attempt"]:
-            # One chat runs one turn at a time.
-            value["attempt"]["message"]["conversation_id"] = value["attempt"]["id"]
-        return code, value
-
-    Bench.answer = roomy
-    try:
-        with suite.bench() as bench:
-            up = bench.root / "up"
-            up.mkdir()
-            bench.script("hold", HOLD)
-            bench.start(prefix=["/bin/bash", "-c", f'ulimit -Sn {LIMIT} && exec "$@"', "sh"])
-            bench.beat()
-            for _ in range(TURNS):
-                bench.send("hold")
-            try:
-                bench.wait(lambda: len(list(up.iterdir())) == TURNS or bench.completions, 240, f"{TURNS} turns at once")
-            finally:
-                running, files = len(list(up.iterdir())), open_files(bench.process.pid)
-                print(f"       {running} turns at once, {files} open files", flush=True)
-            assert not bench.completions, f"a turn ended with {running} running: {list(bench.completions.values())[0]}"
-            assert files > LIMIT, f"only {files} open files, so this proves nothing"
-            (bench.root / "go").touch()
-            bench.wait(lambda: len(bench.completions) == TURNS, 240, "the end of every turn")
-            bad = [done for done in bench.completions.values() if done["outcome"] != "completed"]
-            assert not bad, bad[:2]
-            rows = [json.loads(row)["out"].strip() for row in (bench.root / "journal/hold").read_text().splitlines()]
-            assert rows == [str(LIMIT)] * TURNS, f"limits of the commands: {sorted(set(rows))}"
-            bench.stop()
-            return f"{TURNS} turns at once, {files} open files"
-    finally:
-        Bench.answer = answer
+        bench.answer = answer
+        up = bench.root / "up"
+        up.mkdir()
+        for bot in BOTS:
+            (bench.work / f"bot-{bot}").mkdir()
+        bench.script("hold", HOLD)
+        bench.start(prefix=["/bin/bash", "-c", f'ulimit -Sn {LIMIT} && exec "$@"', "sh"])
+        bench.beat()
+        idle = open_files(bench.process.pid)
+        for _ in BOTS:
+            bench.send("hold")
+        try:
+            bench.wait(lambda: len(list(up.iterdir())) == TURNS or bench.completions, 240, f"{TURNS} turns at once")
+        finally:
+            running, files = len(list(up.iterdir())), open_files(bench.process.pid)
+            print(f"       {idle} open files without a turn, {files} with {running} turns", flush=True)
+        assert not bench.completions, f"a turn ended with {running} running: {list(bench.completions.values())[0]}"
+        assert files > LIMIT, f"only {files} open files, so this proves nothing"
+        (bench.root / "go").touch()
+        bench.wait(lambda: len(bench.completions) == TURNS, 240, "the end of every turn")
+        bad = [done for done in bench.completions.values() if done["outcome"] != "completed"]
+        assert not bad, bad[:2]
+        rows = [json.loads(row)["out"].strip() for row in (bench.root / "journal/hold").read_text().splitlines()]
+        assert rows == [str(LIMIT)] * TURNS, f"limits of the commands: {sorted(set(rows))}"
+        bench.stop()
+        return f"{TURNS} turns at once, {files} open files"
 
 
 suite().run(many_turns)
