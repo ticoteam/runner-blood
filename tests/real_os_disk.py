@@ -126,12 +126,13 @@ def full(suite):
             before = precious(disk.path / "home")
             home = dict(HOME=str(disk.path / "home"))
             bench.script("say", "echo fine\n")
-            bench.script("slow", "sleep 12\necho fine\n")
+            bench.script("slow", "touch @/journal/slow-began\nsleep 12\necho fine\n")
             bench.script("talk", "for n in $(seq 4000); do echo \"line $n of a long answer that has to go somewhere\"; done\n")
             bench.start(**home)
             assert bench.ran("say")["out"] == "fine\n"
             running = bench.send("slow")
-            bench.wait(lambda: running in bench.started, 60, "the turn to start")
+            # The hub hears of a start just before its provider is launched, and the launch itself needs room.
+            bench.wait((bench.root / "journal/slow-began").exists, 60, "the turn to be at work")
             disk.fill()
             attempts = [bench.send("talk"), bench.send("say")]
             beats = len(bench.beats)
