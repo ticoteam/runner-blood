@@ -5,6 +5,100 @@ priv struct Pressure {
     psi: bool = false
     read_ms: u64 = 0
     reading: std.json.Value = .Null
+    // The last reading under the limit that leaves one more turn the least
+    // room, in percent, and what that turn adds to it. Nothing is counted
+    // while either is unknown.
+    used: f64 = -1.0
+    turn: f64 = 0.0
+    starting: Vec<Starting> = []
+    // How many other turns hold a place, from the scheduler.
+    others: u64 = 0
+    short: bool = false
+    freed_ms: u64 = 0
+}
+
+// A turn that got its place moments ago, and the memory in use at that time.
+priv struct Starting {
+    id: str
+    at: u64
+    used: f64
+}
+
+// How long a provider grows after its start. Until then a reading may not show
+// its memory, so it is counted whole.
+priv const GROWS_MS: u64 = 20000
+
+// Memory in use once the turns that just started and one more have grown.
+priv fn memory_with(p: Pressure) -> f64 {
+    let most = p.used
+    for i in 0..p.starting.len() {
+        let grown = p.starting[i].used + p.turn * (p.starting.len() - i).to_f64()
+        if grown > most { most = grown }
+    }
+    most + p.turn
+}
+
+// Forget the turns that have grown or given their place back.
+priv fn starting_kept(mut p: Pressure, active: Vec<Turn>, now: u64) {
+    let kept: Vec<Starting> = []
+    for s in p.starting {
+        if now >= s.at + GROWS_MS { continue }
+        for t in active {
+            if t.id == s.id && holds_place(t) { kept.push(s.clone()); break }
+        }
+    }
+    p.starting = kept
+}
+
+// Why this turn waits for the turns that started just before it, or "". One
+// turn alone may always start under these limits, however small they are or
+// whatever else fills them. The scheduler counts it before it asks the next.
+priv fn burst_reason(mut p: Pressure, id: str, now: u64) -> str {
+    if p.used < 0.0 || p.turn <= 0.0 { return "" }
+    for s in p.starting { if s.id == id && now < s.at + GROWS_MS { return "" } }
+    let then = memory_with(p)
+    if then >= 85.0 { p.short = true }
+    if p.others > 0 && then >= 85.0 {
+        let pct = (std.num.min<f64>(then, 100.0) + 0.5).to_u64()
+        return "computer busy: memory $pct%"
+    }
+    p.starting.push(Starting { id: id.clone(), at: now, used: p.used })
+    ""
+}
+
+test "a burst counts the memory of turns that just started" {
+    // 2 GB, 5% in use and 300 MB a turn: no reading shows any of them yet.
+    let p = Pressure { used: 5.0, turn: 14.65 }
+    for i in 0..5 {
+        assert burst_reason(mut p, "a$i", 1000).is_empty()
+        p.others = i + 1
+    }
+    assert burst_reason(mut p, "a4", 1500).is_empty() && p.starting.len() == 5
+    assert burst_reason(mut p, "a5", 1500) == "computer busy: memory 93%" && p.short
+    p.used = 78.0
+    assert !burst_reason(mut p, "a5", 2000).is_empty()
+    // Two have ended.
+    let _ = p.starting.try_remove(0)
+    let _ = p.starting.try_remove(0)
+    p.used = 49.0
+    assert burst_reason(mut p, "a5", 9000).is_empty()
+    // One turn alone starts on the smallest computer.
+    let small = Pressure { used: 79.0, turn: 29.3 }
+    assert burst_reason(mut small, "a", 1).is_empty()
+}
+
+test "a full slice holds a turn only while another has a place" {
+    let p = Pressure {}
+    let slice = json(r#"{"memory":10,"room":90,"turn":1}"#)
+    // A job that fills the slice does not keep a lone turn waiting.
+    assert pressure_reason(mut p, slice, true).is_empty() && burst_reason(mut p, "a1", 1).is_empty()
+    p.others = 1
+    assert pressure_reason(mut p, slice, true).is_empty()
+    assert burst_reason(mut p, "a2", 1) == "computer busy: memory 92%" && p.short
+    p.others = 0
+    assert pressure_reason(mut p, slice, true).is_empty() && burst_reason(mut p, "a2", 1).is_empty()
+    // A full computer holds a lone turn too.
+    assert pressure_reason(mut p, json(r#"{"memory":90,"room":90,"turn":1}"#), true) == "computer busy: memory 90%"
 }
 
 priv fn kernel_text(path: str) -> str needs { Local } {
@@ -12,6 +106,32 @@ priv fn kernel_text(path: str) -> str needs { Local } {
     let size = Local.host_text(path, mut room.slice_mut(0, 65536))
     if size <= 0 { return "" }
     std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+}
+
+// The memory of each cgroup this process is in that has a limit: a container's,
+// a service's or a slice's. A limit on any of them holds for all below it.
+priv fn memory_limits(own: str) -> std.json.Value needs { Local } {
+    let found: Vec<std.json.Value> = []
+    for line in own.split("\n") {
+        if !line.starts_with("0::/") { continue }
+        let path = line[3..line.len()].clone()
+        let parts = path.split("/")
+        let depth = parts.len()
+        while depth > 0 {
+            let dir = "/sys/fs/cgroup${std.text.join(parts.slice(0, depth), "/")}"
+            depth -= 1
+            let most = kernel_text("$dir/memory.max")
+            let high = kernel_text("$dir/memory.high")
+            if perf_uint(most.trim()).is_none() && perf_uint(high.trim()).is_none() { continue }
+            let row = std.json.object()
+            row.push("memory.max", .Str(most))
+            row.push("memory.high", .Str(high))
+            row.push("memory.current", .Str(kernel_text("$dir/memory.current")))
+            row.push("memory.stat", .Str(kernel_text("$dir/memory.stat")))
+            found.push(row.finish())
+        }
+    }
+    json(std.json.encode(found))
 }
 
 // What this computer's kernel says of its memory now. A container has its own
@@ -33,6 +153,7 @@ priv fn memory_sources() -> std.json.Value needs { Local, std.sys.Fs } {
     raw.push("meminfo", .Str(kernel_text("/proc/meminfo")))
     raw.push("memory_psi", .Str(kernel_text("/proc/pressure/memory")))
     raw.push("cgroup", cgroup.finish())
+    raw.push("limits", memory_limits(kernel_text("/proc/self/cgroup")))
     let out = std.json.object()
     out.push("perf", raw.finish())
     out.finish()
@@ -160,10 +281,14 @@ priv fn ensure_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bo
 // Synthetic samples supply the same percentages as Linux MemAvailable and
 // PSI some avg10. Neither a missing measurement nor macOS forces a hold.
 priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) -> str {
+    p.used = -1.0
     if !linux { return "" }
     let mem = field(sample, "memory").as_f64() ?? -1.0
     let psi = field(sample, "psi").as_f64() ?? -1.0
+    p.used = field(sample, "room").as_f64() ?? -1.0
+    p.turn = field(sample, "turn").as_f64() ?? 0.0
     if mem >= 0.0 { p.memory = mem >= 85.0 || (p.memory && mem >= 80.0) }
+    if mem >= 0.0 && p.memory { p.short = true }
     if psi >= 0.0 { p.psi = psi >= 10.0 || (p.psi && psi >= 5.0) }
     if (mem < 0.0 || !p.memory) && (psi < 0.0 || !p.psi) { return "" }
     let value = if mem >= 0.0 { mem } else { psi }
@@ -328,6 +453,9 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
     }
     if t.child.is_none() {
         let reason = host_pressure(mut pressure, at)
+        if reason.is_empty() && !field(t.attempt, "start_reservation_seconds").is_null() {
+            reason = burst_reason(mut pressure, t.id, at)
+        }
         if !reason.is_empty() {
             defer_start(port, mut t, reason, at)
             return false

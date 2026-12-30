@@ -293,3 +293,15 @@ test "shutdown retains an earlier eviction and stops every host once" {
     assert k.kept.is_empty() && take_stops(mut k) == [d, e]
     assert take_stops(mut k).is_empty()
 }
+
+test "a wait for memory ends the longest idle host without background work" {
+    let k = Keeper {}
+    let busy = keep(mut k, "busy", 0, true)
+    let first = keep(mut k, "a", 1, false)
+    let second = keep(mut k, "b", 2, false)
+    end_oldest(mut k)
+    assert take_stops(mut k) == [first]
+    end_oldest(mut k)
+    end_oldest(mut k)
+    assert take_stops(mut k) == [second] && k.kept.len() == 1 && k.kept[0].id == busy
+}

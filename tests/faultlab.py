@@ -506,6 +506,26 @@ class Lab:
     def said(self):
         return self.log.read_text(errors="replace")[-3000:] if self.log.exists() else ""
 
+    def about(self, attempts):
+        """What the runner said about these attempts and how each stands in its database."""
+        said = self.log.read_text(errors="replace").splitlines() if self.log.exists() else []
+        found = [line[:400] for line in said for name in attempts if name in line]
+        with tempfile.TemporaryDirectory(dir=self.root) as side:
+            for ending in ("", "-wal"):
+                if Path(f"{self.state}/runner.sqlite{ending}").exists():
+                    shutil.copy(f"{self.state}/runner.sqlite{ending}", f"{side}/db{ending}")
+            link = sqlite3.connect(f"{side}/db")
+            try:
+                for name in attempts:
+                    found += [f"{name} is saved as {row}" for row in link.execute(
+                        "SELECT phase,ack,(SELECT max(seq) FROM events WHERE attempt_id=id),substr(completion,1,300) "
+                        "FROM attempts WHERE id=?", (name,))]
+            except sqlite3.Error as error:
+                found.append(f"the database could not be read: {error}")
+            finally:
+                link.close()
+        return found
+
     def rows(self, what):
         path = self.root / "journal"
         found = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -525,9 +545,12 @@ class Lab:
     def databases(self):
         found = []
         for path in self.files():
-            with path.open("rb") as file:
-                if file.read(16) == b"SQLite format 3\0":
-                    found.append(path)
+            try:
+                with path.open("rb") as file:
+                    if file.read(16) == b"SQLite format 3\0":
+                        found.append(path)
+            except FileNotFoundError:
+                pass  # The runner removed it after it was listed.
         return found
 
     def check_databases(self):

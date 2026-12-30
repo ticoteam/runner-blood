@@ -38,10 +38,12 @@ CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
 LEAKED = "a commit that had to stay on its computer is on the origin"
+UNSEEN = "a commit that nobody looked at has a copy"
 # What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
-# reason: any other failure is one, and so is a pass, which says the entry here is out of date.
-RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON,
-                "commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": LEAKED}
+# reason: any other failure is one, and so is a pass, which says the entry here is out of date. It copies what a turn
+# commits in a checkout made in that same turn without a look. Its copies come up to five minutes apart, so either of the
+# two bots in the second case can show it first.
+RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": (LEAKED, UNSEEN)}
 
 
 def case(function):
@@ -818,13 +820,16 @@ def commit_nobody_looked_at_stays_here(company):
         for run in hub.rows("SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug):
             hub.call("POST", f"bots/{slug}/stop", dict(run_id=run["id"]))
     first.start()
-    closes.until_told("backup_error", "not checked for secrets yet")
-    moves.until_told("backup_error", "not checked for secrets yet")
-    assert not tip(origin, saved_branch(task, link)), "a commit that nobody looked at has a copy"
+    # The Rust runner may have tried its copy while the turn still ran. It then knew the secret, and goes on saying that
+    # the commit holds one, which is as true.
+    why = "secret" if company.reference else "not checked for secrets yet"
+    closes.until_told("backup_error", why)
+    moves.until_told("backup_error", why)
+    assert not tip(origin, saved_branch(task, link)), UNSEEN
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
     copied(origin, task, link, head)
-    closed_and_moved(company, first, second, closes, moves, "not checked for secrets yet")
+    closed_and_moved(company, first, second, closes, moves, why)
 
 
 @case
@@ -847,8 +852,9 @@ def cancel_mid_turn(company):
 
 @case
 def a_stop_shows_at_once(company):
-    """The runner is 40 ms there and back from the hub. A stopped turn is over for the person who watches it as soon as its
-    command is: the hub gathers what follows a first change for a quarter of a second, so the result must be the first."""
+    """The runner is 40 ms there and back from the hub. The hub has a stopped turn's result as soon as its command is over,
+    and the person who pressed Stop sees it with the first changes that follow. The hub shows the press itself at once and
+    gathers what follows for a quarter of a second, so a result that comes later than that is shown another quarter later."""
     hub, computer = company.hub, company.computer("prompt")
     line = Line(hub.port, .02)
     computer.url = line.url
@@ -857,6 +863,7 @@ def a_stop_shows_at_once(company):
     first = bot.do("prompt")
     one_answer(hub, first, "prompt")
     viewer, waits = Viewer(hub, first["conversation_id"]), dict(stopped=[], finished=[])
+    known, pressed = dict(stopped=[], finished=[]), []
     try:
         for number in range(5):
             for how in waits:
@@ -865,6 +872,7 @@ def a_stop_shows_at_once(company):
                 eventually(lambda: computer.journal("hold", name), 60, "the command never began")
                 run = attempts(hub, message)[0]
                 time.sleep(1)
+                asked = time.time()
                 if how == "stopped":
                     hub.call("POST", "bots/prompt/stop", dict(run_id=run["id"]))
                 else:
@@ -873,13 +881,18 @@ def a_stop_shows_at_once(company):
                 over = computer.journal("stopped" if how == "stopped" else "done", name)[0]["at"]
                 waits[how].append(round((shown - over) * 1000))
                 [run] = answered(hub, message)
+                known[how].append(round((datetime.fromisoformat(run["finished_at"]).timestamp() - over) * 1000))
+                if how == "stopped":
+                    pressed.append(round((shown - asked) * 1000))
                 in_order(hub, run)
                 assert (run["state"] in GOOD) == (how == "finished"), run
     finally:
         viewer.close()
         line.close()
+        print("  ms from the model's end until the hub has the result:", known)
         print("  ms from the model's end until the person sees the turn as over:", waits)
-    assert sorted(waits["stopped"])[2] < 200, waits
+        print("  ms from pressing Stop until the person sees the turn as over:", pressed)
+    assert sorted(known["stopped"])[2] < 150 and sorted(pressed)[2] < 400, (known, pressed)
 
 
 @case
@@ -1556,6 +1569,7 @@ def main():
                     reason = defects.get(function.__name__)
                     if reason and str(error).startswith(reason):
                         word = "KNOWN DEFECT"
+                        print("  " + str(error)[:400])
                         continue
                     word = "FAILED"
                     failed.append(function.__name__)

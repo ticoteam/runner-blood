@@ -727,6 +727,8 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
         else { refusal_prompt(db, enriched, t.refused_thread)? }
     if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
     prepare_acp(db, mut t)?
+    // Its time limits count from here. The turn may have waited long to start.
+    t.provider.now_ms = now_us() / 1000
     let batch = start_attempt(db, mut t, prompt)?
     if !t.refused_thread.is_empty() {
         t.provider.session_reason = "resume_failed"

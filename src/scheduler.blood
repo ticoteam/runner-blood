@@ -832,6 +832,16 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if at >= stop_at + limit { return 1 }
         }
         if parked_tick(db, mut pool, mut scratch, at / 1000)? { beat_at = 0 }
+        // Providers that wait for their next turn go first when one waits for
+        // memory, one a second.
+        if pressure.short {
+            pressure.short = false
+            if at / 1000 >= pressure.freed_ms + 1000 {
+                pressure.freed_ms = at / 1000
+                runner.lifecycle.end_oldest(mut pool.keeper)
+                retire(mut pool)
+            }
+        }
         if at >= prune_at {
             pool.keeper.limit = kept_limit(capacity, Local.open_files(), if live { Local.memory_used() } else { 0u64 })
             runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
@@ -1034,6 +1044,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         let running: u64 = 0
         for t in active { if holds_place(t) { running += 1 } }
+        starting_kept(mut pressure, active, at / 1000)
         Local.lanes_wanted(running)
         load.turns = 0
         for t in active { if t.queue.active(at) { load.turns += 1 } }
@@ -1063,6 +1074,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = empty_or(reminder, left_reminder(pool.left, active[i].bot, active[i].conversation))
             }
+            pressure.others = if held { perf_sub(running, 1) } else { running }
             if active[i].done {
                 // Only its last push is still under way.
             } else if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
