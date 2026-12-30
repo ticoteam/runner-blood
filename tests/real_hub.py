@@ -1462,8 +1462,8 @@ def old_session_folders(company):
     busy = task("folders", "busy", hold="busy")
     folder = folder_of("busy")
     eventually(lambda: computer.journal("hold", "busy"), 120, "the turn never began")
-    hub.change("UPDATE tasks SET status='closed' WHERE id=?", busy)
-    hub.change("UPDATE tasks SET status='closed' WHERE id=?", made["open"])
+    close(busy)
+    close(made["open"])
     eventually(lambda: gone("open"), 240, "the worktree of the task that ended later stays")
     assert folder.is_dir(), "a turn lost the folder it works in"
     computer.release("busy")
