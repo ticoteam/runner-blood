@@ -289,9 +289,9 @@ test "a data folder belongs to a bot by its name, and one that works here keeps 
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         let listed = json(r#"[{"bot":"one","runner_id":"me"},{"bot":"two","runner_id":"other"},{"bot":"three","config":{"folder":"site"}}]"#)
-        let homes = homes_named(listed, "me", dir.path) ?? []
+        let homes = homes_named(listed, "me", dir.path()) ?? []
         assert homes.contains("bot-one") && homes.contains("emp-one") && homes.contains("site") && !homes.contains("bot-two")
-        assert homes_named(.Null, "me", dir.path) is .None && homes_named(json("{}"), "me", dir.path) is .None
+        assert homes_named(.Null, "me", dir.path()) is .None && homes_named(json("{}"), "me", dir.path()) is .None
         std.r#test.TempDir.close_quiet(move dir)
     }
 }
@@ -517,8 +517,9 @@ priv fn caches_told(mut pass: Sweep, said: std.json.Value) {
     // The caches of other users of this computer are only in the sum.
     let freed = number(said, "freed", 0)
     if freed > counted { disk_note(mut pass, "home_cache", "", freed - counted) }
-    if field(said, "kept") is .Object { keys, .. } {
-        for name in keys {
+    if field(said, "kept") is .Object { keys, values } {
+        for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+            let name = keys[i].clone()
             let cause = match name {
                 "sign_in" => "credential_name",
                 "live_entry" => "live_file",
@@ -528,7 +529,7 @@ priv fn caches_told(mut pass: Sweep, said: std.json.Value) {
                 "use_unknown" => "in_use",
                 _ => name.clone(),
             }
-            for _ in 0..std.num.min<u64>(number(field(said, "kept"), name, 0), 100) { disk_note(mut pass, "home_cache", cause, 0) }
+            for _ in 0..std.num.min<u64>(values[i].as_u64() ?? 0, 100) { disk_note(mut pass, "home_cache", cause, 0) }
         }
     }
 }

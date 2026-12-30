@@ -372,14 +372,15 @@ def room(suite):
             assert all(os.path.lexists(path) for path in goes + stays)
             before = {path: contents(path) for path in stays if path.is_dir() and not path.is_symlink() and path != stashed / ".git"}
 
-            usual = bench.answer
-            bench.answer = lambda path, body, token: (200, dict(worktrees=listing)) if path == "runners/me/worktrees" else usual(path, body, token)
+            usual, answers = bench.answer, {"runners/me/worktrees": dict(worktrees=listing),
+                                            "config": dict(readiness_disk_cleanup_details=True)}
+            bench.answer = lambda path, body, token: (200, answers[path]) if path in answers else usual(path, body, token)
             disk.fill(leave=30 << 20)
             bench.start(TMPDIR=str(temps))
 
             def told():
                 return next((beat["readiness"]["disk_cleanup"] for beat in reversed(bench.beats)
-                             if beat.get("readiness", {}).get("disk_cleanup")), None)
+                             if beat.get("readiness", {}).get("disk_cleanup", {}).get("blocked")), None)
 
             try:
                 report = eventually(told, 120, "the hub to hear of the clean-up")

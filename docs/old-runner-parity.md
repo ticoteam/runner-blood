@@ -24,6 +24,21 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | `repositories.py` |
 | A person's own chat without the owner's Git access | Such a chat could push as the computer's owner | Every such chat | unit test in `credential_desk.blood` |
 
+These are on `disk-health`, each with a test too.
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | `real_os_disk.py`, case `room`; unit tests in `disk_sweep.blood` and `disk_desk.blood` |
+| `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | `computer_health.py`, unit tests in `health_probes.blood` and `recent_errors.blood` |
+| Load of an idle computer | The Pool cannot see what slows one down | Pool only | `computer_health.py`, unit tests in `idle_load.blood` |
+
+The clean-up keeps more than the Rust runner did:
+
+* What a bot that moved away left behind goes only when it is a checkout that its origin has whole. The Rust runner also removed loose files there.
+* A temporary folder goes only when a known tool made it. The Rust runner went by age alone.
+* An idle task's worktree with unsaved work stays. The Rust runner saved that work to a hidden reference and removed the worktree.
+* `engine` says `rust`, because the hub accepts no other name than that and `python`.
+
 ## Needed, on another branch
 
 | What is missing at `810cb9b` | Branch |
@@ -44,15 +59,12 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | M | `fallback.rs:94,571`; `harness_live.blood:346,561` |
 | `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, has no access | Common | M | `gitcred.rs:528`; `gitcred.blood`, `git_environment` |
 | API keys set on the company, computer or environment for other providers than Codex | A provider that is paid by key shows as signed out | Some companies | M | `launch.rs:138`, `signin.rs:478`; `real_env.blood:7`, `real_signin.blood:89` |
-| Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
 | Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | M | `accounts.rs:75,418`; `checkup.blood`, `check_reply` |
 | "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | M | `subscription_refresh.rs:141-311`; `account_bridge.blood:180` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
 | `upload` and `copy` in the live browser | Those two actions are refused | Occasional | M | `host.rs:573,608`; `browser_bridge.blood` |
 | Tools, mail request and warnings from `bot.yaml` | Declared tools are ignored, and Health does not say that a configuration differs | Occasional | M | `perbot.rs:28`, `readiness.rs:1108`; `real_mcp.blood:93` |
 | A person's own Codex tool servers stay out of a bot's turn | A bot gets tools that nobody gave it, and starts more slowly | Computers with a personal Codex | S-M | `hosts/codex.rs:225`; `codex.blood:71` |
-| `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | M | `readiness.rs:1477`, `readiness_extra.rs:655`; `heartbeat_fields.blood:26` |
-| Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |
 | A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stays not ready until somebody repairs it | Occasional | M | `fetchrepo.rs:262`; `bot_checkouts.blood:92` |
 | Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seems lost. It is still in Git | Once for each computer | M | `sessions.rs:1187`; `bot_folder.blood` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
@@ -83,4 +95,4 @@ Two differences are choices. The Rust runner also removed a task's worktree with
 
 These old modules were read quickly, and no difference was found in them: `drive`, `continuity`, `capture`, `redact`, `run_diagnostics`, `reap`, `turn_sweep`, `wire`, `manifest`, `cli_contract`, `hosts/pi`, `hub_paths`, `events`, `client`, `lease`, `upload_pace`, `model_subscriptions`, `tool_relay`, and the start and outline of the browser. A difference there would show in the real hub suite only for what that suite does. Whether Claude gives its reset credits to this runner's user agent, `tico-runner`, was not proven either way.
 
-These settings of the Rust runner are ignored: `TICO_RUNNER_COMPOSE`, `TICO_RUNNER_ENTRY`, `TICO_UPDATER_URL`, `TICO_UPDATER_TOKEN_FILE`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD`, `TICO_GITHUB_BOT` and `PLAYWRIGHT_BROWSERS_PATH`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
+These settings of the Rust runner are ignored: `TICO_RUNNER_COMPOSE`, `TICO_RUNNER_ENTRY`, `TICO_UPDATER_URL`, `TICO_UPDATER_TOKEN_FILE`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD` and `TICO_GITHUB_BOT`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
