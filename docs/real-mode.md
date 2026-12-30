@@ -112,7 +112,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 ## Known gaps
 
 * A compute job that asks for Docker goes to another computer. This runner claims that a plain job is kept out of Docker and to its memory (`compute_jobs_v2`) only with [a user for each bot and limits](bot-users.md#jobs). Elsewhere jobs run as the runner's own user, while the Rust runner can give them one of their own.
-* A user for each bot needs Linux and a runner that is root, and has gaps of its own, see [a user for each bot](bot-users.md). The Rust runner has one user for all bots, and gives a user per turn only to Pi and to turns on Tico models. In Tico's Docker image this runner does the same for Tico models, and Pi on other models runs as the bots' user.
+* A user for each bot needs Linux and a runner that is root, and has gaps of its own, see [a user for each bot](bot-users.md). The Rust runner has one user for all bots, and gives a user per turn only to Pi and to turns on Tico models. In Tico's Docker image this runner does the same.
 * Not built for real use, so not offered: voice, another computer as the exit for models or the browser, a second Antigravity plan, the computer's screen, burst machines, removing an account, and a virtual display for a turn.
 * A bot's `watchers` do not run. Older computers' secrets are not moved into the vault. Old session folders are not measured or removed, and a crash of the runner itself is not reported to the hub.
 * Inbox summaries are not answered with Antigravity. The Codex path is covered by unit tests only.

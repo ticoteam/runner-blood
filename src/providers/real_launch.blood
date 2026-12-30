@@ -54,6 +54,9 @@ priv struct RealTurn {
     gateway_key: str = ""
     // Where bots share a user, whether this turn has one of its own.
     own: bool = false
+    // The user it was last prepared for. The one at work is no sign of a
+    // change: the runner already works as the next one when it gets here.
+    user: str = ""
     // Where such a turn has a user of its own: whether the checkout is ready
     // for the user of now, and whether that other user ever worked in it.
     shared: bool = false
@@ -153,7 +156,7 @@ priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str
     let gateway = gateway_turn(t)
     if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
-        turn_moves(mut t, !t.real.harness.is_empty())
+        turn_moves(mut t)
         t.real.own = own_turn(t)
         t.real.harness = harness.clone()
         t.real.gateway = gateway

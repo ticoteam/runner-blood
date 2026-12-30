@@ -104,17 +104,19 @@ priv fn root_made(path: str) -> bool needs { Local, std.sys.Fs } {
 }
 
 // The runner looked after a turn as one user and goes on as the other.
-priv fn turn_moves(mut t: Turn, known: bool) needs { Local, std.sys.Fs } {
+priv fn turn_moves(mut t: Turn) needs { Local, std.sys.Fs } {
     if Local.users_on() != 2 { return }
-    if !known { t.real.shared = false }
-    let was = act_turn(t)
-    let now = Local.act(turn_user(t))
-    if was == now { return }
+    let before = t.real.user.clone()
+    t.real.user = turn_user(t)
+    if before == t.real.user { return }
     t.real.shared = false
-    t.real.root = ""
-    if t.skills.folder.is_empty() { return }
-    Local.act_back(was)
-    t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? ""
+    if !before.is_empty() {
+        t.real.root = ""
+        if !t.skills.folder.is_empty() {
+            let _ = Local.act(before)
+            t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? ""
+        }
+    }
     let _ = act_turn(t)
 }
 

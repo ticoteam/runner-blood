@@ -73,7 +73,7 @@ for line in sys.stdin:
 """
 # What a turn reaches of the checkouts it is given.
 REACH = """cd /
-for tree in "$@"; do
+for tree in $*; do
   cat $tree/AGENTS.md > /dev/null 2>&1 && echo "reached: read $tree"
   ls $tree/.git > /dev/null 2>&1 && echo "reached: list $tree"
   { echo changed >> $tree/AGENTS.md; } 2>/dev/null && echo "reached: write $tree"

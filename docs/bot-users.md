@@ -41,7 +41,17 @@ The limits of a turn do not count what its containers use. The daemon has no `no
 
 ## In Tico's Docker image
 
-The image starts its runner as `ticorun` and names the one user of all bots in `TICO_RUNNER_BOT_UID`. This runner then does as the Rust one: every turn is that user, and a turn on a Tico model has a user that no other bot has. Such a turn works in the bot's checkout through the group of all bots. Before it and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn. The Rust runner also puts each checkout in a group of its own. Here such a turn could change the files of other bots, as every other turn in the image can. Docker is not offered in the image. `tests/real_image.py` checks all this in the published image.
+The image starts its runner as `ticorun` and names the one user of all bots in `TICO_RUNNER_BOT_UID`. This runner then does as the Rust one:
+
+* Every turn is that user, except a turn on Pi or on a Tico model. Such a turn has a user that no other bot has, so nobody reads the key in its settings. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn.
+* Each checkout has a group of its own, from 30000 on, and nobody else gets in. A turn with a user of its own gets the groups of the checkouts it works in. The shared user owns every checkout, so ordinary turns can still reach those of other bots. The base repositories in `repos` stay open to the group of all bots.
+* Before such a turn and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed.
+* A person's own chat gets a copy of the bot's folder. On Pi, or where it can fall back to Pi, it has a user of its own from the start and then does not use the computer's own sign-in.
+* At the Git desk one bot holds at most 16 questions at a time, and connections that ask nothing give way. So no bot keeps the others from their tokens.
+
+A runner that is root may set `TICO_RUNNER_BOT_UID` and `TICO_RUNNER_BOT_GID` as well, on Linux and with a user from 1000 on. It then does the same outside the image.
+
+Docker is not offered in the image. `tests/real_image.py` checks all this in the published image, and that the attacks work without the protection.
 
 ## What is different with it
 
@@ -55,4 +65,4 @@ The image starts its runner as `ticorun` and names the one user of all bots in `
 
 On a hosted machine a turn started as fast with a user as without one (medians of 255 and 253 ms), and 15 ms later with a scope.
 
-`tests/real_os_bots.py` and `tests/real_os_bot_limits.py` check this with real users as root.
+`tests/real_os_bots.py` and `tests/real_os_bot_limits.py` check this with real users as root. `tests/real_apart.py` runs the ordinary real suites with it.
