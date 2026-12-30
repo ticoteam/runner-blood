@@ -1553,18 +1553,27 @@ def old_session_folders(company):
     print("  told", json.dumps(told))
     assert told[known]["count"] >= 29 and told[known]["bytes"] > 0, told
 
-    # A turn is at work in its worktree when its task ends. That one stays until the turn is over.
-    busy = task("folders", "busy", hold="busy")
-    folder = folder_of("busy")
-    eventually(lambda: computer.journal("hold", "busy"), 120, "the turn never began")
-    close(busy)
+    # Two turns are at work in their worktrees when their tasks end. The hub lets the turn of a task that is done go on,
+    # and stops the turn of one that is closed. Either way the worktree stays until its turn is over.
+    ended = {name: task("folders", name, hold=name) for name in ("busy", "cut")}
+    for name in ended:
+        folders[name] = folder_of(name)
+        eventually(lambda: computer.journal("hold", name), 120, "the turn never began")
+    hub.call("POST", f"tasks/{ended['busy']}/move", dict(to="done", why="The anvil is ready"))
+    close(ended["cut"])
     close(made["open"])
+
+    def attempt(name):
+        return hub.rows("SELECT state, finished_at FROM attempts WHERE task_id=?", ended[name])[0]
+    eventually(lambda: gone("cut"), 240, "the worktree of the turn that was stopped stays")
+    assert computer.journal("stopped", "cut"), "a turn lost the folder it worked in before it had stopped"
+    assert attempt("cut")["finished_at"] and attempt("cut")["state"] == "interrupted", attempt("cut")
     eventually(lambda: gone("open"), 240, "the worktree of the task that ended later stays")
-    assert folder.is_dir(), "a turn lost the folder it works in"
+    assert not attempt("busy")["finished_at"] and folders["busy"].is_dir(), "a turn lost the folder it works in"
     computer.release("busy")
-    over(busy)
-    assert hub.rows("SELECT state FROM attempts WHERE task_id=?", busy)[0]["state"] in GOOD
-    eventually(lambda: not folder.exists(), 240, "the worktree of the turn that is over stays")
+    over(ended["busy"])
+    assert attempt("busy")["state"] in GOOD, attempt("busy")
+    eventually(lambda: gone("busy"), 240, "the worktree of the turn that is over stays")
     assert (folders["drafted"] / "draft.txt").exists()
 
 

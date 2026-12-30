@@ -600,6 +600,48 @@ def unreadable(place):
     assert not said["unread"] and not mark.exists(), said
 
 
+def marks_out_of_sight(place):
+    """Git can read a checkout, and push from it, where the runner cannot see what it noted there. Nothing goes out then."""
+    before, meta = place.remote_head(), place.main / ".git"
+    ask = lambda **more: request(place, "scrub", **dict(dict(masks=[SECRET], run="next", granted=["1"], since=""), **more))
+    left_mark(place.main, "cut", before, ["1"])
+    place.commit(place.main, "memory/token.md", SECRET)
+    # A folder that can be used and not listed.
+    meta.chmod(0o311)
+    try:
+        said, sent = ask(), request(place, "publish")
+    finally:
+        meta.chmod(0o755)
+    assert place.remote_head() == before, ("the secret went out of a folder that cannot be listed", said, sent)
+    assert said["unread"] and list(meta.glob("tico-unchecked-*-cut")), said
+    # The repository can lie elsewhere, named by a file or by a link.
+    apart = place.root / "apart"
+    place.git("init", "-q", "--separate-git-dir", apart)
+    assert meta.is_file() and list(apart.glob("tico-unchecked-*-cut"))
+    for linked in (False, True):
+        if linked:
+            meta.unlink()
+            meta.symlink_to(apart)
+        sent = request(place, "publish")
+        assert place.remote_head() == before, ("the secret went out of a repository that lies elsewhere", linked, sent)
+        assert "not checked for secrets" in sent["notes"][0], sent
+    assert not ask()["unread"] and not list(apart.glob("tico-unchecked-*-cut"))
+    held = apart / "tico-held-commits"
+    assert held.read_text().strip()
+    # The list of what was found to hold a secret.
+    held.chmod(0)
+    try:
+        sent = request(place, "publish")
+    finally:
+        held.chmod(0o600)
+    assert place.remote_head() == before, ("the secret went out while the list could not be read", sent)
+    # Without the secret everything goes, from there too.
+    place.git("reset", "-q", "--hard", before)
+    clean = place.commit(place.main, "memory/clean.md", "clean\n")
+    sent = request(place, "publish")
+    assert place.remote_head() == clean and sent["notes"] == [], sent
+
+
 def left_mark(folder, run, since, granted):
     """What a turn that did not get to the look at its commits leaves behind."""
     name = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]
@@ -810,7 +852,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
