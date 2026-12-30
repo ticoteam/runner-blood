@@ -95,8 +95,9 @@ def signed(name, ends):
 
 CODEX_KEY = signed("first", time.time() + 86400)
 CODEX_NEXT = signed("second", time.time() + 86400)
+OPENAI_KEY = "sk-" + "Synthetic" * 4 + "Qv7xZ"
 KEYS = {"claude-code": CLAUDE_KEY, "codex": CODEX_KEY, "pi": ROUTER_KEY}
-SECRETS = [CLAUDE_KEY, CODEX_KEY, CODEX_NEXT, ROUTER_KEY, GIT_TOKEN, GH_TOKEN, RUNNER_TOKEN]
+SECRETS = [CLAUDE_KEY, CODEX_KEY, CODEX_NEXT, OPENAI_KEY, ROUTER_KEY, GIT_TOKEN, GH_TOKEN, RUNNER_TOKEN]
 MODELS = {"claude-code": "claude-opus-5-6", "codex": "gpt-6.2-sol", "pi": "deepseek-v4.1-flash"}
 COMMANDS = {"claude-code": "claude", "codex": "codex", "pi": "pi"}
 SAYS = ["The probe ", "ran and the ", "chart names Fixture Team."]
@@ -141,6 +142,7 @@ class Bench:
         self.errors, self.turns, self.grants, self.unknown = [], [], {}, set()
         self.events, self.completions, self.stops, self.tool_calls = defaultdict(list), {}, set(), []
         self.renewed, self.serial, self.process = [], 0, None
+        self.beats = []
         (root / "bin").mkdir()
         (root / "work/bot-demo").mkdir(parents=True)
         for name in ("probe", "gh"):
@@ -178,6 +180,7 @@ class Bench:
         if path == "runners/eligible":
             return 200, []
         if path == "runners/heartbeat":
+            self.beats.append(body)
             return 200, dict(turns_at_once=2, subscription_accounts=True, subscription_usage_sources=True,
                              subscription_usage_attempts=True)
         if path == "jobs/claim":
@@ -483,11 +486,41 @@ def renewed(bench):
     assert done["outcome"] == "completed" and "Signed in again." in done["text"], done
 
 
+def keyed(bench):
+    """A computer signed in with a key says so, and one signed out again says that."""
+    def codex(*words, given=""):
+        done = subprocess.run([bench.root / "bin/codex", *words], input=given, capture_output=True, text=True, timeout=30,
+                              env=dict(HOME=str(bench.root), PATH=f"{bench.root}/bin:/usr/bin:/bin"))
+        assert done.returncode == 0, (words, done.returncode, done.stdout, done.stderr)
+
+    def reported(state, detail):
+        try:
+            bench.stop()
+        finally:
+            bench.beats.clear()
+            bench.start()
+
+        def rows():
+            return [beat["readiness"]["runtimes"]["codex"] for beat in list(bench.beats)
+                    if "codex" in ((beat.get("readiness") or {}).get("runtimes") or {})]
+        bench.wait(lambda: any(row["authenticated"] != "unknown" for row in rows()), 60, "the sign-in in a heartbeat")
+        row = [row for row in rows() if row["authenticated"] != "unknown"][0]
+        assert (row["authenticated"], row["detail"]) == (state, detail), row
+        beats = json.dumps(bench.beats)
+        assert OPENAI_KEY[-5:] not in beats, "a heartbeat holds part of the key"
+
+    codex("login", "--with-api-key", given=OPENAI_KEY)
+    reported("ready", "Signed in with an API key")
+    codex("logout")
+    reported("missing", "Codex login required")
+
+
 def cases(harness):
     found = [work, warm, cold, leak, cancel, failing("error"), failing("cut")]
     if harness == "codex":
         found.append(renewed)
-    return found + [failing("expired"), failing("limit")]
+    found += [failing("expired"), failing("limit")]
+    return found + [keyed] if harness == "codex" else found
 
 
 def explain(bench, before):

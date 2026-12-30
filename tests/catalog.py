@@ -102,6 +102,8 @@ def status_checks():
         assert not bot["ready"] and row["detail"] == "Codex login required"
     row, bot = observed("codex", dict(ok=True, stdout="Logged in with API KEY", app_server_signed_out=True))
     assert bot["ready"] and row["detail"] == "Signed in with an API key"
+    row, bot = observed("codex", dict(ok=True, stdout="API key configured - discarded-marker"))
+    assert bot["ready"] and row["detail"] == "Signed in with an API key"
     listing = dict(ok=True, stdout="alpha-high Alpha (High)\nalpha-low Alpha (Low)\n")
     row, bot = observed("antigravity", listing, readiness_listed_models=True)
     assert bot["ready"] and row["detail"] == "Antigravity signed in"
