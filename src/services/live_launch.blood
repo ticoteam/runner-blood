@@ -234,11 +234,40 @@ priv fn browser_vars(root: str, darwin: bool) -> Vec<str> needs { std.sys.Env } 
         "LC_MESSAGES", "TZ", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
     }
+    if !darwin { utf8_names(mut out) }
     if !darwin {
         out.push("XDG_CONFIG_HOME=$root/.xdg/config")
         out.push("XDG_CACHE_HOME=$root/.xdg/cache")
     }
     out
+}
+
+// On Linux Chrome turns a file's name into the alphabet of the locale. A
+// service often has none, and then a page cannot read an upload with an accent
+// in its name.
+priv fn utf8_names(mut vars: Vec<str>) {
+    // The first of these that is set decides.
+    let locale = ""
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        for held in vars { if locale.is_empty() && held.starts_with("$key=") { locale = held[key.len()+1..held.len()].clone() } }
+    }
+    let low = std.text.ascii_lower_str(locale)
+    if low.ends_with("utf-8") || low.ends_with("utf8") { return }
+    let kept: Vec<str> = []
+    for held in vars { if !held.starts_with("LC_ALL=") && !held.starts_with("LC_CTYPE=") { kept.push(held.clone()) } }
+    kept.push("LC_CTYPE=C.UTF-8")
+    vars = kept
+}
+
+test "a browser reads names in UTF-8 whatever the runner's locale is" {
+    for held in ["LANG=de_DE.UTF-8", "LC_ALL=C.utf8"] {
+        let vars: Vec<str> = [held.clone()]
+        utf8_names(mut vars)
+        assert vars == [held.clone()]
+    }
+    let vars: Vec<str> = ["HOME=/h", "LC_ALL=C", "LANG=de_DE.UTF-8"]
+    utf8_names(mut vars)
+    assert vars == ["HOME=/h", "LANG=de_DE.UTF-8", "LC_CTYPE=C.UTF-8"]
 }
 
 priv fn nul_joined(parts: Vec<str>) -> std.bytes.Bytes {

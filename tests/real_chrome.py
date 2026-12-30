@@ -264,6 +264,7 @@ def uploads(b):
     encoded = base64.b64encode(data).decode()
     for at in range(0, len(encoded), 1000000):
         b.do("hold", first=at == 0, data=encoded[at:at + 1000000])
+        assert b.took < 4, ("a piece of a file waited for its rest", b.took)
     b.refuse("no_field", "upload", element=b.ref("Plain"), name="plain.bin")
     b.refuse("upload_failed", "upload", element=b.ref("Your file"), name="../plain.bin")
     # The refused one gave its bytes up.

@@ -18,9 +18,16 @@ priv struct Command {
 // One whole line, if it is here. A line too long to be a command ends the
 // program: what follows it could not be told from its rest.
 priv fn next_line(mut console: Stream) -> Command needs { Sys } {
-    let _ = stream_pull(mut console, LINE_MOST + 1)
+    // Take all that is here. A wait between two pieces of a long line would not
+    // end when the next piece comes, only when its time is over.
+    let seen: u64 = 0
     let size: u64 = console.input.len()
     let end = std.bytes.find_byte(console.input.view_of(), 0, size, 10)
+    while end == size && size <= LINE_MOST && stream_pull(mut console, LINE_MOST + 1) {
+        seen = size
+        size = console.input.len()
+        end = std.bytes.find_byte(console.input.view_of(), seen, size, 10)
+    }
     if end == size { return Command { ended: console.ended || console.failed || size > LINE_MOST } }
     let line = std.text.from_utf8_slice(console.input.view_of()[0..end]) ?? ""
     console.input.consume(end + 1)
