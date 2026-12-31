@@ -135,6 +135,8 @@ def full(suite):
             # The hub hears of a start just before its provider is launched, and the launch itself needs room.
             bench.wait((bench.root / "journal/slow-began").exists, 60, "the turn to be at work")
             disk.fill()
+            # It looks twice a second. A turn sent before that look is still taken.
+            bench.wait(lambda: "the disk is full" in bench.said(), 30, "the runner to notice that there is no room")
             attempts = [bench.send("talk"), bench.send("say")]
             beats = len(bench.beats)
             end = time.monotonic() + 30

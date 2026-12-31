@@ -101,14 +101,15 @@ priv fn same_manifest(bot: str, cfg: std.json.Value, declaration: std.json.Value
     if declaration.is_null() { return true }
     if !declaration.is_object() { return false }
     let name = text(declaration, "name")
-    if !name.is_empty() && name != bot && name != text(cfg, "name") && name != text(cfg, "shared_from") { return false }
+    if !name.is_empty() && name != bot && name != text(cfg, "name") && name != text(cfg, "shared_from") &&
+        !folder_named_from(text(cfg, "folder"), name) { return false }
     if text(cfg, "model_managed_by") == "cloud" { return true }
     let requested = text(declaration, "runtime")
     let model = text(declaration, "model")
     let harness = text(declaration, "harness")
     let same_model = model.is_empty() || model == text(cfg, "model")
     let target = runtime(resolve(cfg))
-    if (requested.is_empty() || runtime(requested) == target) && same_model { return true }
+    if (requested.is_empty() || runtime(requested) == target || requested == text(cfg, "runtime")) && same_model { return true }
     target == "antigravity" && (requested.is_empty() || requested == "gemini") &&
         (harness == target || (harness.is_empty() && model == "gemini-4-neon")) &&
         (same_model || (model == "gemini-3.8-flash" && text(cfg, "model") == "gemini-4-hydrogen"))
@@ -143,7 +144,7 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
         }
     } else if auth != "ready" && auth != "unknown" { problems.push(text(status, "detail")) }
     if !valid { problems.push("Configuration differs from server") }
-    if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
+    if present { warnings = folder_warnings(entry, id, auth == "ready" || covered || has(child(entry, "held_names"), "ANTHROPIC_API_KEY")) }
     let result = std.json.object()
     result.push("runtime", .Str(runtime(host)))
     result.push("model", .Str(text(cfg, "model")))
@@ -161,9 +162,7 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
     if child(status, "goals").is_bool() { result.push("goals", child(status, "goals")) }
     let declaration = child(entry, "manifest")
     if present && declaration.is_object() {
-        let access = child(declaration, "tools")
-        if access.is_null() { access = child(declaration, "access") }
-        let tools = declared_tools(access, child(entry, "env_names"), child(entry, "held_names"))
+        let tools = declared_tools(declared_list(declaration), child(entry, "env_names"), child(entry, "held_names"), child(entry, "reach"))
         if tools.len() > 0 { result.push("tools", tools) }
         let mail = child(declaration, "mail")
         let request = if mail.is_object() { mail_request(mail) } else { mail_request(declaration) }

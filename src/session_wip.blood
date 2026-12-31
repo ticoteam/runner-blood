@@ -1,0 +1,176 @@
+// Unsaved work of a task whose worktree made room for another. This runner and
+// the earlier one keep it the same way (see session_keep): what was in no
+// commit is under refs/tico/session-wip/<task>, in the shape of a stash, with
+// the commit it stood on, the staged files, and the files Git did not follow.
+// The next turn of that task finds all of it in place again.
+//
+// Nothing is written over and nothing is dropped. What cannot be put back
+// whole stays in Git under refs/tico/session-recovery/<task>, where the bot is
+// told to look, and is never put back a second time.
+namespace runner
+
+// In the worktree's own Git folder while the work goes back: which work, and
+// the commit that the worktree was on.
+priv const RESTORE_MARK: str = "tico-restoring"
+priv const RESTORE_FILES: u64 = 5000
+
+priv fn restore_blob(folder: str, env: Vec<str>, spec: str) -> str needs { Local, std.sys.Process } {
+    let said = work_git_for(folder, env, ["rev-parse", "--verify", "--quiet", spec.clone()], 15)
+    if said.ok { said.out.trim().clone() } else { "" }
+}
+
+// The files that Git did not follow when the work was put aside.
+priv fn restore_extras(folder: str, env: Vec<str>, sha: str) -> Option<Vec<str>> needs { Local, std.sys.Process } {
+    if restore_blob(folder, env, "$sha^3").is_empty() { return .Some([]) }
+    let said = work_git_for(folder, env, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", "$sha^3"], 60)
+    if said.ok { .Some(restore_names(said.out)) } else { .None }
+}
+
+priv fn restore_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in text.split("\0") { if !name.is_empty() { names.push(name.clone()) } }
+    names
+}
+
+test "the names of put aside files may hold any sign" {
+    assert restore_names("a b.md\0new\nline\0é\0") == ["a b.md", "new\nline", "é"] && restore_names("").is_empty()
+}
+
+// Whether the folder has anything of its own that the saved work could meet:
+// a change, or a file that Git ignores under a name of the saved work.
+priv fn restore_free(folder: str, env: Vec<str>, sha: str) -> Option<bool> needs { Local, std.sys.Fs, std.sys.Process } {
+    let state = work_git_for(folder, env, ["status", "--porcelain", "--untracked-files=all"], 60)
+    if !state.ok { return .None }
+    if !state.out.trim().is_empty() { return .Some(false) }
+    let .Some(names) = restore_extras(folder, env, sha) else { return .None }
+    let added = work_git_for(folder, env, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", sha.clone()], 60)
+    if !added.ok { return .None }
+    for name in restore_names(added.out) { names.push(name.clone()) }
+    for name in names {
+        if !is_present("$folder/$name") { continue }
+        // The bot told Git to forget a file, or wrote one where a folder was.
+        // What is there now is only the commit's, and the saved work removes it.
+        if restore_blob(folder, env, "HEAD:$name").is_empty() { return .Some(false) }
+        let own = work_git_for(folder, env, ["ls-files", "--others", "-z", "--", ":(top,literal)$name"], 60)
+        if !own.ok { return .None }
+        if !own.out.is_empty() { return .Some(false) }
+    }
+    .Some(true)
+}
+
+// Take back a restore that was cut off, so that it can start over. False when
+// the folder holds anything that is neither its commit's nor the saved work's:
+// a file cut in half, or one that somebody wrote since.
+priv fn restore_undone(folder: str, env: Vec<str>, sha: str, head: str) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    if head.is_empty() || folder_head(folder, env) != head { return false }
+    let state = work_git_for(folder, env, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], 60)
+    if !state.ok { return false }
+    let .Some(names) = restore_extras(folder, env, sha) else { return false }
+    let put: Vec<str> = []
+    let changes = changed_files(state.out)
+    if changes.len() + names.len() > RESTORE_FILES { return false }
+    for change in changes {
+        if change.code.contains("U") || change.code == "AA" || change.code == "DD" { return false }
+        if change.code == "??" {
+            if !names.contains(change.name) { names.push(change.name.clone()) }
+            continue
+        }
+        if !restore_same(folder, env, change.name, [sha.clone(), head.clone(), "$sha^2", "$sha^3"]) { return false }
+        let staged = restore_blob(folder, env, ":${change.name}")
+        let known = staged.is_empty()
+        for from in [sha.clone(), head.clone(), "$sha^2"] { if staged == restore_blob(folder, env, "$from:${change.name}") { known = true } }
+        if !known { return false }
+    }
+    for name in names {
+        let stat = std.sys.Fs.lstat("$folder/$name") catch { std.sys.IoError { .. } => continue }
+        // What is followed, or in a folder, has a name of its own above.
+        if stat.kind is .Dir || work_git_for(folder, env, ["cat-file", "blob", "$head:$name"], 60).ok { continue }
+        if !restore_same(folder, env, name, ["$sha^3", sha.clone()]) { return false }
+        put.push(name.clone())
+    }
+    if !work_git_for(folder, env, ["reset", "--quiet", "--hard", "HEAD"], 120).ok { return false }
+    // Git itself takes them away: it never follows a link out of the folder.
+    for name in put { if !work_git_for(folder, env, ["clean", "--quiet", "-f", "-x", "--", ":(top,literal)$name"], 30).ok { return false } }
+    true
+}
+
+// The file is what one of these commits holds under its name, or is as absent
+// as it is there.
+priv fn restore_same(folder: str, env: Vec<str>, name: str, commits: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    let held = ""
+    if is_present("$folder/$name") {
+        let said = work_git_for(folder, env, ["hash-object", "--", name.clone()], 30)
+        if !said.ok { return false }
+        held = said.out.trim().clone()
+    }
+    for commit in commits { if restore_blob(folder, env, "$commit:$name") == held { return true } }
+    false
+}
+
+// Put the saved work of this task back into its worktree. The answer is what
+// the bot has to know about work that stays aside, or nothing.
+priv fn session_restored(folder: str, task: str, bot: str, env: Vec<str>, mut notes: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    let place = git_folder(folder, env)
+    if place.is_empty() { return "" }
+    let saved = "refs/tico/session-wip/$task"
+    let aside = "refs/tico/session-recovery/$task"
+    let sha = restore_blob(folder, env, saved)
+    let mark = "$place/$RESTORE_MARK"
+    let why = ""
+    if is_present(mark) {
+        let (work, head) = cut_at((std.sys.Fs.read_text(mark) ?? "").trim(), " ")
+        // Without its ref the work was back whole before the runner ended.
+        if !sha.is_empty() {
+            if is_present("$place/index.lock") { let _ = try std.sys.Fs.remove("$place/index.lock") }
+            if work != sha || !restore_undone(folder, env, sha, head) { why = "putting it back was cut off" }
+        }
+        if why.is_empty() { let _ = try std.sys.Fs.remove(mark) }
+    }
+    let kept = restore_blob(folder, env, aside)
+    if !kept.is_empty() {
+        if kept == sha { let _ = work_git_for(folder, env, ["update-ref", "-d", saved, sha], 15) }
+        let _ = try std.sys.Fs.remove(mark)
+        return restore_words(aside, "it could not be put back whole")
+    }
+    if sha.is_empty() { return "" }
+    keep_unlocked(folder, place, task, env)
+    // The runner ended before it took the folder away, so all of the work is
+    // still where it was.
+    if why.is_empty() && restore_blob(folder, env, KEEP_MARK) == sha {
+        let _ = keep_dropped(folder, task, env)
+        return ""
+    }
+    if why.is_empty() {
+        let .Some(free) = restore_free(folder, env, sha) else { return restore_words(saved, "Git could not look at the checkout, so the next turn tries again") }
+        if !free { why = "the checkout has newer changes of its own" }
+    }
+    if why.is_empty() {
+        std.sys.Fs.write_durable(mark, "$sha ${folder_head(folder, env)}", .Stable) catch {
+            std.sys.IoError { .. } => return restore_words(saved, "the disk cannot be written, so the next turn tries again"),
+        }
+        let said = work_git_for(folder, env, ["stash", "apply", "--quiet", "--index", sha.clone()], 200)
+        // With the note still there, the next turn takes back what is half done.
+        if said.late { return restore_words(saved, "it took too long, so only a part of it may be here") }
+        if said.ok {
+            if work_git_for(folder, env, ["update-ref", "-d", saved, sha], 15).ok { let _ = try std.sys.Fs.remove(mark) }
+            notes.push("$bot: put back the unsaved work of task $task that was saved when its worktree made room for another")
+            return ""
+        }
+        why = "it does not fit on what the checkout holds now (${git_words(said)})"
+    }
+    // From here on it is the bot's to look at, and never put back again.
+    if !work_git_for(folder, env, ["update-ref", aside.clone(), sha.clone(), ""], 15).ok { return restore_words(saved, why) }
+    let _ = work_git_for(folder, env, ["update-ref", "-d", saved, sha], 15)
+    let _ = try std.sys.Fs.remove(mark)
+    notes.push("$bot: unsaved work of task $task from before stays in $aside, because $why")
+    restore_words(aside, why)
+}
+
+priv fn restore_words(place: str, why: str) -> str {
+    "unsaved work of this task from before is kept in Git at `$place`, because $why; see it with `git show --stat $place` and `git show --stat $place^3`, take what is missing, then delete it with `git update-ref -d $place`"
+}
+
+test "the bot is told where its earlier work is and how to finish with it" {
+    let said = restore_words("refs/tico/session-recovery/t1", "the checkout has newer changes of its own")
+    assert said.contains("newer changes") && said.contains("git update-ref -d refs/tico/session-recovery/t1")
+}

@@ -39,6 +39,22 @@ The clean-up keeps more than the Rust runner did:
 * An idle task's worktree with unsaved work stays. The Rust runner saved that work to a hidden reference and removed the worktree.
 * `engine` says `rust`, because the hub accepts no other name than that and `python`.
 
+## Needed, and built after this list
+
+These are on `turn-setup`, each with a test that fails without it.
+
+| What was missing | What a user would notice | Test |
+| --- | --- | --- |
+| Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seemed lost | `bot_folder.py`, case `earlier_work` |
+| Unsaved work of an idle task goes into Git, and its worktree makes room | With 30 such worktrees a new task had to work in the bot's own folder | `bot_folder.py`, cases `make_room` and `spare_trees` |
+| A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stayed not ready until somebody repaired it | `bot_folder.py`, case `heal`; `repositories.py` |
+| `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, had no access | `full_e2e_real_mode.py`, `real_clis.py` |
+| A person's own Codex tool servers stay out of a bot's turn | A bot got tools that nobody gave it | `real_clis.py`, unit tests in `codex_own.blood` |
+| Tools, mail request and warnings from `bot.yaml` | Declared tools were ignored, and Health did not say that a configuration differs | `manifest_reader.py`, `real_hub.py`, unit tests in `tool_servers.blood` |
+| `upload` and `copy` in the live browser | Those two actions were refused | `full_e2e_real_mode.py`, `real_chrome.py` |
+
+Four things differ from the Rust runner on purpose. A bot is told when its earlier work could not be put back, where the Rust runner only wrote it to its log. The list of all tokens, `TICO_GITHUB_TOKENS`, is not in a turn's environment, because `git` and `gh` ask for theirs. A `GH_TOKEN` that the company granted stays when the hub has no other to give. A copied login is also taken off the clipboard when the runner stops.
+
 ## Needed, and built on `logins`
 
 | What was missing | What a user would notice | How common | Test |
@@ -65,13 +81,7 @@ The clean-up keeps more than the Rust runner did:
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
 | Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | L | `harness_tools.rs:1367-2595`; `harness_live.blood:79` works on fixtures only |
-| `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, has no access | Common | M | `gitcred.rs:528`; `gitcred.blood`, `git_environment` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
-| `upload` and `copy` in the live browser | Those two actions are refused | Occasional | M | `host.rs:573,608`; `browser_bridge.blood` |
-| Tools, mail request and warnings from `bot.yaml` | Declared tools are ignored, and Health does not say that a configuration differs | Occasional | M | `perbot.rs:28`, `readiness.rs:1108`; `real_mcp.blood:93` |
-| A person's own Codex tool servers stay out of a bot's turn | A bot gets tools that nobody gave it, and starts more slowly | Computers with a personal Codex | S-M | `hosts/codex.rs:225`; `codex.blood:71` |
-| A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stays not ready until somebody repairs it | Occasional | M | `fetchrepo.rs:262`; `bot_checkouts.blood:92` |
-| Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seems lost. It is still in Git | Once for each computer | M | `sessions.rs:1187`; `bot_folder.blood` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
 
 ## Rare
@@ -94,7 +104,7 @@ The clean-up keeps more than the Rust runner did:
 | Refusing a bot's folder inside Tico's own installation | S |
 | An update that failed for want of space is tried again as soon as there is room | S |
 
-Two differences are choices. The Rust runner also removed a task's worktree with unsaved work, after it had put that work in a Git reference. This one keeps the worktree. The Rust runner asked for relay hints each minute, which this one does not need.
+One difference is a choice. The Rust runner asked for relay hints each minute, which this one does not need.
 
 ## What the comparison did not settle
 

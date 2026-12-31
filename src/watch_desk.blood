@@ -7,8 +7,6 @@ priv const WATCH_SCAN: u64 = 30000
 priv const WATCH_PARALLEL: u64 = 3
 // What a run may take besides its program: 1Password, and a hub that is slow.
 priv const WATCH_EXTRA: u64 = 420000
-// YAML is read by Tico's own Python, as the hub reads the same file.
-priv const WATCH_YAML: str = "import json,sys,yaml;d=yaml.safe_load(open(sys.argv[1],encoding='utf-8'));print(json.dumps({'watchers':d.get('watchers') if isinstance(d,dict) else None},default=str))"
 
 priv struct WatchSpec {
     name: str = ""
@@ -53,9 +51,8 @@ priv struct WatchDesk {
 
 priv fn open_watch_desk(config: std.json.Value, base: RealTurn, live: bool) -> WatchDesk needs { Local, std.sys.Fs } {
     if !live || !base.projects.starts_with("/") { return WatchDesk {} }
-    let tools = tico_tools(runner.catalog.search_order(host_env("PATH"), ""))
     WatchDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(),
-        projects: base.projects.clone(), python: tools.python.clone() }
+        projects: base.projects.clone(), python: words_python() }
 }
 
 priv fn watch_desk_busy(d: WatchDesk) -> bool { !d.runs.is_empty() }
@@ -256,16 +253,16 @@ priv fn watch_stamp_of(path: str) -> str needs { std.sys.Fs } {
     "$path:${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}"
 }
 
-// One changed declaration after another. Most bots declare nothing, and their
-// files start no Python.
+// One changed declaration after another, by the reader that Health uses too.
+// Tico's own Python reads YAML as the hub does. Most bots declare nothing.
 priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !d.reading.is_empty() {
         let step = real_run_step(mut d.reader, now)
         if step == "waiting" { return }
         let said = if step == "done" && d.reader.code == 0 { json(real_run_text(d.reader).trim()) } else { json("null") }
         real_run_stop(mut d.reader)
-        let (specs, why) = watch_specs(field(said, "watchers"))
-        if !said.is_object() { why = "bot.yaml cannot be read" }
+        let (specs, why) = watch_specs(field(field(said, "manifest"), "watchers"))
+        if !field(said, "manifest").is_object() { why = "bot.yaml cannot be read" }
         let bot = d.reading.clone()
         d.reading = ""
         // One that could not be asked is asked again.
@@ -282,8 +279,9 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
             continue
         }
         d.reader = RealRun {}
-        let args: Vec<str> = ["-I", "-c", WATCH_YAML.clone(), d.bots[i].manifest.clone()]
-        if d.python.is_empty() || !real_run_open(mut d.reader, d.python, args, d.root, real_inherited(), "", now + 20000) {
+        // A word of a command holds no line break, so the program goes in as input.
+        let args: Vec<str> = ["-I", "-", d.bots[i].folder.clone()]
+        if d.python.is_empty() || !real_run_open(mut d.reader, d.python, args, d.root, real_inherited(), BOT_READER, now + 20000) {
             watch_take(mut d, bot, stamp, [], "Tico's own Python is not on this computer")
             continue
         }

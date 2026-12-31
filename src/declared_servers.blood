@@ -1,0 +1,152 @@
+// The tool servers of one turn: the ones its bot.yaml declares, then the ones
+// that grants bring. A declared server whose key the turn does not hold is
+// left out and named, unless a grant brings the same connection.
+namespace runner
+
+priv struct ToolServer {
+    label: str
+    service: str
+    url: str
+    // The server's own address where the turn reaches it through the hub.
+    upstream: str = ""
+    env: str = ""
+    transport: str = "http"
+    headers: std.json.Value = .Null
+}
+
+priv struct ServerGap {
+    key: str
+    text: str
+}
+
+priv const DECLARED_WAIT: u64 = 15000
+
+// One connection is an address and the variable that opens it, so two accounts
+// at one address stay two.
+priv fn server_key(s: ToolServer) -> str { "${empty_or(s.upstream, s.url)} ${s.env}" }
+
+// The address in the hub for a declared server whose key the hub keeps, or
+// nothing where the server is not under the tool's own address.
+priv fn through_tool(url: str, base: str, proxy: str) -> str {
+    let root = base.clone()
+    while root.ends_with("/") { root = root[0..root.len()-1].clone() }
+    if root.is_empty() || !url.starts_with(root) { return "" }
+    let rest = url[root.len()..url.len()].clone()
+    if !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") { return "" }
+    let at = proxy.clone()
+    while at.ends_with("/") { at = at[0..at.len()-1].clone() }
+    if rest.starts_with("/") { return "$at$rest" }
+    "$at/$rest"
+}
+
+priv fn declared_servers(real: RealTurn, mut gaps: Vec<ServerGap>) -> Vec<ToolServer> {
+    let out: Vec<ToolServer> = []
+    for tool in rows(real.declared) {
+        let server = field(field(tool, "mcp"), "clean")
+        let url = string(server, "url")
+        if url.is_empty() { continue }
+        let label = empty_or(display_lower(string(tool, "service").trim()), "mcp")
+        let found = ToolServer { label: label.clone(), service: label.clone(), url: url.clone(), upstream: url.clone(),
+            env: string(tool, "env").trim().clone(), transport: empty_or(string(server, "transport"), "http"), headers: field(server, "headers") }
+        // Its only variable is its own: the reader refuses any other.
+        if field(server, "headers").encode().contains(r#"${"#) {
+            if !real.names.contains(found.env) || (real.vars.lookup(found.env) ?? "").trim().is_empty() {
+                gaps.push(ServerGap { key: server_key(found), text: "$label: MCP server not passed, ${found.env} is not granted to this bot" })
+                continue
+            }
+            for item in rows(field(real.granted, "credentials")) {
+                if string(item, "env") != found.env { continue }
+                let (key, proxy) = proxy_address(item, real.url)
+                if key.is_empty() { continue }
+                let base = string(item, "base_url")
+                found.url = through_tool(url, base, proxy)
+                if found.url.is_empty() {
+                    let name = empty_or(string(item, "tool"), empty_or(string(item, "name"), found.env))
+                    let under = if base.is_empty() { "" } else { " $base" }
+                    gaps.push(ServerGap { key: server_key(found), text: "$label: MCP server not passed. Tico holds its key, so it is reached through Tico, and its address $url is not under $name's API address$under. Set that address to the MCP server's in Library > Apps > $name" })
+                }
+                break
+            }
+            if found.url.is_empty() { continue }
+        }
+        out.push(found)
+    }
+    out
+}
+
+// True once it is known which servers the turn's folder declares. The file is
+// read by Tico's Python only when it names a server and has changed.
+priv fn declared_known(mut w: BotWords, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+    t.real.declared = .Null
+    t.real.unread_file = false
+    if page_request(t.attempt) { return true }
+    let folder = real_folder(t)
+    if folder.is_empty() || !names_server(folder) { return true }
+    if t.real.declared_by == 0 { t.real.declared_by = now + DECLARED_WAIT }
+    if w.python.is_empty() { w.python = words_python() }
+    // Every task of a bot has a folder of its own, and most are gone by now.
+    if w.known.len() > 200 && words_settled(w) { w.known = [] }
+    words_look(mut w, folder, now)
+    let _ = words_step(mut w, now)
+    let word = w.known.lookup(folder) ?? BotWord {}
+    let answered = words_read(w, folder, words_stamp(folder), now)
+    if !answered && !w.python.is_empty() && now < t.real.declared_by { return false }
+    t.real.unread_file = !answered || word.again > 0
+    t.real.declared = field(field(word.value, "manifest"), "tools")
+    true
+}
+
+priv fn names_server(folder: str) -> bool needs { std.sys.Fs } {
+    for name in ["bot.yaml", "employee.yaml"] {
+        let path = "$folder/$name"
+        if !is_present(path) { continue }
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        return text.contains("mcp")
+    }
+    false
+}
+
+priv fn declared_sample() -> RealTurn {
+    let mark = r#"${DOCS_KEY}"#
+    let real = RealTurn { active: true, url: "https://hub.example", names: ["DOCS_KEY"] }
+    real.vars.insert("DOCS_KEY", "private-value")
+    real.declared = json("[{\"service\":\" Docs \",\"env\":\"DOCS_KEY\",\"mcp\":{\"clean\":{\"url\":\"https://docs.example/mcp\",\"transport\":\"http\",\"headers\":{\"X-Key\":\"$mark\"}}}},{\"service\":\"open\",\"mcp\":{\"clean\":{\"url\":\"https://open.example/sse\",\"transport\":\"sse\"}}},{\"service\":\"plain\"},{\"service\":\"odd\",\"mcp\":{\"problem\":\"x\"}}]")
+    real
+}
+
+test "a declared server reaches the harnesses that take it and the others are named" {
+    let real = declared_sample()
+    let claude = real_servers(real, "claude-code")
+    let given = json(claude.config)
+    assert given.len() == 2 && claude.problems.is_empty() && !claude.config.contains("private-value")
+    assert string(field(field(given, "docs"), "headers"), "X-Key") == r#"${DOCS_KEY}"# && string(field(given, "open"), "type") == "sse"
+    let codex = real_servers(real, "codex")
+    assert json(codex.config).len() == 1 && string(field(field(json(codex.config), "docs"), "env_http_headers"), "X-Key") == "DOCS_KEY"
+    assert codex.problems.len() == 1 && codex.problems[0].starts_with("open: MCP server not passed. Codex cannot use it: it takes http servers, not sse")
+    real.names = []
+    let bare = real_servers(real, "claude-code")
+    assert json(bare.config).len() == 1 && bare.problems.len() == 1
+    assert bare.problems[0] == "docs: MCP server not passed, DOCS_KEY is not granted to this bot"
+}
+
+test "a declared server and the grant of the same connection are one" {
+    let real = declared_sample()
+    let mark = r#"${DOCS_KEY}"#
+    real.granted = json("{\"mcp_servers\":[{\"tool\":\"Docs\",\"name\":\"Docs\",\"env\":\"DOCS_KEY\",\"url\":\"https://docs.example/mcp\",\"headers\":{\"X-Key\":\"$mark\"}},{\"tool\":\"Docs\",\"name\":\"Docs\",\"env\":\"DOCS_KEY\",\"url\":\"https://docs.example/other\"}]}")
+    let found = real_servers(real, "claude-code")
+    let given = json(found.config)
+    assert given.len() == 3 && found.problems.is_empty()
+    assert string(field(given, "docs"), "url") == "https://docs.example/mcp" && string(field(given, "docs_2"), "url") == "https://docs.example/other"
+}
+
+test "a declared server whose key the hub keeps is reached through the hub or named" {
+    let real = declared_sample()
+    let item = "{\"env\":\"DOCS_KEY\",\"tool\":\"Docs\",\"proxy_url\":\"https://public.example/api/v2/tool-proxy/7\",\"url_env\":\"TICO_TOOL_DOCS_URL\",\"base_url\":\"BASE\"}"
+    real.granted = json("{\"credentials\":[${item.replace("BASE", "https://docs.example/")}]}")
+    assert string(field(json(real_servers(real, "codex").config), "docs"), "url") == "https://hub.example/api/v2/tool-proxy/7/mcp"
+    real.granted = json("{\"credentials\":[${item.replace("BASE", "https://docs.example.other")}]}")
+    let found = real_servers(real, "claude-code")
+    assert json(found.config).len() == 1 && found.problems.len() == 1 && found.problems[0].ends_with("in Library > Apps > Docs")
+    assert through_tool("https://a.example.evil/x", "https://a.example", "p").is_empty() && through_tool("https://a.example", "", "p").is_empty()
+    assert through_tool("https://a.example/", "https://a.example", "p/") == "p/" && through_tool("https://a.example?x", "https://a.example", "p") == "p/?x"
+}

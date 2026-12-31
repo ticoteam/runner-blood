@@ -139,7 +139,7 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, care: BotCare
         // A turn in this folder may be writing its instructions now.
         if behind && (main_used(active, active.len(), target) || folder_busy(active, active.len(), target)) { continue }
         let ask = std.json.object()
-        ask.push("what", .Str(if behind { "place" } else { "clone" }))
+        ask.push("what", .Str(if behind { "heal" } else { "clone" }))
         ask.push("main", .Str(target.clone()))
         ask.push("bot", .Str(bot.clone()))
         ask.push("refresh", .Bool(true))
@@ -194,7 +194,11 @@ priv fn old_commits(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, 
 
 priv fn clone_words(named: str, said: std.json.Value, behind: bool, present: bool) -> str {
     if present { return "" }
-    if behind { return "$named is checked out here but has no AGENTS.md" }
+    if behind {
+        let why = string(said, "problem")
+        let more = if why.is_empty() { "" } else { ": $why" }
+        return "$named is checked out here but has no AGENTS.md$more"
+    }
     let setup = string(said, "setup")
     if !setup.is_empty() { return setup }
     // The catalog knows no template to set it up from, and there is nothing to clone.
@@ -224,6 +228,7 @@ test "a clone that failed says why and one that worked says nothing" {
     assert clone_words("Acme/bot-a", json(r#"{"problem":"token: not allowed"}"#), false, false).starts_with("Cannot fetch Acme/bot-a")
     assert clone_words("Acme/bot-a", json(r#"{"problem":"empty"}"#), false, false).contains("is empty")
     assert clone_words("Acme/bot-a", .Null, false, false).starts_with("Could not clone")
+    assert clone_words("Acme/bot-a", json(r#"{"problem":"it has task worktrees"}"#), true, false) == "Acme/bot-a is checked out here but has no AGENTS.md: it has task worktrees"
     let template = json(r#"{"setup":"Setting it up failed","problem":"not found"}"#)
     assert clone_words("Acme/bot-a", template, false, false) == "Setting it up failed"
     assert clone_words("", template, false, false) == "Setting it up failed" && clone_words("", template, false, true).is_empty()

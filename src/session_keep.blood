@@ -1,0 +1,202 @@
+// Room for a new task without losing what an idle one has not committed. Its
+// files go into Git as one commit in the shape of a stash, under
+// refs/tico/session-wip/<task>, and only then does its worktree go. The next
+// turn of that task finds them in place again: see session_wip.
+//
+// Each step can be the last one before the computer goes down. Until the
+// folder is moved away it is whole, and refs/worktree/tico-evicting, which
+// goes with the worktree, says so. From the move on the commit has everything.
+namespace runner
+
+priv const KEEP_MARK: str = "refs/worktree/tico-evicting"
+
+priv struct KeptWork {
+    sha: str = ""
+    // Why the worktree has to stay.
+    why: str = ""
+}
+
+priv fn keep_refused(why: str) -> KeptWork { KeptWork { why: why.clone() } }
+
+// The locks of the two references that only this runner writes, one run at a
+// time. One that is there now was left by a run that was cut off.
+priv fn keep_unlocked(folder: str, place: str, task: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.remove("$place/$KEEP_MARK.lock")
+    let common = work_git_for(folder, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
+    if !common.ok { return }
+    for name in ["wip", "recovery"] { let _ = try std.sys.Fs.remove("${common.out.trim()}/refs/tico/session-$name/$task.lock") }
+}
+
+// A run that was cut off before it moved the folder left everything in it, so
+// the copy in Git is only an older one. False when it could not be dropped.
+priv fn keep_dropped(folder: str, task: str, env: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    let place = git_folder(folder, env)
+    if place.is_empty() { return false }
+    keep_unlocked(folder, place, task, env)
+    let saved = "refs/tico/session-wip/$task"
+    let sha = restore_blob(folder, env, saved)
+    if sha.is_empty() || restore_blob(folder, env, KEEP_MARK) != sha { return true }
+    // The mark goes last. Alone it says nothing, and the commit alone would be
+    // put over the files it was made from.
+    work_git_for(folder, env, ["update-ref", "-d", saved, sha.clone()], 15).ok &&
+        work_git_for(folder, env, ["update-ref", "-d", KEEP_MARK, sha], 15).ok
+}
+
+// One step of the copy. It is on the disk itself before the folder goes.
+priv fn keep_git(folder: str, env: Vec<str>, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let words: Vec<str> = ["-c", "core.fsync=committed,reference", "-c", "core.fsyncObjectFiles=true"]
+    for arg in args { words.push(arg.clone()) }
+    let said = work_git_for(folder, env, words, 120)
+    if said.ok { .Some(said.out.trim().clone()) } else { .None }
+}
+
+// Files that Git does not follow, without what a build made.
+priv fn keep_extras(folder: str, env: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+    let names = git_names(folder, env, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    for name in kept_ignored(folder, env)? { names.push(name.clone()) }
+    names
+}
+
+// The commit, or nothing when Git could not make it. Its parents are the
+// commit the worktree is on, the staged files and the files Git does not
+// follow. Neither the worktree nor its own index is touched. `git stash create`
+// is not used: it brings back a file that was staged and then removed.
+priv fn keep_commit(folder: str, place: str, env: Vec<str>, extras: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let index = "$place/tico-keep.index"
+    let more = "$place/tico-keep.extra"
+    let list = "$place/tico-keep.names"
+    for name in [index.clone(), "$index.lock", more.clone(), "$more.lock", list.clone()] { let _ = try std.sys.Fs.remove(name) }
+    let bytes = std.sys.Fs.read("$place/index") catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.write(index, bytes) catch { std.sys.IoError { .. } => return .None }
+    let within = env.clone()
+    within.push("GIT_INDEX_FILE=$index")
+    let .Some(head) = keep_git(folder, env, ["rev-parse", "HEAD"]) else { return .None }
+    let .Some(staged) = keep_git(folder, within, ["write-tree"]) else { return .None }
+    if keep_git(folder, within, ["add", "-u"]) is .None { return .None }
+    let .Some(tree) = keep_git(folder, within, ["write-tree"]) else { return .None }
+    let .Some(second) = keep_git(folder, env, ["commit-tree", staged, "-p", head.clone(), "-m", "Session index"]) else { return .None }
+    let last: Vec<str> = ["commit-tree", tree, "-p", head, "-p", second]
+    if !extras.is_empty() {
+        std.sys.write_text(list, "${std.text.join(extras, "\0")}\0") catch { std.sys.IoError { .. } => return .None }
+        let beside = env.clone()
+        beside.push("GIT_INDEX_FILE=$more")
+        beside.push("GIT_LITERAL_PATHSPECS=1")
+        if keep_git(folder, beside, ["add", "-f", "--pathspec-from-file=$list", "--pathspec-file-nul"]) is .None { return .None }
+        let .Some(files) = keep_git(folder, beside, ["write-tree"]) else { return .None }
+        let .Some(third) = keep_git(folder, env, ["commit-tree", files, "-m", "Untracked session files"]) else { return .None }
+        last.push("-p")
+        last.push(third)
+    }
+    last.push("-m")
+    last.push("Idle session backup")
+    keep_git(folder, env, last)
+}
+
+// What a commit holds: "MODE OBJECT" for each file.
+priv fn keep_listed(text: str) -> Map<str, str> {
+    let found: Map<str, str> = []
+    for row in nul_names(text) {
+        let (about, name) = cut_at(row, "\t")
+        let parts = about.split(" ")
+        if parts.len() == 3 { found.insert(name.clone(), "${parts[0]} ${parts[2]}") }
+    }
+    found
+}
+
+test "a commit's files are known by their whole name" {
+    let found = keep_listed("100644 blob aa\ta b.md\0120000 blob bb\tnew\nline\0")
+    assert found.lookup("a b.md") == .Some("100644 aa") && found.lookup("new\nline") == .Some("120000 bb") && found.len() == 2
+}
+
+// Whether the commit holds each unsaved file byte for byte, read again from
+// the disk. Git may change a file on its way in, and somebody may have written
+// one meanwhile. Empty when it does.
+priv fn keep_checked(folder: str, env: Vec<str>, sha: str, extras: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let changed = "its files changed while they were being saved"
+    if asked_git(folder, env, ["rev-parse", "HEAD"])? != asked_git(folder, env, ["rev-parse", "$sha^1"])? { return changed }
+    if !work_git_for(folder, env, ["diff-index", "--cached", "--quiet", "$sha^2", "--"], 60).ok { return changed }
+    let tracked = keep_listed(asked_git(folder, env, ["ls-tree", "-r", "-z", "--full-tree", sha.clone()])?)
+    let beside: Map<str, str> = []
+    if !restore_blob(folder, env, "$sha^3").is_empty() { beside = keep_listed(asked_git(folder, env, ["ls-tree", "-r", "-z", "--full-tree", "$sha^3"])?) }
+    let state = work_git_for(folder, env, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"], 60)
+    if !state.ok { return "Git could not look at it" }
+    let names = extras.clone()
+    for change in changed_files(state.out) { if !names.contains(change.name) { names.push(change.name.clone()) } }
+    let shared = std.sys.Fs.lstat("$folder/.git") catch { std.sys.IoError { .. } => return "Git could not look at it" }
+    let files: Vec<str> = []
+    let wanted: Vec<str> = []
+    for name in names {
+        let held = beside.lookup(name) ?? (tracked.lookup(name) ?? "")
+        let stat = std.sys.Fs.lstat("$folder/$name") catch {
+            std.sys.IoError { .. } => {
+                if !held.is_empty() { return changed }
+                continue
+            },
+        }
+        let (mode, blob) = cut_at(held, " ")
+        if stat.kind is .Dir {
+            // A folder took the place of a file, and its files have names of their own.
+            if !held.is_empty() { return changed }
+            continue
+        }
+        if stat.kind is .Symlink {
+            if mode != "120000" { return changed }
+            continue
+        }
+        let runs = if (stat.mode & 64u16) != 0 { "100755" } else { "100644" }
+        if !(stat.kind is .File) || mode != runs { return changed }
+        // Git does not remember that others must not read a file.
+        if (stat.mode & 63u16) == 0 && (shared.mode & 63u16) != 0 { return "it has a file that only its owner may read" }
+        files.push(name.clone())
+        wanted.push(blob.clone())
+    }
+    let at: u64 = 0
+    while at < files.len() {
+        let end = std.num.min<u64>(files.len(), at + 100)
+        let args: Vec<str> = ["hash-object", "--no-filters", "--"]
+        for i in at..end { args.push(files[i].clone()) }
+        let read = folder_lines(asked_git(folder, env, args)?)
+        if read.len() != end - at { return changed }
+        for i in at..end { if read[i - at] != wanted[i] { return "Git would not give a file back as it is" } }
+        at = end
+    }
+    ""
+}
+
+priv fn keep_tried(folder: str, place: str, task: str, env: Vec<str>) -> KeptWork needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    if asked_git(folder, env, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${task_branch(task)}" { return keep_refused("it is not on its task's branch") }
+    if is_present("$place/$RESTORE_MARK") { return keep_refused("earlier work was not put back whole") }
+    for name in ["wip", "recovery"] {
+        if !restore_blob(folder, env, "refs/tico/session-$name/$task").is_empty() { return keep_refused("Git still holds earlier work of this task") }
+    }
+    for entry in git_names(folder, env, ["ls-files", "--stage", "-z"])? {
+        if entry.starts_with("160000 ") { return keep_refused("it holds another repository") }
+    }
+    let extras = keep_extras(folder, env)?
+    for name in extras {
+        if name.ends_with("/") { return keep_refused("it holds another repository") }
+        if unreadable_name(name) { return keep_refused("it has a file whose name cannot be read") }
+    }
+    let .Some(sha) = keep_commit(folder, place, env, extras) else { return keep_refused("its unsaved files could not be put into Git") }
+    KeptWork { why: keep_checked(folder, env, sha, extras)?, sha }
+}
+
+// Put what this worktree has in no commit into Git. `cut` ends it after a step,
+// as a computer that goes down would. Only the tests ask for that.
+priv fn work_kept(folder: str, task: str, alone: Vec<str>, cut: u64) -> KeptWork needs { Local, std.sys.Fs, std.sys.Process } {
+    let place = git_folder(folder, alone)
+    if place.is_empty() { return keep_refused("Git could not look at it") }
+    let env = alone.clone()
+    for role in ["AUTHOR", "COMMITTER"] {
+        env.push("GIT_${role}_NAME=Tico runner")
+        env.push("GIT_${role}_EMAIL=runner@bots.tico.invalid")
+    }
+    let kept = keep_tried(folder, place, task, env) catch { Kept { .. } => return keep_refused("Git could not look at it") }
+    if !kept.why.is_empty() { return kept }
+    if cut == 1 { return keep_refused("cut") }
+    if keep_git(folder, env, ["update-ref", KEEP_MARK, kept.sha.clone()]) is .None { return keep_refused("its unsaved files could not be put into Git") }
+    if cut == 2 { return keep_refused("cut") }
+    if keep_git(folder, env, ["update-ref", "refs/tico/session-wip/$task", kept.sha.clone(), ""]) is .None { return keep_refused("its unsaved files could not be put into Git") }
+    if cut == 3 { return keep_refused("cut") }
+    kept
+}

@@ -211,10 +211,12 @@ class Bench:
     def setup(self):
         return dict(runtime=self.runtime, model=MODELS[self.harness])
 
-    def grant(self, key):
+    def grant(self, key, own=False):
         """How the hub lends this harness its sign-in, and the authority its command must trust."""
         settings = dict(NODE_EXTRA_CA_CERTS=str(self.vendors.ca), CLAUDE_CODE_MAX_RETRIES="1")
         items = [dict(id=name, name=name, env=name, value=value, kind="setting") for name, value in settings.items()]
+        if own:
+            return dict(credentials=items)
         plan = dict(id=f"plan-{self.runtime}", runtime=self.runtime, billing="subscription", revision=1)
         if self.harness == "claude-code":
             return dict(credentials=items, subscriptions=[dict(plan, value=key, env="CLAUDE_CODE_OAUTH_TOKEN")])
@@ -264,11 +266,11 @@ class Bench:
                 pass
         return found
 
-    def send(self, case, key=None):
+    def send(self, case, key=None, own=False):
         self.serial += 1
         name = f"t{self.serial}-{case}"
         with self.guard:
-            self.grants[name] = self.grant(key or KEYS.get(self.harness, ""))
+            self.grants[name] = self.grant(key or KEYS.get(self.harness, ""), own)
             self.turns.append(dict(id=name, bot="demo", token=f"{name}-attempt-token", lease_seconds=30,
                                    credential_vault=True, config=self.setup(),
                                    message=dict(body=f"Please do this. [[case:{case}]]", conversation_id="room-1")))
@@ -405,7 +407,9 @@ def work(bench):
     assert env["HUB_API_URL"] == bench.url and env["HUB_BOT"] == "demo"
     lent = KEYS[bench.harness]
     shown = {key: value for key, value in env.items() if any(secret in value for secret in bench.secrets())}
-    assert all(value == lent for value in shown.values()), sorted(shown)
+    # What the hub lent this bot for GitHub reaches its commands under both names.
+    github = dict(GH_TOKEN=GIT_TOKEN, GITHUB_TOKEN=GIT_TOKEN)
+    assert all(value == github.get(key, lent) for key, value in shown.items()) and github.keys() <= shown.keys(), sorted(shown)
     assert row["git"]["code"] == 0 and row["git"]["password"] == GIT_TOKEN, row["git"]
     assert row["denied"]["code"] and not row["denied"]["password"], row["denied"]
     assert "not in this bot's repositories" in row["denied"]["said"], row["denied"]
@@ -511,6 +515,23 @@ def keyed(bench):
 
     codex("login", "--with-api-key", given=OPENAI_KEY)
     reported("ready", "Signed in with an API key")
+    # The person's own tool servers stay out of a bot's turn on their login.
+    marker = bench.root / "own-server-started"
+    settings = bench.root / ".codex/config.toml"
+    before = settings.read_text() if settings.exists() else ""
+    settings.write_text(before + f"""
+[mcp_servers.own]
+command = "/usr/bin/touch"
+args = [{json.dumps(str(marker))}]
+[mcp_servers.tico]
+url = "http://127.0.0.1:9/mcp"
+""")
+    done = bench.ended(bench.send("recall", own=True))
+    assert done["outcome"] == "completed" and "I remember" in done["text"], done
+    call = bench.models("recall")[-1]
+    assert call["authorization"] == "Bearer " + OPENAI_KEY, "the turn did not use the computer's own login"
+    assert not marker.exists(), "a tool server of the computer's owner was started for a bot"
+    settings.write_text(before)
     codex("logout")
     reported("missing", "Codex login required")
 
