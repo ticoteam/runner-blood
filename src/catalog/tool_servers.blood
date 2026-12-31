@@ -1,0 +1,130 @@
+namespace runner.catalog
+
+// The tool servers that a bot.yaml declares, after Tico's Python checked them:
+// {"clean": {url, transport, headers}} or {"problem": why}. A fixture's own
+// declaration has neither and is checked by declared_mcp.
+priv fn checked_server(raw: std.json.Value) -> std.json.Value {
+    let why = child(raw, "problem")
+    if why is .Str(problem) { return .Str("The MCP block is not valid: ${access_clip(problem, 270)}") }
+    child(raw, "clean")
+}
+
+pub fn reach_key(server: std.json.Value) -> str { "${text(server, "url")} ${text(server, "transport")}" }
+
+// The key of a server comes with a turn, so one that needs it is unchecked.
+// Where the hub keeps the key, a server that refuses without it is there.
+priv fn reach_status(server: std.json.Value, vault: str, reach: std.json.Value) -> str {
+    let keyed = child(server, "headers").encode().contains(r#"${"#)
+    if keyed && vault != "hub" { return "unchecked" }
+    let status = filled(text(reach, reach_key(server)), "unchecked")
+    if keyed && status == "auth_failed" { "reachable" } else { status }
+}
+
+priv fn with_status(server: std.json.Value, status: str) -> std.json.Value {
+    let row = std.json.object()
+    if server is .Object { keys, values } { for i in 0..keys.len() { row.push(keys[i], values[i]) } }
+    row.push("status", .Str(status.clone()))
+    row.finish()
+}
+
+// Why this harness cannot be given a server of this kind, or nothing.
+pub fn refused_transport(id: str, transport: str) -> str {
+    let caps = child(manifest(id), "capabilities")
+    let kinds: Vec<str> = []
+    let list = child(caps, "mcp_transports")
+    for i in 0..list.len() { if at(list, i) is .Str(kind) { kinds.push(kind.clone()) } }
+    if kinds.contains(transport) { return "" }
+    let name = display_name(id)
+    let why = text(caps, "mcp_unsupported")
+    if !why.is_empty() { return "$name cannot use it: $why" }
+    if kinds.is_empty() { return "$name cannot use it: it has no MCP support in Tico" }
+    let allowed = std.text.join(kinds, " and ")
+    "$name cannot use it: it takes $allowed servers, not $transport"
+}
+
+priv fn declared_list(declaration: std.json.Value) -> std.json.Value {
+    let tools = child(declaration, "tools")
+    if tools.is_null() { child(declaration, "access") } else { tools }
+}
+
+// What is worth knowing about the files of a bot that still works.
+priv fn folder_warnings(entry: std.json.Value, id: str, signed: bool) -> Vec<str> {
+    let said: Vec<str> = []
+    let reserved = child(entry, "reserved_names")
+    for i in 0..reserved.len() {
+        let name = at(reserved, i).as_str() ?? ""
+        said.push("Credential $name is left out of every turn: the name is reserved. Give it another variable name in Credentials")
+    }
+    if yes(child(manifest(id), "capabilities"), "repo_permission_lint") && signed {
+        let denied = joined(child(entry, "denied"))
+        if !denied.is_empty() { said.push("Claude Code denies what AGENTS.md asks for: $denied. Edit .claude/settings.json in its repository") }
+        let denies = joined(child(entry, "denies"))
+        if !denies.is_empty() { said.push(access_clip("Claude Code settings deny: $denies", 500)) }
+    }
+    let lines = child(entry, "instruction_lines").as_u64() ?? 0
+    if lines > 150 { said.push("AGENTS.md is $lines lines; keep current rules under 150 and move dated history to memory/decisions.md") }
+    let tools = declared_list(child(entry, "manifest"))
+    for i in 0..tools.len() {
+        let server = child(child(at(tools, i), "mcp"), "clean")
+        if !server.is_object() { continue }
+        let why = refused_transport(id, text(server, "transport"))
+        if why.is_empty() { continue }
+        let service = access_case(access_text(child(at(tools, i), "service"), 100), false)
+        said.push("$service: its MCP server is not passed to the bot's runs. $why")
+    }
+    said
+}
+
+priv fn joined(list: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for i in 0..list.len() { if at(list, i) is .Str(name) { names.push(name.clone()) } }
+    std.text.join(names, ", ")
+}
+
+// A bot made after bots got stable ids keeps in bot.yaml the name that its
+// folder was made from, also when it has another name now.
+priv fn folder_named_from(folder: str, name: str) -> bool {
+    if name.is_empty() || !folder.starts_with("bot-$name") { return false }
+    let rest = folder[4+name.len()..folder.len()].clone()
+    if rest.is_empty() { return true }
+    if rest.len() < 9 || rest.byte(0) != '-' { return false }
+    for i in 1..rest.len() {
+        let c = rest.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+test "what bot.yaml declares is reported with its state and its warnings" {
+    let mark = r#"${KEY}"#
+    let keyed = "{\"clean\":{\"url\":\"https://a.example/mcp\",\"transport\":\"http\",\"headers\":{\"X-Key\":\"$mark\"}}}"
+    let entry = decode("{\"bot\":\"one\",\"config\":{\"runtime\":\"codex\"},\"held_names\":[\"KEY\"],\"env_names\":[\"PATH\"],\"reserved_names\":[\"HUB_TOKEN\"],\"instruction_lines\":151,\"reach\":{\"https://a.example/mcp http\":\"auth_failed\",\"https://b.example/ sse\":\"reachable\"},\"manifest\":{\"name\":\"one\",\"mail\":{\"outbound_send\":true},\"tools\":[{\"service\":\"A\",\"env\":\"KEY\",\"mcp\":$keyed},{\"service\":\"Hub\",\"env\":\"KEY\",\"vault\":\"hub\",\"mcp\":$keyed},{\"service\":\"B\",\"mcp\":{\"clean\":{\"url\":\"https://b.example/\",\"transport\":\"sse\"}}},{\"service\":\"C\",\"env\":\"OTHER\",\"mcp\":{\"problem\":\"mcp.url must be https\"}}]}}")
+    let status = decode(r#"{"installed":true,"authenticated":"ready"}"#)
+    let row = preflight(entry, status)
+    let tools = child(row, "tools")
+    assert yes(row, "configuration_valid") && yes(child(row, "mail_request"), "outbound_send") && tools.len() == 4
+    assert text(at(tools, 0), "credential") == "present" && yes(at(tools, 0), "held")
+    assert text(child(at(tools, 0), "mcp"), "status") == "unchecked" && text(child(at(tools, 1), "mcp"), "status") == "reachable"
+    assert text(child(at(tools, 2), "mcp"), "status") == "reachable" && text(at(tools, 3), "credential") == "missing"
+    assert text(at(tools, 3), "problem") == "The MCP block is not valid: mcp.url must be https" && child(at(tools, 3), "mcp").is_null()
+    let said = joined(child(row, "warnings"))
+    assert child(row, "warnings").len() == 3 && said.contains("Credential HUB_TOKEN is left out") && said.contains("AGENTS.md is 151 lines")
+    assert said.contains("b: its MCP server is not passed to the bot's runs. Codex cannot use it: it takes http servers, not sse")
+}
+
+test "Claude's own rules are told of only where Claude runs" {
+    let entry = decode(r#"{"bot":"one","config":{"runtime":"claude"},"denies":["gh pr merge","git push"],"denied":["gh pr merge"]}"#)
+    assert joined(child(preflight(entry, decode(r#"{"installed":true,"authenticated":"ready"}"#)), "warnings")) ==
+        "Claude Code denies what AGENTS.md asks for: gh pr merge. Edit .claude/settings.json in its repository, Claude Code settings deny: gh pr merge, git push"
+    assert child(preflight(entry, decode(r#"{"installed":true,"authenticated":"missing"}"#)), "warnings").len() == 0
+}
+
+test "a bot.yaml may name the bot, its slug, its original or what its folder was made from" {
+    let cfg = decode(r#"{"name":"ops","shared_from":"","folder":"bot-desk-0123abcd","runtime":"codex","model":"m"}"#)
+    for name in ["", "id-1", "ops", "desk"] {
+        assert same_manifest("id-1", cfg, decode("{\"name\":\"$name\",\"runtime\":\"codex\",\"model\":\"\"}"))
+    }
+    assert !same_manifest("id-1", cfg, decode(r#"{"name":"desk-0123"}"#)) && !same_manifest("id-1", cfg, .Str("unreadable"))
+    assert !same_manifest("id-1", cfg, decode(r#"{"runtime":"pi"}"#)) && !same_manifest("id-1", cfg, decode(r#"{"model":"n"}"#))
+    assert folder_named_from("bot-desk", "desk") && !folder_named_from("bot-desk-abc", "desk") && !folder_named_from("bot-desktop", "desk")
+}

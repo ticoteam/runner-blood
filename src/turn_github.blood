@@ -1,0 +1,91 @@
+namespace runner
+
+// What this turn's bot may use on GitHub, for a tool that reads GH_TOKEN and
+// asks nobody. Git and gh still ask the desk each time, so they go on after
+// this token has ended. A person's own chat gets none, and what the computer's
+// owner is signed in with never comes here.
+priv struct TurnGithub {
+    done: bool = false
+    began: u64 = 0
+    body: std.json.Value = .Null
+}
+
+// The hub may have to ask GitHub first. A turn starts without a token rather
+// than wait longer than this.
+priv const GITHUB_WAIT_US: u64 = 25000000
+
+// Without a purpose the hub gives a token that is good for a turn's work.
+priv fn github_known(port: u64, mut t: Turn) -> bool needs { Local, std.sys.Clock, std.sys.Stdio } {
+    if !t.real.active || t.github.done || flag(t.attempt, "personal") { return true }
+    let now = now_us()
+    if t.github.began == 0 { t.github.began = now }
+    let ask_for = std.json.object()
+    ask_for.push("bot", .Str(t.bot.clone()))
+    let answer = ask(port, "github/token", ask_for.finish().encode(), "")
+    if answer.is_none() && now < t.github.began + GITHUB_WAIT_US { return false }
+    t.github.done = true
+    let why = "the hub did not answer"
+    if answer is .Some(reply) {
+        if success(reply) {
+            t.github.body = reply.body.clone()
+            return true
+        }
+        if !retryable(reply) { why = "the hub refused a token" }
+    }
+    std.sys.Stdio.eprintln("Tico runner: ${t.bot}: this turn starts without GH_TOKEN; $why")
+    true
+}
+
+// The hub's token goes in front of one the company granted by name. That one
+// stays at hand for repositories outside the company's GitHub organization.
+priv fn lend_github(mut real: RealTurn, body: std.json.Value) {
+    let token = string(body, "token")
+    if field(body, "configured") != .Bool(true) || !runner.commands.plain_token(token) { return }
+    let granted = empty_or(real.vars.lookup("GH_TOKEN") ?? "", real.vars.lookup("GITHUB_TOKEN") ?? "")
+    let repository = string(body, "repository")
+    if !repository.is_empty() {
+        if !granted.is_empty() && granted != token { real.vars.insert("TICO_GITHUB_OTHER_TOKEN", granted) }
+        real.vars.insert("TICO_GITHUB_REPOSITORY", repository)
+    }
+    real.vars.insert("GH_TOKEN", token.clone())
+    real.vars.insert("GITHUB_TOKEN", token.clone())
+    if !real.masks.contains(token) { real.masks.push(token) }
+}
+
+test "a turn starts with the token its bot was lent" {
+    let real = RealTurn { active: true }
+    lend_github(mut real, json(r#"{"configured":true,"token":"lent-one","repository":"acme/bot-demo"}"#))
+    assert real.vars.lookup("GH_TOKEN") == .Some("lent-one") && real.vars.lookup("GITHUB_TOKEN") == .Some("lent-one")
+    assert real.vars.lookup("TICO_GITHUB_REPOSITORY") == .Some("acme/bot-demo") && real.masks == ["lent-one"]
+    assert !real.vars.contains("TICO_GITHUB_OTHER_TOKEN")
+}
+
+test "a token the company granted by name stays for repositories elsewhere" {
+    let real = RealTurn { active: true }
+    real.vars.insert("GH_TOKEN", "granted-one")
+    // No GitHub App, no token for this bot, or a token no variable can hold.
+    for none in [r#"{"configured":false,"token":"x"}"#, r#"{"configured":true,"token":""}"#, r#"{"configured":true,"token":"a\nb"}"#, "null"] {
+        lend_github(mut real, json(none))
+        assert real.vars.len() == 1 && real.vars.lookup("GH_TOKEN") == .Some("granted-one") && real.masks.is_empty()
+    }
+    let body = json(r#"{"configured":true,"token":"lent-one","repository":"acme/bot-demo"}"#)
+    lend_github(mut real, body)
+    lend_github(mut real, body)
+    assert real.vars.lookup("GH_TOKEN") == .Some("lent-one")
+    assert real.vars.lookup("TICO_GITHUB_OTHER_TOKEN") == .Some("granted-one") && real.masks.len() == 1
+}
+
+test "a person's own chat is not even asked for" {
+    provide { std.sys.Host, Local } {
+        let t = real_sample("codex")
+        t.attempt = json(r#"{"personal":true}"#)
+        t.github.body = json(r#"{"configured":true,"token":"lent-one","repository":"acme/bot-demo"}"#)
+        assert github_known(0, mut t) && t.github.began == 0
+        lend_tools(TurnTools {}, mut t)
+        for name in t.real.vars.keys_view() { assert (t.real.vars.lookup(name) ?? "") != "lent-one" }
+        assert t.real.masks.is_empty()
+        t.attempt = .Null
+        lend_tools(TurnTools {}, mut t)
+        assert t.real.vars.lookup("GH_TOKEN") == .Some("lent-one")
+    }
+}

@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 NAME = Path(sys.argv[0]).name
 ATTEMPT, MODEL_KEY = "t1-attempt-token", "fixture-real-model-key"
 GIT_TOKEN, GH_TOKEN = "fixture-git-token-one", "fixture-git-token-two"
+COPIED = "fixture-copied-login"
 ASKS = 6
 
 
@@ -110,7 +111,7 @@ def turn_work():
     (place() / "measured").touch()
     until((place() / "speaking").exists, 60, "the hub never came back")
     # A command that prints its own key must not publish it.
-    return "the turn is over " + os.environ["TICOAI_GATEWAY_KEY"]
+    return " ".join(["the turn is over", os.environ["TICOAI_GATEWAY_KEY"], os.environ["GITHUB_TOKEN"], COPIED])
 
 
 def pi():
@@ -139,6 +140,21 @@ def gh():
     print("no pull requests")
 
 
+def clipboard():
+    """A clipboard that is a file, under the names both systems know."""
+    held = place() / "clipboard"
+    reads = NAME == "pbpaste" or "-o" in sys.argv
+    if reads:
+        sys.stdout.write(held.read_text())
+    else:
+        held.write_text(sys.stdin.read())
+    journal("clipboard", reads=reads)
+
+
+if NAME in ("pbcopy", "pbpaste", "xclip"):
+    clipboard()
+    raise SystemExit
+
 if NAME in ("pi", "gh"):
     if sys.argv[1:] == ["--version"]:
         print("0.80.1")
@@ -148,6 +164,7 @@ if NAME in ("pi", "gh"):
 
 from collections import defaultdict  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
+import base64  # noqa: E402
 import gzip  # noqa: E402
 import hashlib  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
@@ -319,7 +336,8 @@ class Hub(Quiet):
             ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
             groups = [dict(token=GIT_TOKEN, repositories=["Acme/One"], expires_at=ends),
                       dict(token=GH_TOKEN, repositories=["acme/two"], expires_at=ends)]
-            return 200, dict(configured=True, token=GIT_TOKEN, expires_at=ends, tokens=groups)
+            return 200, dict(configured=True, token=GIT_TOKEN, expires_at=ends, tokens=groups,
+                             repository="Acme/One")
         if path.startswith("runner-browser-commands/"):
             name = path.split("/")[1]
             if "/file?" in path:
@@ -554,6 +572,25 @@ def check_browsing(hub, state, wait):
     wait(lambda: any('"chrome": true' in beat and '"open": 1' in beat for beat in hub.beats), 40, "browser readiness")
 
 
+def check_handover(root, hub, state, wait):
+    """A file reaches a page's file field, and a login value this computer's clipboard."""
+    data = bytes(range(256)) * 9000  # More than one line of the browser's own program may hold.
+    known = len(hub.pages)
+    hub.browse("attach", "upload", args=dict(ref="e4", name="../../etc/passwd", data=base64.b64encode(data).decode()))
+    hub.browse("no-file", "upload", args=dict(ref="e2", name="a.txt", data="YWJj"))
+    hub.browse("copy", "copy", args=dict(field="password"), value=COPIED)
+    hub.browse("copy-none", "copy", args=dict(field="username"))
+    wait(lambda: len(hub.pages) == known + 4, 60, "uploads and copies")
+    assert hub.pages["attach"]["ok"] and hub.pages["copy"]["ok"], hub.pages
+    assert (hub.pages["no-file"]["error"], hub.pages["copy-none"]["error"]) == ("no_field", "no_value"), hub.pages
+    (path, digest), = pages(state, "attached")[0]["files"]
+    assert Path(path).parent.parent == state / "browsers/demo/uploads" and Path(path).name == "passwd", path
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert (root / "clipboard").read_text() == COPIED
+    # What a person copies after it is theirs, and is not cleared.
+    (root / "clipboard").write_text("a person's own")
+
+
 def check_downloads(hub, wait):
     """A file the browser downloaded reaches the hub before the report that names it."""
     def ask(name, size, file=None):
@@ -563,7 +600,7 @@ def check_downloads(hub, wait):
         hub.browse(name, "download", args={})
 
     data = bytes(range(256)) * 4096
-    known = len(hub.pages)
+    known = set(hub.pages)
     hub.refusals.update(got=[503], unwanted=[413], broken=[400])
     ask("early", 0)
     ask("got", 700000, "report.csv")
@@ -572,8 +609,8 @@ def check_downloads(hub, wait):
     ask("big", 50000001, "big.bin")
     ask("unwanted", 9, "nine.bin")
     ask("broken", 9, "nine.bin")
-    wait(lambda: len(hub.pages) == known + 17, 60, "download reports")
-    refused = {name: row.get("error") for name, row in hub.pages.items() if not row["ok"]}
+    wait(lambda: len(hub.pages) == len(known) + 17, 60, "download reports")
+    refused = {name: row.get("error") for name, row in hub.pages.items() if name not in known and not row["ok"]}
     assert refused == dict(early="no_download", big="too_large", unwanted="too_large", broken="upload_failed"), hub.pages
     assert hub.files == dict(got=(["report.csv"], data[:700000]), again=(["report.csv"], data[:700000]),
                              empty=(["[redacted].txt"], b"")), {name: (row[0], len(row[1])) for name, row in hub.files.items()}
@@ -596,7 +633,10 @@ def check_turn(root, hub, models, state, wait):
     env = start["env"]
     assert start["marker"] == ATTEMPT and env["HUB_API_URL"] == hub.url
     assert Path(start["cwd"]) == root / "work/bot-demo", "a turn works in its bot's own folder"
-    # A turn starts with none of the secrets it can ask for.
+    # Tools that ask nobody find what this bot was lent, and never the owner's own token.
+    assert env.pop("GH_TOKEN") == env.pop("GITHUB_TOKEN") == GIT_TOKEN
+    assert env["TICO_GITHUB_REPOSITORY"] == "Acme/One" and "TICO_GITHUB_OTHER_TOKEN" not in env, env
+    # The turn starts with no other secret it can ask for.
     shown = json.dumps(start | {"marker": ""})
     for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, "operator-gh-token", PASSWORD):
         assert secret not in shown, secret
@@ -629,11 +669,11 @@ def check_turn(root, hub, models, state, wait):
     assert len(quiet) == ASKS and all(row["password"] == GIT_TOKEN for row in quiet), quiet
     times = sorted(row["seconds"] for row in quiet)
     assert times[ASKS // 2] < 2 and times[-1] < 10, times
-    assert hub.git_asks == [dict(bot="demo", purpose="git")], "one answer serves every question"
+    assert hub.git_asks == [dict(bot="demo"), dict(bot="demo", purpose="git")], "one answer serves every question"
 
     assert hub.completions["t1"]["outcome"] == "completed", hub.completions
     wire = json.dumps([hub.events, hub.completions])
-    assert "the turn is over" in wire and lent not in wire and MODEL_KEY not in wire
+    assert "the turn is over" in wire and lent not in wire and MODEL_KEY not in wire and GIT_TOKEN not in wire
 
     # The end of the turn ends what it was lent, while the runner goes on.
     wait(lambda: gateway(base, lent) != 200, 20, "the end of the model lease")
@@ -713,6 +753,7 @@ def check_run(root, hub, models, config, trusted):
         # the file it was started from. All that follows still has to work.
         update(root, config, installed)
         check_browsing(hub, state, wait)
+        check_handover(root, hub, state, wait)
         check_downloads(hub, wait)
 
         hub.grant = dict(credentials=[
@@ -735,6 +776,12 @@ def check_run(root, hub, models, config, trusted):
         else:
             print("NOT CHECKED here: the sweep of a program a turn left behind", flush=True)
 
+        wait(lambda: any(row["reads"] for row in rows(root, "clipboard")), 60, "a look at the clipboard after thirty seconds")
+        assert (root / "clipboard").read_text() == "a person's own"
+        hub.browse("copy-again", "copy", args=dict(field="password"), value=COPIED)
+        wait(lambda: "copy-again" in hub.pages, 40, "the second copy")
+        assert (root / "clipboard").read_text() == COPIED
+
         # The browser is still open, so stopping has to end it too.
         browser = pages(state, "start")[-1]["pid"]
         assert not gone(browser)
@@ -742,6 +789,8 @@ def check_run(root, hub, models, config, trusted):
         assert process.wait(40) == 0, output.read_text()[-2000:]
         assert eventually(lambda: gone(browser)), "a browser outlived the runner"
         assert pages(state, "closed"), "the browser was not asked to close"
+        assert not (root / "clipboard").read_text(), "a login value was left on the clipboard"
+        assert not (state / "browsers/demo/uploads").exists(), "an uploaded file outlived its session"
         said = output.read_text()
     finally:
         if process.poll() is None:
@@ -773,7 +822,7 @@ def main():
         for name in ("bin", "work/secrets", "work/bot-demo"):
             (root / name).mkdir(parents=True)
         (root / "work/bot-demo/AGENTS.md").write_text("# Demo\n")
-        for name in ("pi", "gh"):
+        for name in ("pi", "gh", "pbcopy", "pbpaste", "xclip"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o700)
         (root / "own").mkdir()

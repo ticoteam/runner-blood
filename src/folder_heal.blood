@@ -1,0 +1,112 @@
+// A bot's folder that lost its instruction file. Its remote may have the file,
+// and then the folder moves forward to it. When it cannot, the repository is
+// cloned again and the new copy takes its place. The old folder is only
+// renamed, so whatever was unsaved in it is still on this computer.
+namespace runner
+
+// Move forward to a remote that has the instructions, or say why not. Git
+// refuses when that would write over a change or a file that it ignores.
+priv fn heal_forward(main: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    let tip = restore_blob(main, env, "@{u}^{commit}")
+    if tip.is_empty() { return "it follows no branch of a remote" }
+    if restore_blob(main, env, "$tip:AGENTS.md").is_empty() && restore_blob(main, env, "$tip:AGENT.md").is_empty() {
+        return "its remote has no AGENTS.md either"
+    }
+    if (folder_count(main, env, ["$tip..HEAD"]) ?? 1) != 0 { return "it has commits that its remote does not have" }
+    let moved = folder_move(main, env, "pull $tip", ["merge", "--ff-only", "--quiet", "--no-overwrite-ignore", tip.clone()], 120)
+    if !moved.ok { return "it could not move forward: ${git_words(moved)}" }
+    if bot_present(main) { "" } else { "the file was deleted here" }
+}
+
+// The worktrees that this folder still has. Each one is cut off from its
+// history when the folder moves.
+priv fn heal_trees(main: str) -> Vec<str> needs { Local, std.sys.Fs } {
+    let found: Vec<str> = []
+    let place = "$main/.git/worktrees"
+    if !is_present(place) { return found }
+    let entries = std.sys.Fs.list(place) catch { std.sys.IoError { .. } => return ["that cannot be read"] }
+    for entry in entries {
+        let named = (bot_text("$place/${entry.name}/gitdir") ?? "").trim().clone()
+        if named.is_empty() { continue }
+        let own = below("$place/${entry.name}", named)
+        if is_present(own) { found.push(std.path.parent(own) ?? own) }
+    }
+    found.sort()
+    found
+}
+
+// Why the folder stays as it is, or nothing once a new copy is in its place.
+priv fn heal_replaced(main: str, url: str, mut aside: str) -> str
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    if !is_folder(main) || !is_folder("$main/.git") { return "it is not a plain folder, so it is not replaced" }
+    let trees = heal_trees(main)
+    if !trees.is_empty() {
+        return "it has task worktrees (${file_list(trees)}), so it is not replaced: finish or remove those tasks' worktrees first"
+    }
+    let saved = work_git_for(main, folder_alone(), ["for-each-ref", "refs/tico/session-wip", "refs/tico/session-recovery"], 15)
+    if !saved.ok || !saved.out.trim().is_empty() { return "it may hold saved work of a task, so it is not replaced" }
+    let leaf = folder_leaf(main)
+    let parent = std.path.parent(main) ?? "/"
+    // The first clone of a bot uses the same name, so one that a killed runner
+    // left between the two renames is cleared away by it.
+    let part = "$parent/.$leaf.part"
+    let why = folder_part(part, url, 600)
+    if !why.is_empty() { return "a new clone of it failed: $why" }
+    if !bot_present(part) {
+        let _ = try std.sys.Fs.remove_tree(part)
+        return "a new clone of it has no AGENTS.md either"
+    }
+    let stamp = now_us() / 1000000
+    let old = "$parent/$leaf.set-aside-$stamp"
+    let n: u64 = 0
+    while is_present(old) {
+        n += 1
+        old = "$parent/$leaf.set-aside-$stamp-$n"
+    }
+    if !((try std.sys.Fs.rename(main, old)) is .Ok(_)) {
+        let _ = try std.sys.Fs.remove_tree(part)
+        return "the old folder could not be set aside"
+    }
+    if !((try std.sys.Fs.rename(part, main)) is .Ok(_)) {
+        let _ = try std.sys.Fs.rename(old, main)
+        let _ = try std.sys.Fs.remove_tree(part)
+        return "the new clone could not take its place"
+    }
+    aside = old
+    ""
+}
+
+priv fn folder_healed(ask: std.json.Value) -> std.json.Value
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let main = string(ask, "main")
+    let url = string(ask, "url")
+    let notes: Vec<str> = []
+    let why = ""
+    if !bot_present(main) {
+        let access = folder_access(folder_origin(main))
+        folder_signed(mut access, ask)
+        folder_unmove(main, access.env)
+        if !access.problem.is_empty() { why = access.problem.clone() }
+        else {
+            let fetched = work_git_for(main, access.env, ["fetch", "--quiet", "--no-tags"], 120)
+            // A remote that cannot be read now may be read later. That alone is
+            // no reason to put the folder aside.
+            if !fetched.ok { why = "fetch failed: ${git_words(fetched)}" }
+            else {
+                why = heal_forward(main, access.env)
+                if !why.is_empty() && !url.is_empty() {
+                    let aside = ""
+                    let more = heal_replaced(main, url, mut aside)
+                    if more.is_empty() {
+                        notes.push("${string(ask, "bot")}: its folder ${folder_leaf(main)} had no AGENTS.md and $why; cloned its repository again and kept the old folder at $aside")
+                        why = ""
+                    } else { why = "$why; $more" }
+                }
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("problem", .Str(why))
+    out.push("notes", json(std.json.encode(notes)))
+    out.finish()
+}

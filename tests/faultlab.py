@@ -388,7 +388,12 @@ class Exchange(BaseHTTPRequestHandler):
         pass
 
     def body(self):
-        return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        size = int(self.headers.get("Content-Length", 0))
+        data = self.rfile.read(size)
+        if len(data) < size:
+            # The runner was killed while it sent this. A hub never sees half a request.
+            raise ConnectionResetError("the request was cut off")
+        return data
 
     def reply(self, status, data, kind="application/json", **headers):
         self.send_response(status)

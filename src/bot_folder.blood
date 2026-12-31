@@ -474,6 +474,8 @@ priv struct TaskTree {
     kind: str = ""
     problem: str = ""
     upstream: str = ""
+    // What the bot has to know about work an earlier runner put aside.
+    aside: str = ""
 }
 
 priv fn tree_problem(kind: str, problem: str) -> TaskTree { TaskTree { kind: kind.clone(), problem: problem.clone() } }
@@ -529,7 +531,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, 
             let _ = work_git_for(main, env, ["worktree", "unlock", path.clone()], 15)
         }
         folder_unmove(path, env)
-        return TaskTree { upstream: folder_upstream(path, env) }
+        let aside = session_restored(path, task, bot, env, mut notes)
+        return TaskTree { upstream: folder_upstream(path, env), aside }
     }
     let upstream = folder_upstream(main, env)
     if upstream.is_empty() { return tree_problem("no_upstream", "the bot's checkout has no upstream to share between tasks") }
@@ -569,7 +572,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, 
         // A plain `git push` in the worktree then goes to the bot's branch.
         let _ = work_git_for(main, env, ["config", "--local", "push.default", "upstream"], 15)
     }
-    TaskTree { upstream }
+    let aside = session_restored(path, task, bot, env, mut notes)
+    TaskTree { upstream, aside }
 }
 
 priv fn folder_place(ask: std.json.Value) -> std.json.Value
@@ -629,7 +633,9 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
             else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env, texts(field(ask, "busy")), moment(ask, "other_user"), mut notes) }
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
         if tree.problem.is_empty() {
-            out.push("session_problem", .Str(folder_sync(folder, mut access, ask, mut had)))
+            let behind = folder_sync(folder, mut access, ask, mut had)
+            let told = if behind.is_empty() || tree.aside.is_empty() { "$behind${tree.aside}" } else { "$behind; ${tree.aside}" }
+            out.push("session_problem", .Str(told))
             out.push("branch", .Str(task_branch(task)))
             out.push("upstream", .Str(tree.upstream.clone()))
         } else {
@@ -741,6 +747,17 @@ priv fn folder_clone(target: str, url: str, seconds: u64) -> str
     let parent = std.path.parent(target) ?? "/"
     if !free_place(target) { return "$leaf already exists here and is not an empty folder; left as it is" }
     let part = "$parent/.$leaf.part"
+    let why = folder_part(part, url, seconds)
+    if !why.is_empty() { return why }
+    if (try std.sys.Fs.rename(part, target)) is .Ok(_) { return "" }
+    let _ = try std.sys.Fs.remove_tree(part)
+    "its place is not free any more"
+}
+
+// The clone itself. Nothing of it is left when it fails.
+priv fn folder_part(part: str, url: str, seconds: u64) -> str
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let parent = std.path.parent(part) ?? "/"
     if is_present(part) {
         if !is_folder(part) { return "$part is in the way; left as it is" }
         std.sys.Fs.remove_tree(part) catch { std.sys.IoError { .. } => return "an unfinished copy cannot be removed" }
@@ -753,7 +770,6 @@ priv fn folder_clone(target: str, url: str, seconds: u64) -> str
     if said.ok {
         // A repository without a commit would look like a finished one.
         if folder_head(part, access.env).is_empty() { why = "empty" }
-        else if !((try std.sys.Fs.rename(part, target)) is .Ok(_)) { why = "its place is not free any more" }
         else { return "" }
     }
     let _ = try std.sys.Fs.remove_tree(part)
@@ -1286,14 +1302,20 @@ priv fn folder_first_push(folder: str, repository: str) -> str
     ""
 }
 
-// Files that would be lost with a worktree, or a step of Git that is not over.
-// Empty when there are none.
-priv fn tree_unsaved(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+// A step of Git that is not over, or edits that Git does not show. Empty when
+// there are none.
+priv fn tree_unsettled(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     let place = git_folder(folder, env)
     if place.is_empty() { return "Git could not look at it" }
-    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", FOLDER_MARK.clone()] {
+    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer", FOLDER_MARK.clone()] {
         if is_present("$place/$name") { return "Git is not done with it" }
     }
+    let hidden = hides_edits(folder, env) catch { Kept { .. } => return "Git could not look at it" }
+    if hidden { "it has files whose edits Git does not show" } else { "" }
+}
+
+// Files that would be lost with a worktree. Empty when there are none.
+priv fn tree_unsaved(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process } {
     let state = work_git_for(folder, env, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 60)
     if !state.ok { return "Git could not look at it" }
     if !state.out.trim().is_empty() { return "it has files that are in no commit" }
@@ -1302,8 +1324,7 @@ priv fn tree_unsaved(folder: str, env: Vec<str>) -> str needs { Local, std.sys.F
     let ignored = work_git_for(folder, env, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], 60)
     if !ignored.ok { return "Git could not look at it" }
     for name in nul_names(ignored.out) { if !runner.worktrees.generated_output(name) { return "it has files that are in no commit" } }
-    let hidden = hides_edits(folder, env) catch { Kept { .. } => return "Git could not look at it" }
-    if hidden { "it has files whose edits Git does not show" } else { "" }
+    ""
 }
 
 // Whether a program works in this folder, also one of the bot's other user.
@@ -1316,26 +1337,41 @@ priv fn tree_worked_in(folder: str, other: u64) -> bool needs { Local, std.sys.F
 
 // A worktree goes only when nothing is lost with it. That of a finished task
 // has everything on a remote. One that may be needed again leaves its commits
-// on the task's branch, where the task's next turn finds them. Empty once it is
-// gone, or why it stays.
-priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>, finished: bool) -> str needs { Local, std.sys.Fs, std.sys.Process } {
-    let why = tree_unsaved(folder, env)
+// on the task's branch and its other files in Git beside it, where the task's
+// next turn finds them. Empty once it is gone, or why it stays. For `cut` see
+// work_kept.
+priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>, finished: bool, cut: u64) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    let why = tree_unsettled(folder, env)
     if !why.is_empty() { return why }
+    if !keep_dropped(folder, task, env) { return "Git still holds earlier work of this task" }
+    let unsaved = tree_unsaved(folder, env)
+    if finished && !unsaved.is_empty() { return unsaved }
     if !finished && !folder_marks(folder).is_empty() { return "a turn's commits there were not looked over" }
     if (folder_count(folder, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 {
         let on = work_git_for(folder, env, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim()
         if finished || on != task_branch(task) { return "it has commits that are nowhere else" }
     }
+    let work = if unsaved.is_empty() { KeptWork {} } else { work_kept(folder, task, env, cut) }
+    if !work.why.is_empty() { return work.why.clone() }
     // Out of the way in one step: a removal that is cut off leaves no half of
     // a worktree where the task's next turn looks for a whole one.
     let parked = "${std.path.parent(folder) ?? "."}/$PARKED_TREE$task"
     let _ = try std.sys.Fs.remove_tree(parked)
-    std.sys.Fs.rename(folder, parked) catch { std.sys.IoError { .. } => return "it could not be moved" }
+    std.sys.Fs.rename(folder, parked) catch {
+        std.sys.IoError { .. } => {
+            let _ = keep_dropped(folder, task, env)
+            return "it could not be moved"
+        },
+    }
+    if cut == 4 { return "cut" }
     if !work_git_for(main, env, ["worktree", "remove", folder.clone()], 60).ok {
-        let _ = try std.sys.Fs.rename(parked, folder)
+        if (try std.sys.Fs.rename(parked, folder)) is .Ok(_) { let _ = keep_dropped(folder, task, env) }
         return "Git could not remove it"
     }
+    if cut == 5 { return "cut" }
     let _ = try std.sys.Fs.remove_tree(parked)
+    // Files kept in Git fit on the commit that this branch is on.
+    if !restore_blob(main, env, "refs/tico/session-wip/$task").is_empty() { return "" }
     let branch = "refs/heads/${task_branch(task)}"
     let tip = work_git_for(main, env, ["rev-parse", "--verify", "--quiet", branch.clone()], 15).out.trim().clone()
     if !tip.is_empty() && (folder_count(main, env, [tip.clone(), "--not", "--remotes"]) ?? 1) == 0 {
@@ -1422,7 +1458,7 @@ priv fn folder_remove(ask: std.json.Value) -> std.json.Value needs { Local, std.
     let finished = because.is_empty() || because == "finished"
     let why = if task.is_empty() { "it has no task" }
         else if !because.is_empty() && tree_worked_in(folder, number(ask, "other_user", 0)) { "a program works in it" }
-        else { tree_remove(string(ask, "main"), folder, task, folder_alone(), finished) }
+        else { tree_remove(string(ask, "main"), folder, task, folder_alone(), finished, number(ask, "cut", 0)) }
     let removed = why.is_empty()
     let bot = string(ask, "bot")
     let lead = if finished { "task $task is finished" } else if because == "moved" { "works on another computer now" } else { "has too many task worktrees" }
@@ -1454,7 +1490,7 @@ priv fn folder_command(text: str) -> u8
     let ask = json(text)
     let what = string(ask, "what")
     if !string(ask, "main").starts_with("/") { return usage_error("expected a request from the runner") }
-    if (what == "place" || what == "publish" || what == "remove") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
+    if (what == "place" || what == "publish" || what == "remove" || what == "heal") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
         std.sys.Stdio.eprintln("Tico runner: an earlier run is still at work in this folder")
         return 1
     }
@@ -1466,6 +1502,7 @@ priv fn folder_command(text: str) -> u8
         // It writes one ref that nothing else writes, so it takes no turn.
         "behind" => folder_fetch_behind(ask),
         "clone" => folder_made(ask),
+        "heal" => folder_healed(ask),
         _ => std.json.Value.Null,
     }
     if reply.is_null() { return usage_error("expected a request from the runner") }

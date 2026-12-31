@@ -323,13 +323,19 @@ def swept_tree(suite):
         folder = bench.folder("demo")
         bench.halt()
         user, tree = owners(bench)["demo"], folder.parent / "sessions/bot-demo/t-old"
+        victim = bench.root / "victim"
+        root_call("install", "-d", "-m", "0700", victim)
+        root_call("tee", victim / "t-old.lock", input="kept")
         note = bench.root / "bin/note"
         note.write_text(f"#!/bin/sh\ntouch {ran}-$(id -u)\n")
         note.chmod(0o755)
         root_call("setpriv", "--reuid", user, "--regid", user, "--clear-groups", "/bin/bash", "-ec",
                   'cd "$1"; export HOME=/nonexistent; mkdir -p "$(dirname "$2")"\n'
                   'git worktree add --quiet --no-track -b tico-session/t-old "$2" origin/main\n'
-                  'git config core.fsmonitor "$3"', "worktree", folder, tree, note)
+                  'git config core.fsmonitor "$3"\n'
+                  # The runner takes old locks away here, and this leads out of the repository.
+                  'mkdir -p .git/refs/tico; rm -rf .git/refs/tico/session-wip; ln -s "$4" .git/refs/tico/session-wip',
+                  "worktree", folder, tree, note, victim)
         there = lambda: root_call("test", "-e", tree, check=False).returncode == 0
         assert there()
         bench.start()
@@ -339,7 +345,23 @@ def swept_tree(suite):
         users = [path.name for path in (bench.root / "notes").glob("swept-*")]
         holds("swept-0" not in users, "a setting of the agent's checkout ran as root")
         holds(not there(), "the finished task's worktree stays")
+        holds(root_call("test", "-e", victim / "t-old.lock", check=False).returncode == 0, "the runner deletes files outside the agent's folder")
         bench.halt()
+
+
+# Stands in for Tico's Python where it reads what agents declare. It says whose rights it has and for which folders.
+READER = """#!/usr/bin/python3 -I
+import json, os, sys
+folders = sys.argv[sys.argv.index("-") + 1:]
+with open(f"NOTES/reads-{os.getuid()}", "a") as note:
+    print(*folders, file=note)
+for folder in folders:
+    try:
+        with open(folder + "/bot.yaml") as file:
+            print(json.dumps(dict(folder=folder, manifest=json.load(file))), flush=True)
+    except (OSError, ValueError):
+        pass
+"""
 
 
 def watching(bench, *specs):
@@ -348,7 +370,7 @@ def watching(bench, *specs):
     (bench.root / "tico/clients").mkdir(parents=True)
     (bench.root / "tico/clients/hubmcp.py").write_text("raise SystemExit(1)\n")
     python = bench.root / "bin/tico-python"
-    python.write_text("#!/usr/bin/python3 -I\nimport json, sys\nprint(json.dumps(dict(watchers=json.load(open(sys.argv[-1]))['watchers'])))\n")
+    python.write_text(READER.replace("NOTES", str(bench.root / "notes")))
     python.chmod(0o755)
     answer, reports = bench.answer, []
 
@@ -424,6 +446,93 @@ rmdir "$TICO_WATCHER_STATE" && ln -s {victim} "$TICO_WATCHER_STATE" && touch {no
         assert reports and (notes / "swapped").exists(), "the state was not swapped, so this proves nothing"
         assert root_call("test", "-e", said["place"], check=False).returncode != 0, "the credential stays"
         holds(root_call("test", "-e", victim / "keep", check=False).returncode == 0, "the runner deletes files outside the agent's folder")
+        bench.halt()
+
+
+def health_reader(suite):
+    """What the hub hears of an agent's bot.yaml is read with that agent's rights, and a pipe in its place holds up nobody."""
+    with bots(suite) as bench:
+        _, put = watching(bench)
+        users, notes = owners(bench), bench.root / "notes"
+        heard = lambda word: any(word in json.dumps(beat) for beat in bench.beats)
+        reads = lambda bot: root_call("cat", notes / f"reads-{users[bot]}", check=False).stdout.split()
+        pipe = bench.folder("demo") / "bot.yaml"
+        root_call("mkfifo", "-m", "0666", pipe)
+        put("other", "bot.yaml", json.dumps(dict(name="other", tools=[dict(service="Anvils")])))
+        end = time.monotonic() + 120
+        while time.monotonic() < end and not heard("Anvils"):
+            time.sleep(.2)
+        holds(not (notes / "reads-0").exists(), "root reads what an agent wrote")
+        holds(heard("Anvils"), "the hub hears nothing of the other agent's tools")
+        secret = bench.root / "own.yaml"
+        root_call("install", "-m", "0600", "/dev/null", secret)
+        root_call("tee", secret, input=json.dumps(dict(name="demo", tools=[dict(service="only-root-reads-this")])))
+        root_call("rm", pipe)
+        root_call("ln", "-s", secret, pipe)
+        # A changed instruction file has the folder read again.
+        put("demo", "AGENTS.md", "Changed rules.\n")
+        before = len(reads("demo"))
+        end = time.monotonic() + 120
+        while time.monotonic() < end and len(reads("demo")) == before and not (notes / "reads-0").exists():
+            time.sleep(.2)
+        bench.beat()
+        bench.beat()
+        holds(not (notes / "reads-0").exists(), "root reads what an agent wrote")
+        holds(not heard("only-root"), "the hub is told of a file that the agent may not read")
+        for bot in BOTS:
+            assert reads(bot) and set(reads(bot)) == {str(bench.folder(bot))}, (bot, reads(bot))
+        assert bench.ended(bench.send("other", bot="other"))["outcome"] == "completed"
+        bench.halt()
+
+
+def healed_folder(suite):
+    """A folder that lost its instructions is cloned again with its agent's rights, whatever the agent left beside it."""
+    with bots(suite) as bench:
+        bench.script("other", "id -u\n")
+        bench.start()
+        bench.ready()
+        folders, victim = {bot: bench.folder(bot) for bot in BOTS}, bench.root / "victim"
+        bench.halt()
+        users = owners(bench)
+        root_call("install", "-d", "-m", "0700", victim)
+        root_call("tee", victim / "keep", input="kept")
+        as_agent = lambda bot, text, *words: root_call(
+            "setpriv", "--reuid", users[bot], "--regid", users[bot], "--clear-groups", "/bin/bash", "-ec", text, "agent", folders[bot], *words)
+        as_agent("other", 'cd "$1"; rm AGENTS.md; echo mine > mine.md; mkdir "../.${1##*/}.part"; ln -s "$2" "../.${1##*/}.part/out"\n', victim)
+        # Git itself waits for this one, so this folder stays as it is. That may stop nobody else.
+        as_agent("demo", 'cd "$1"; rm AGENTS.md; mkdir -p .git/worktrees/trap; mkfifo .git/worktrees/trap/gitdir\n')
+        bench.start()
+        there = lambda name: root_call("test", "-e", name, check=False).returncode == 0
+        end = time.monotonic() + 100
+        while time.monotonic() < end and not there(folders["other"] / "AGENTS.md"):
+            time.sleep(.2)
+        holds(there(folders["other"] / "AGENTS.md"), "the folder stays without its instructions")
+        aside = root_call("find", folders["other"].parent, "-maxdepth", "1", "-name", "*.set-aside-*").stdout.split()
+        assert len(aside) == 1 and there(f"{aside[0]}/mine.md"), aside
+        found = set(root_call("find", folders["other"], *aside, "-printf", "%U\n").stdout.split())
+        holds(found == {str(users["other"])}, f"the agent's folders belong to {found}")
+        holds(there(victim / "keep"), "the runner deletes files outside the agent's folder")
+        assert bench.ended(bench.send("other", bot="other"), 60)["outcome"] == "completed"
+        bench.halt()
+
+
+def restored_work(suite):
+    """A pipe where the runner notes that it puts a task's work back keeps that task from no turn."""
+    with bots(suite) as bench:
+        work = dict(lane="task:t-9", task=dict(id="t-9"))
+        bench.script("trap", 'mkfifo "$(git rev-parse --absolute-git-dir)/tico-restoring"\n')
+        bench.script("after", 'test ! -e "$(git rev-parse --absolute-git-dir)/tico-restoring" && pwd\n')
+        bench.start()
+        bench.ready()
+        assert bench.ended(bench.send("trap", extra=work))["outcome"] == "completed"
+        assert journal(bench, "trap")["code"] == 0, journal(bench, "trap")
+        after = bench.send("after", extra=work)
+        end = time.monotonic() + 90
+        while time.monotonic() < end and after not in bench.completions:
+            time.sleep(.1)
+        holds(after in bench.completions, "the task's next turn never starts")
+        said = journal(bench, "after")
+        assert said["code"] == 0 and said["out"].strip().endswith("/sessions/bot-demo/t-9"), said
         bench.halt()
 
 
@@ -599,7 +708,7 @@ if __name__ == "__main__":
     unprotected = "--unprotected" in sys.argv
     checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, model_keys, key_elsewhere, planted_key,
               old_commit, git_crowd, swept_tree,
-              watch_link, watch_state]
+              watch_link, watch_state, health_reader, healed_folder, restored_work]
     if not unprotected:
         # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.
         checks.append(own_notes)

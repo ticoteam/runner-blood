@@ -30,9 +30,9 @@ CUTS = [
     ("src/accounts/claude_key.blood", "claude_key(shared_projects(projects))", "claude_key(if is_present(\"$projects/secrets\") { projects.clone() } else { shared_projects(projects) })", 1),
     # In the image: whose a login is that a person starts in Tico.
     ("src/bot_users.blood", "    let was = Local.act(CHECK_USER)\n    if there", '    let was = Local.act("")\n    if there', 1),
-    # Whom the runner publishes an agent's old commits as.
+    # Whom the runner publishes an agent's old commits as, and clones a folder again as.
     ("src/turn_place.blood", "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(bot) }",
-     "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(if string(ask, \"what\") == \"publish\" { \"\" } else { bot.clone() }) }", 1),
+     "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(if string(ask, \"what\") == \"publish\" || string(ask, \"what\") == \"heal\" { \"\" } else { bot.clone() }) }", 1),
     # In the image: whose a clone made ahead of time is, and whether a program of another user may work in a folder.
     ("src/repository_desk.blood", "Local.act(CHECK_USER)\n            bring_base", "Local.act(\"\")\n            bring_base", 1),
     ("src/repository_desk.blood", "if Local.users_on() == 2 { own_turn_users() }", "if Local.users_on() == 9 { own_turn_users() }", 1),
@@ -44,6 +44,8 @@ CUTS = [
     # Whose rights the runner reads an agent's bot.yaml with, and takes back what its watcher wrote.
     ("src/watch_desk.blood", "Local.act(bot)", 'Local.act("")', 3),
     ("src/watch_run.blood", "    let was = Local.act(bot)\n    state_back(", '    let was = Local.act("")\n    state_back(', 1),
+    # Whose rights the runner reads for Health with what an agent declares.
+    ("src/bot_words.blood", "Local.act(user)", 'Local.act("")', 2),
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),

@@ -22,7 +22,7 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 
 | Mode | Commands |
 | --- | --- |
-| `browser` | `probe`, `launch`, `open`, `read`, `click`, `point`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `download`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
+| `browser` | `probe`, `launch`, `open`, `read`, `click`, `point`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `upload`, `download`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
 | `relay` | `gateway`, `tool`, `pause`, `resume`, `revoke`, `stats` |
 
 `probe` says whether a browser is here, without starting it. `open` with `keep` stays on the page when it already belongs to one of `keep_sites`.
@@ -64,7 +64,7 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 ## Gaps
 
 * The run loop uses `browser` for the hub's browser commands and `relay` for the model gateway. Nothing in it uses `tool`, and `screen`, `voice` and `files_publish` stay synthetic.
-* No uploads, clipboard or live screen stream.
+* No live screen stream. An upload needs a file field that the page's outline shows. Many sites hide theirs behind a button.
 * A downloaded file is read whole into memory to send it, 50 MB at most.
 * A page of another site that repeats a filled password is not covered in pictures.
 * `key` knows named keys and Shift. Letters go through `type`. Screenshots show the visible part of the page at its own scale.

@@ -312,7 +312,7 @@ def task_trees(place):
 
 
 def spare_trees(place):
-    """A thirty-first task takes the place of an idle one, and never of work that is saved nowhere else."""
+    """A thirty-first task takes the place of an idle one, which finds all of its work again when it comes back."""
     root = place.projects / "sessions/bot-ops"
     (place.main / ".git/info/exclude").write_text("*.local\nnode_modules/\n")
     tasks = [f"t-{number}" for number in range(1, 31)]
@@ -337,33 +337,35 @@ def spare_trees(place):
     for folder in (root / "t-20", place.main / ".git/worktrees/t-20"):
         os.utime(folder, (1600000000, 1600000000))
     here = lambda: {path.name for path in root.iterdir()}
+    only = place.head(root / "t-3")
     try:
-        said = place.task("t-31", busy=["t-5"])
-        assert not said.get("problem") and here() == set(tasks) - {"t-20"} | {"t-31"}, (said, here())
-        assert any("task t-20" in note for note in said["notes"]), said
-        # A task that comes back has its branch again, and the next in age makes room.
-        assert "tico-session/t-20" in place.git("branch", "--list")
-        said = place.task("t-20", busy=["t-5"])
-        assert not said.get("problem") and here() == set(tasks) - {"t-10"} | {"t-31"}, (said, here())
-        said = place.task("t-32", busy=["t-5"])
-        assert not said.get("problem") and "t-11" not in here() and "t-32" in here(), (said, here())
+        # The one idle longest makes room each time, also with a file or a commit that only this computer has.
+        now, busy = set(tasks), ["t-5"]
+        for new, gone in (("t-31", "t-20"), ("t-20", "t-1"), ("t-32", "t-2"), ("t-33", "t-3"), ("t-34", "t-10"), ("t-35", "t-11")):
+            said = place.task(new, busy=busy)
+            now = now - {gone} | {new}
+            assert not said.get("problem") and here() == now, (new, said, here() ^ now)
+            assert any(f"task {gone} " in note for note in said["notes"]), said
         # With no idle one left, the turn is told so and nothing goes.
-        before = here()
-        said = place.task("t-33", busy=["t-5", *(f"t-{number}" for number in range(12, 33))])
-        assert "already holds 30" in said["problem"] and here() == before, (said, here())
-        assert (root / "t-1/draft.md").exists() and (root / "t-2/mine.local").exists() and (root / "t-3/memory/only.md").exists()
+        said = place.task("t-36", busy=busy + [f"t-{number}" for number in range(12, 36)])
+        assert "already holds 30" in said["problem"] and here() == now, (said, here())
         assert (root / "t-9/AGENTS.md").read_text() == "only here\n"
         # The look at every worktree each minute keeps the same ones.
         remove = lambda name, why: request(place, "remove", folder=str(root / name), task=name, because=why)["removed"]
-        for name in ("t-1", "t-2", "t-6", "t-8", "t-9"):
+        for name in ("t-6", "t-8", "t-9"):
             assert not any(remove(name, why) for why in ("finished", "cap", "moved")), name
-        assert not remove("t-4", "cap") and not remove("t-4", "moved") and not remove("t-3", "finished") and here() == before
+        (root / "t-12/draft.md").write_text("only here\n")
+        assert not remove("t-4", "cap") and not remove("t-4", "moved") and not remove("t-12", "finished") and here() == now
         # One that it was taking away when the computer went down is no worktree, holds no place and is not chosen.
-        shutil.copytree(root / "t-12", root / ".evicted-t-40")
-        assert remove("t-12", "cap") and here() == before - {"t-12"} | {".evicted-t-40"}, here()
-        said = place.task("t-33", busy=["t-5"])
-        assert not said.get("problem") and not any("idle" in note for note in said["notes"]), said
-        assert here() == before - {"t-12"} | {".evicted-t-40", "t-33"}, here()
+        shutil.copytree(root / "t-13", root / ".evicted-t-40")
+        assert remove("t-13", "cap") and here() == now - {"t-13"} | {".evicted-t-40"}, here()
+        # A task that comes back finds all of it again.
+        said = place.task("t-1", busy=busy)
+        assert not any("idle" in note for note in said["notes"]) and here() == now - {"t-13"} | {".evicted-t-40", "t-1"}, (said, here())
+        assert (root / "t-1/draft.md").read_text() == "only here\n", said
+        for name in ("t-2", "t-3"):
+            assert not place.task(name, busy=busy + ["t-1"]).get("problem")
+        assert (root / "t-2/mine.local").read_text() == "only here\n" and place.head(root / "t-3") == only
     finally:
         held.kill()
         held.wait()
@@ -797,15 +799,17 @@ def publish_task(place):
     assert ask(closed=True)["finished"] and path.exists()
     assert remove() and not path.exists() and not list(path.parent.iterdir())
     assert "tico-session/t-1" not in place.git("branch", "--list")
-    # One that makes room for others may be needed again. Its commits wait on its branch, and a file keeps it here.
+    # One that makes room for others may be needed again. Its commits wait on its branch, and its files beside it.
     place.task("t-2")
     path = path.with_name("t-2")
     room = lambda: request(place, "remove", folder=str(path), task="t-2", because="cap")["removed"]
     made = place.commit(path, "half.md", "half\n")
     (path / "draft.txt").write_text("draft\n")
-    assert not room() and (path / "draft.txt").exists()
-    (path / "draft.txt").unlink()
     assert not request(place, "remove", folder=str(path), task="t-2", because="finished")["removed"] and path.exists()
+    assert room() and not path.exists()
+    place.task("t-2")
+    assert (path / "draft.txt").read_text() == "draft\n" and place.head(path) == made
+    (path / "draft.txt").unlink()
     with subprocess.Popen(["/bin/sleep", "60"], cwd=path) as sleeper:
         assert not room() and path.exists()
         sleeper.kill()
@@ -852,6 +856,396 @@ def clone(place):
     (part / "half").write_text("half")
     assert ask() == "" and (target / "AGENTS.md").exists() and not (target / "half").exists() and not part.exists()
     assert place.git("rev-parse", "--abbrev-ref", "@{u}", cwd=target) == "origin/main"
+
+
+def put_aside(place, path, task):
+    """What the earlier runner did to an idle task's worktree: its work in a stash-shaped commit, under a ref."""
+    git = lambda *words: place.git(*words, cwd=path)
+    head, work = git("rev-parse", "HEAD"), git("stash", "create")
+    extra = [name for kind in ((), ("--ignored",))
+             for name in git("ls-files", "-z", "--others", *kind, "--exclude-standard").split("\0") if name]
+    index = place.root / "extra-index"
+    env = {**place.env, **ANA, "GIT_INDEX_FILE": str(index)}
+    subprocess.run(["/usr/bin/git", "add", "-f", "--", *extra], cwd=path, env=env, check=True, timeout=30)
+    tree = subprocess.run(["/usr/bin/git", "write-tree"], cwd=path, env=env, check=True, capture_output=True, text=True,
+                          timeout=30).stdout.strip()
+    index.unlink()
+    third = git("commit-tree", tree, "-m", "Untracked session files")
+    work = git("commit-tree", work + "^{tree}", "-p", head, "-p", work + "^2", "-p", third, "-m", "Idle session backup")
+    git("update-ref", "refs/worktree/tico-evicting", work)
+    git("update-ref", f"refs/tico/session-wip/{task}", work, "")
+    return work
+
+
+def earlier_work(place):
+    """Work the earlier runner put aside comes back once, and never over anything newer."""
+    path = place.projects / "sessions/bot-ops/t-1"
+    wip, kept = "refs/tico/session-wip/t-1", "refs/tico/session-recovery/t-1"
+    ref = lambda name: place.git("rev-parse", "--verify", "--quiet", name, check=False)
+    place.commit(place.main, ".gitignore", "*.private\n")
+    place.commit(place.main, "old.md", "old\n")
+    place.git("push", "-q")
+    place.task("t-1")
+    place.commit(path, "done.md", "done\n")
+    head = place.head(path)
+    own = Path(place.git("rev-parse", "--absolute-git-dir", cwd=path))
+    texts = {"done.md": "done\n", "memory/state.md": "half\n", "staged.md": "staged and more\n",
+             "new folder/dr\u00e4ft.md": "draft\n", "notes.private": "ignored\n"}
+
+    def fill():
+        (path / "new folder").mkdir()
+        (path / "staged.md").write_text("staged\n")
+        place.git("add", "staged.md", cwd=path)
+        for name, text in texts.items():
+            (path / name).write_text(text)
+        (path / "old.md").unlink()
+
+    def whole():
+        assert {name: (path / name).read_text() for name in texts} == texts
+        assert not (path / "old.md").exists() and place.git("show", ":staged.md", cwd=path) == "staged"
+        assert not ref(wip) and not ref(kept) and not (own / "tico-restoring").exists()
+
+    def clean():
+        place.git("reset", "-q", "--hard", cwd=path)
+        place.git("clean", "-qfdx", cwd=path)
+
+    # It stopped before it took the folder away: all of the work is still there.
+    fill()
+    put_aside(place, path, "t-1")
+    said = place.task("t-1")
+    whole()
+    assert "kept in Git" not in said["session_problem"], said
+
+    # The usual case: the folder is gone and the next turn makes it again.
+    sha = put_aside(place, path, "t-1")
+    place.git("worktree", "remove", "--force", path)
+    said = place.task("t-1")
+    whole()
+    assert any("put back the unsaved work" in note for note in said["notes"]), said
+    assert "kept in Git" not in said["session_problem"], said
+
+    # Cut off half way: some files are back, Git's lock is held and the note is there. It starts over.
+    def cut_off():
+        clean()
+        place.git("update-ref", wip, sha)
+        (own / "tico-restoring").write_text(f"{sha} {head}")
+        (own / "index.lock").write_text("")
+        for name in ("memory/state.md", "notes.private"):
+            (path / name).write_text(texts[name])
+        (path / "old.md").unlink()
+
+    cut_off()
+    place.task("t-1")
+    whole()
+    assert not (own / "index.lock").exists()
+
+    # The same, but a file was cut in half or changed since. It stays, the saved work stays, and the bot hears of it.
+    for name in ("memory/state.md", "notes.private", "mine.md"):
+        cut_off()
+        (path / name).write_text("newer\n")
+        said = place.task("t-1")
+        assert (path / name).read_text() == "newer\n" and not (path / "staged.md").exists(), said
+        assert not ref(wip) and ref(kept) == sha and kept in said["session_problem"], said
+        # It is told until it settled that, and the work is not put back behind its back.
+        clean()
+        said = place.task("t-1")
+        assert kept in said["session_problem"] and not (path / "staged.md").exists(), said
+        place.git("update-ref", "-d", kept)
+        assert place.task("t-1")["session_problem"] == ""
+
+    # Whole, but the runner ended before it took its note away: the bot's files are not reset.
+    (own / "tico-restoring").write_text(f"{sha} {head}")
+    (path / "memory/state.md").write_text("half\n")
+    place.task("t-1")
+    assert (path / "memory/state.md").read_text() == "half\n" and not (own / "tico-restoring").exists()
+
+    # The folder has newer files: an open change, a new file, or one that Git ignores.
+    for name in ("done.md", "mine.md", "notes.private"):
+        clean()
+        place.git("update-ref", wip, sha)
+        (path / name).write_text("newer\n")
+        said = place.task("t-1")
+        assert (path / name).read_text() == "newer\n" and not (path / "staged.md").exists(), said
+        assert not ref(wip) and ref(kept) == sha and "newer changes" in said["session_problem"], said
+        place.git("update-ref", "-d", kept)
+
+    # It meets a commit made since on the same lines. Both stay.
+    clean()
+    place.commit(path, "memory/state.md", "committed since\n")
+    place.git("update-ref", wip, sha)
+    said = place.task("t-1")
+    assert place.git("show", "HEAD:memory/state.md", cwd=path) == "committed since", said
+    assert not ref(wip) and ref(kept) == sha and "does not fit" in said["session_problem"], said
+
+
+def held_in(place, path):
+    """All that a worktree holds and its commit does not: each file with its kind, and what is staged."""
+    files = {}
+    for folder, folders, names in os.walk(path):
+        for name in [*names, *(name for name in folders if (Path(folder) / name).is_symlink())]:
+            file = Path(folder) / name
+            if file != path / ".git" and "node_modules" not in file.parts:
+                files[str(file.relative_to(path))] = (
+                    os.readlink(file) if file.is_symlink() else (file.read_bytes(), bool(file.stat().st_mode & 0o100)))
+    look = lambda *words: place.git(*words, cwd=path)
+    return files, look("ls-files", "--stage"), look("status", "--porcelain", "--untracked-files=all"), place.head(path)
+
+
+def make_room(place):
+    """A worktree with unsaved work makes room, and its task gets back every file, also when that is cut off anywhere."""
+    root = place.projects / "sessions/bot-ops"
+    path = root / "t-1"
+    refs = lambda: place.git("for-each-ref", "--format=%(refname)", "refs/tico")
+    saved = lambda: place.git("rev-parse", "--verify", "--quiet", "refs/tico/session-wip/t-1", check=False)
+    for name in ("edited", "staged-and-edited", "gone", "gone-staged", "unfollowed", "program", "moved", "became-folder"):
+        (place.main / f"{name}.md").write_text(f"{name}\n" * 5)
+    (place.main / "became-file").mkdir()
+    (place.main / "became-file/in.md").write_text("in\n")
+    place.commit(place.main, ".gitignore", "*.private\nnode_modules/\n")
+    place.git("push", "-q")
+    place.task("t-1")
+    own = Path(place.git("rev-parse", "--absolute-git-dir", cwd=path))
+    git = lambda *words: place.git(*words, cwd=path)
+
+    def fill():
+        place.commit(path, "only.md", "a commit that no remote has\n")
+        (path / "edited.md").write_text("half\n")
+        (path / "staged-and-edited.md").write_text("staged\n")
+        (path / "new-staged.md").write_text("staged\n")
+        (path / "staged-and-gone.md").write_text("staged\n")
+        git("add", "staged-and-edited.md", "new-staged.md", "staged-and-gone.md")
+        (path / "staged-and-edited.md").write_text("staged and more\n")
+        (path / "staged-and-gone.md").unlink(), (path / "gone.md").unlink(), (path / "became-folder.md").unlink()
+        git("rm", "-q", "gone-staged.md")
+        git("rm", "-q", "--cached", "unfollowed.md")
+        (path / "unfollowed.md").write_text("and changed\n")
+        git("mv", "moved.md", "moved here.md")
+        (path / "program.md").chmod(0o755)
+        (path / "became-folder.md").mkdir()
+        (path / "became-folder.md/inside.md").write_text("inside\n")
+        (path / "became-file/in.md").unlink(), (path / "became-file").rmdir()
+        (path / "became-file").write_text("a file now\n")
+        (path / "new folder").mkdir()
+        (path / "new folder/dr\u00e4ft \"one\"\nof two.md").write_text("draft\n")
+        (path / "-n").write_bytes(b"\x00\xff\r\n")
+        (path / "empty").write_text("")
+        (path / "tool").write_text("#!/bin/sh\n")
+        (path / "tool").chmod(0o755)
+        (path / "link").symlink_to("nowhere at all")
+        (path / "notes.private").write_text("ignored\n")
+        (path / "node_modules").mkdir()
+        (path / "node_modules/built.js").write_text("made again\n")
+
+    fill()
+    whole = held_in(place, path)
+    clear = lambda **more: request(place, "remove", folder=str(path), task="t-1", because="cap", **more)
+
+    def back(what):
+        said = place.task("t-1")
+        assert not said.get("problem") and "kept in Git" not in said["session_problem"], (what, said)
+        assert held_in(place, path) == whole and refs() == "", (what, said, refs())
+
+    # Nothing of it is written anywhere but in this computer's own Git.
+    said = clear()
+    assert said["removed"] and not list(root.iterdir()) and saved(), said
+    kept = place.git("ls-tree", "-r", "--name-only", saved() + "^3").splitlines()
+    assert "notes.private" in kept and not any("node_modules" in name for name in kept), kept
+    back("the usual case")
+    assert not (path / "node_modules").exists() and "session-wip" not in place.git("ls-remote", place.remote)
+
+    # The computer goes down after each step: the copy, the mark, the reference, the move, Git's own record.
+    for cut in range(1, 6):
+        for then in ("turn", "sweep", "newer", "newer and sweep"):
+            what = (cut, then)
+            assert not clear(cut=cut)["removed"], what
+            moved = cut > 3
+            assert path.exists() != moved and (not moved or saved()), what
+            if moved:
+                # Half of the parked folder is gone already.
+                parked = root / ".evicted-t-1"
+                (parked / "edited.md").unlink(), (parked / ".git").unlink()
+                if "sweep" in then:
+                    assert request(place, "remove", folder=str(parked), task=parked.name, because="rest")["removed"], what
+            else:
+                assert held_in(place, path) == whole, what
+                # A lock is left where Git was killed in the middle of the step.
+                for lock in (own / "tico-keep.index.lock", own / "refs/worktree/tico-evicting.lock",
+                             place.main / ".git/refs/tico/session-wip/t-1.lock"):
+                    lock.parent.mkdir(parents=True, exist_ok=True)
+                    lock.write_text("")
+                if "newer" in then:
+                    (path / "edited.md").write_text(f"newer {cut}\n")
+                    (path / "-n").unlink()
+                    whole = held_in(place, path)
+                if "sweep" in then:
+                    assert clear()["removed"] and saved(), what
+            back(what)
+            (path / "-n").write_text("again\n")
+            whole = held_in(place, path)
+
+    # Killed for real, with its Git, at forty moments from the start to after the end.
+    began = time.monotonic()
+    assert clear()["removed"]
+    lasts = time.monotonic() - began
+    back("timed")
+    body = json.dumps(dict(what="remove", main=str(place.main), folder=str(path), bot="ops", id="run-1", task="t-1", because="cap"))
+    ended = dict(whole=0, moved=0)
+    for moment in range(40):
+        child = subprocess.Popen([RUNNER, "folder"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=place.env, cwd="/",
+                                 text=True, start_new_session=True)
+        child.stdin.write(body)
+        child.stdin.close()
+        try:
+            child.wait(lasts * 1.1 * moment / 40)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(20)
+        ended["whole" if path.exists() else "moved"] += 1
+        assert saved() if not path.exists() else held_in(place, path) == whole, moment
+        back(("killed", moment, moment / 40))
+    print("       killed with the folder", ended)
+    assert ended["whole"], ended
+
+    # The same while the work is put back. It starts over, or all of it stays in Git and the bot is told where.
+    ended = dict(whole=0, kept=0, unfinished=0)
+    assert clear()["removed"]
+    began = time.monotonic()
+    back("timed")
+    lasts = time.monotonic() - began
+    for moment in range(40):
+        assert clear()["removed"], moment
+        sha = saved()
+        body = json.dumps(dict(what="place", main=str(place.main), bot="ops", task="t-1", projects=str(place.projects), refresh=True))
+        child = subprocess.Popen([RUNNER, "folder"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=place.env, cwd="/",
+                                 text=True, start_new_session=True)
+        child.stdin.write(body)
+        child.stdin.close()
+        try:
+            child.wait(lasts * 1.1 * moment / 40)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait(20)
+        said = place.task("t-1")
+        if said.get("problem"):
+            # Git was killed while it made the worktree, which a person has to look at. The work was not touched yet.
+            assert saved() == sha and ("never finished" in said["problem"] or "left locked" in said["problem"]), (moment, said)
+            ended["unfinished"] += 1
+            place.git("worktree", "unlock", path)
+            place.git("worktree", "remove", "--force", path)
+            said = place.task("t-1")
+        if refs():
+            assert refs() == "refs/tico/session-recovery/t-1" and refs() in said["session_problem"], (moment, said, refs())
+            assert place.git("rev-parse", refs()) == sha, moment
+            ended["kept"] += 1
+            git("reset", "-q", "--hard")
+            git("clean", "-qfdx")
+            git("stash", "apply", "-q", "--index", sha)
+            place.git("update-ref", "-d", refs())
+        else:
+            ended["whole"] += 1
+        assert held_in(place, path) == whole, (moment, said)
+    print("       killed while it was put back", ended)
+
+    # What Git would not give back as it is keeps the worktree, and nothing is left behind in Git.
+    def stays(why):
+        before = held_in(place, path)
+        said = clear()
+        assert not said["removed"] and why in said["notes"][0] and held_in(place, path) == before, (why, said)
+
+    (path / "key.private").write_text("only for its owner\n")
+    (path / "key.private").chmod(0o600)
+    stays("only its owner may read")
+    (path / "key.private").unlink()
+    git("init", "-q", "inner")
+    (path / "inner/draft.md").write_text("in a repository of its own\n")
+    stays("another repository")
+    shutil.rmtree(path / "inner")
+    (place.main / ".git/info/attributes").write_text("*.win text eol=lf\n")
+    (path / "lines.win").write_bytes(b"one\r\ntwo\r\n")
+    stays("as it is")
+    (path / "lines.win").unlink()
+    assert refs() == ""
+    place.git("update-ref", "refs/tico/session-recovery/t-1", place.head(path))
+    stays("earlier work")
+    place.git("update-ref", "-d", "refs/tico/session-recovery/t-1")
+    git("checkout", "-q", "--detach")
+    stays("nowhere else")
+    git("checkout", "-q", "tico-session/t-1")
+
+    # Thirty tasks with unsaved work, and a new one still gets its own folder. Each of them finds its draft again.
+    for number in range(2, 31):
+        assert not place.task(f"t-{number}").get("problem")
+        (root / f"t-{number}/draft.md").write_text(f"draft {number}\n")
+        os.utime(root / f"t-{number}", (1700000000 + number,) * 2)
+        os.utime(place.main / f".git/worktrees/t-{number}", (1700000000 + number,) * 2)
+    said = place.task("t-31")
+    assert not said.get("problem") and (root / "t-31/AGENTS.md").exists() and not (root / "t-2").exists(), said
+    said = place.task("t-2")
+    assert (root / "t-2/draft.md").read_text() == "draft 2\n" and not (root / "t-3").exists(), said
+    place.task("t-3")
+    assert (root / "t-3/draft.md").read_text() == "draft 3\n" and len(list(root.iterdir())) == 30
+
+
+def heal(place):
+    """A folder without its instructions moves forward, or a new clone takes its place and the old one stays."""
+    aside = lambda: sorted(place.projects.glob("bot-ops.set-aside-*"))
+    part = place.projects / ".bot-ops.part"
+    ask = lambda url=None: place.ask("heal", url=str(url or place.remote))
+    place.git("rm", "-q", "AGENTS.md")
+    place.git("commit", "-qm", "Lose the instructions")
+    place.git("push", "-q")
+    # The remote lost it too, so a new clone would help nobody.
+    (place.main / "draft.md").write_text("unsaved\n")
+    said = ask()
+    assert "no AGENTS.md either" in said["problem"] and aside() == [] and (place.main / "draft.md").exists(), said
+
+    # The remote has it again: the folder moves forward and keeps its draft.
+    place.elsewhere("AGENTS.md", "# Back\n")
+    said = ask()
+    assert said["problem"] == "" and (place.main / "AGENTS.md").read_text() == "# Back\n", said
+    assert (place.main / "draft.md").read_text() == "unsaved\n" and aside() == [], said
+
+    # It cannot move forward: a commit of its own, with an open change and a file Git ignores.
+    (place.main / ".git/info/exclude").write_text("*.private\n")
+    place.git("rm", "-q", "AGENTS.md")
+    place.git("commit", "-qm", "Lose it here")
+    ours = place.head()
+    (place.main / "memory/state.md").write_text("unsaved\n")
+    (place.main / "notes.private").write_text("ignored\n")
+    place.elsewhere("later.md", "later\n")
+
+    # Whatever else hangs on this folder keeps it.
+    tree = place.projects / "sessions/bot-ops/t-1"
+    place.git("worktree", "add", "-q", "-b", "tico-session/t-1", tree)
+    said = ask()
+    assert "task worktrees" in said["problem"] and str(tree) in said["problem"] and aside() == [], said
+    place.git("worktree", "remove", tree)
+    for name in ("session-wip", "session-recovery"):
+        place.git("update-ref", f"refs/tico/{name}/t-1", "HEAD")
+        said = ask()
+        assert "saved work of a task" in said["problem"] and aside() == [], said
+        place.git("update-ref", "-d", f"refs/tico/{name}/t-1")
+    # So does a new clone that fails, or a remote that cannot be read now.
+    said = ask(place.root / "gone.git")
+    assert "new clone of it failed" in said["problem"] and aside() == [], said
+    place.git("remote", "set-url", "origin", place.root / "gone.git")
+    said = ask()
+    assert "fetch failed" in said["problem"] and aside() == [], said
+    place.git("remote", "set-url", "origin", place.remote)
+    assert place.head() == ours and not part.exists()
+
+    # What a killed attempt left is made again.
+    part.mkdir()
+    (part / "half").write_text("half")
+    said = ask()
+    assert said["problem"] == "" and (place.main / "AGENTS.md").read_text() == "# Back\n", said
+    assert place.head() == place.remote_head() and not (place.main / "half").exists() and not part.exists()
+    old, = aside()
+    assert str(old) in said["notes"][0] and place.head(old) == ours, said
+    for name, text in (("memory/state.md", "unsaved\n"), ("draft.md", "unsaved\n"), ("notes.private", "ignored\n")):
+        assert (old / name).read_text() == text
+    # The next turn works in the new folder, and nothing is replaced twice.
+    assert place.place()["notes"] == [] and ask()["problem"] == "" and aside() == [old]
 
 
 def killed(place):
@@ -935,7 +1329,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, earlier_work, make_room, heal, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

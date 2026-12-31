@@ -640,6 +640,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut pool.care.call)
     defer abandon(mut pool.care.setup_call)
     defer abandon(mut pool.care.report_call)
+    defer words_stop(mut pool.words)
     defer save_parked_output(db, mut pool)
     restore_acp_wakes(db, mut pool, port)?
     let active: Vec<Turn> = []
@@ -807,6 +808,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             harness_shutdown(mut harnesses)
         }
         if live {
+            hide_browsed(browsers.live, mut active, at / 1000)
             negotiation.browser = browsers.chrome
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
             left_tick(mut pool.left, active, port, at / 1000, mut scratch)

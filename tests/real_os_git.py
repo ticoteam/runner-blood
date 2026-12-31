@@ -185,8 +185,8 @@ def whole_turn(suite):
         row = json.loads((bench.root / "journal/work").read_text())
         lines = row["out"].splitlines()
         assert lines[:-1] == ["clone 0", "push 0", "again 0", "fetch 0", "hidden 128", "rejected 1", "1", "refetch 0", "1"], row
-        # The Rust runner sets it for `gh` on purpose; Blood lends it to `gh` for each command.
-        suite.expect(lines[-1] == "0", "a turn's environment holds its GitHub token")
+        # A tool that asks nobody finds the turn's own token under the two usual names, and nowhere else.
+        suite.expect(lines[-1] == "2", "a turn's environment holds its GitHub token under another number of names than two")
         assert git(bare, "rev-parse", "task") == theirs and git(bare, "rev-parse", "main") == rewritten != big
         seen = SITE.seen()
         assert not [each for each in seen if each[3] == "bad"], [each for each in seen if each[3] == "bad"]
