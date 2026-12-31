@@ -538,6 +538,11 @@ def installs(suite):
             # With a user for each bot, another one runs npm.
             log.touch()
             log.chmod(0o666)
+            # An agent that worked here before has its user from the start, where each has one.
+            bench.script("say", "echo fine\n")
+            bench.start()
+            assert bench.ran("say")["out"] == "fine\n"
+            bench.stop()
             env = dict(TMPDIR=str(temps), TICO_TOOLS_DIR=str(tools), npm_config_cache=str(npm_cache))
             bench.setup = lambda: dict(runtime="codex", harness="codex", model="gpt-5.6")
             usual, actions, listed, stopped, pids = bench.answer, [], [True], threading.Event(), []
