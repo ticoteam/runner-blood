@@ -2621,7 +2621,7 @@ int64_t dev_login_name(uint8_t *out, size_t cap) {
     return (int64_t)n;
 }
 
-struct download { int fd; uint64_t size, limit; };
+struct download { int fd, full; uint64_t size, limit; };
 static size_t save_download(void *data, size_t size, size_t count, void *ctx) {
     struct download *d = ctx;
     size_t n = size * count, sent = 0;
@@ -2629,7 +2629,7 @@ static size_t save_download(void *data, size_t size, size_t count, void *ctx) {
     while (sent < n) {
         ssize_t got = write(d->fd, (char *)data + sent, n - sent);
         if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return 0;
+        if (got <= 0) { d->full = got < 0 && errno == ENOSPC; return 0; }
         sent += (size_t)got;
     }
     d->size += n;
@@ -2639,7 +2639,7 @@ static size_t save_download(void *data, size_t size, size_t count, void *ctx) {
 /* Fetch one public release file into a new private file. No bearer token is
  * ever sent. Release hosts redirect to storage, so redirects are followed, but
  * only to HTTPS. Plain HTTP is for a numeric loopback fixture. Returns the HTTP
- * status, or zero when the transfer failed or passed the limit. */
+ * status, -1 for a full disk, zero for any other transfer failure. */
 int32_t dev_fetch(const char *url, size_t un, const char *path, size_t pn,
                   const char *ca, size_t cn, uint64_t limit) {
     char from[2048], to[PATH_MAX], trust[PATH_MAX];
@@ -2650,7 +2650,7 @@ int32_t dev_fetch(const char *url, size_t un, const char *path, size_t pn,
     if (!secure && strncmp(from, "http://127.0.0.1:", 17)) return 0;
     struct download d = {.limit = limit};
     d.fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (d.fd < 0) return 0;
+    if (d.fd < 0) return errno == ENOSPC ? -1 : 0;
     long status = 0;
     int ok = 0;
     CURL *easy = curl_easy_init();
@@ -2681,12 +2681,13 @@ int32_t dev_fetch(const char *url, size_t un, const char *path, size_t pn,
     SET(WRITEDATA, &d);
 #undef SET
     ok = curl_easy_perform(easy) == CURLE_OK &&
-         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && !fsync(d.fd);
+         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK;
+    if (ok && fsync(d.fd)) { d.full = errno == ENOSPC; ok = 0; }
 done:
     if (easy) curl_easy_cleanup(easy);
-    if (close(d.fd)) ok = 0;
+    if (close(d.fd)) { if (errno == ENOSPC) d.full = 1; ok = 0; }
     if (!ok || status != 200) unlink(to);
-    return ok ? (int32_t)status : 0;
+    return ok ? (int32_t)status : (d.full ? -1 : 0);
 }
 
 /* Make a verified staged download runnable. */

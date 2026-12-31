@@ -502,8 +502,22 @@ def check_follow():
                 wait_for(process, lambda: told() and told()[-1]["state"] == state, 30, state)
                 assert why in told()[-1]["error"] and told()[-1]["target"] == VERSION
             assert installed.read_bytes() == RUNNER.read_bytes()
+        # An existing disk failure must hold this version while there is no
+        # gain. Use a private status file so the test never fills the host.
         hub.seen.clear()
+        status_file = path.parent / "state-live-1/update-status.json"
+        failure = dict(state="failed", target=VERSION, error="ENOSPC", at=int(time.time()), disk_free=2**62)
+        status_file.write_text(json.dumps(failure))
         with running(root, path, installed, TICO_SUPERVISED="1") as process:
+            wait_for(process, lambda: told() and told()[-1]["state"] == "failed", 30, "waiting for free space")
+            assert "disk space" in told()[-1]["error"], told()
+            assert installed.read_bytes() == RUNNER.read_bytes() and list(folder.iterdir()) == [installed]
+            # Recreate the same status with a baseline below today's free
+            # bytes. The next check should run well before the normal delay.
+            changed = status_file.with_suffix(".new")
+            changed.write_text(json.dumps(dict(failure, disk_free=0)))
+            changed.replace(status_file)
+            hub.seen.clear()
             assert process.wait(60) == 0, (root / "run.log").read_text()
         # Its next start has the new one on trial. tests/full_update_trial.py goes on from here.
         status = json.loads((path.parent / "state-live-1/update-status.json").read_text())
@@ -513,7 +527,7 @@ def check_follow():
         beats = [row[2] for row in hub.requests("runners/heartbeat")]
         assert beats[-1]["entry"] == "runner_support" and beats[-1]["release"] == "dev"
         # An idle runner installs within a second, so it may be gone before a heartbeat says "updating".
-        assert {row["state"] for row in told()} <= {"idle", "waiting", "updating"} and "waiting" in {row["state"] for row in told()}, told()
+        assert {row["state"] for row in told()} <= {"failed", "idle", "waiting", "updating"} and "waiting" in {row["state"] for row in told()}, told()
         assert told()[-1]["target"] == VERSION and not told()[-1]["error"], told()
 
 

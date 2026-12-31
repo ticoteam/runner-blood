@@ -45,6 +45,46 @@ priv const UPDATE_HANDOFF: u64 = 300000
 priv const UPDATE_LEAST: u64 = 600000
 priv const NO_SUPERVISOR: str = "no supervisor would start this runner again after an update: run `tico-runner service install` once on this computer and it updates itself"
 
+priv const UPDATE_NO_SPACE: str = "Not enough disk space to update. Free space on this computer; the update retries when space frees."
+
+priv fn release_full(error: str) -> bool {
+    let words = std.text.ascii_lower_str(error)
+    words.contains("no space left") || words.contains("not enough disk space") ||
+        words.contains("disk full") || words.contains("enospc")
+}
+
+// Retry only when the same failure has actually gained space. If the
+// updater predates disk_free, use the first successful measurement.
+priv struct ReleaseSpace {
+    marker: str = ""
+    baseline: u64 = std.u64.MAX
+    look: u64 = 0
+}
+
+priv fn release_room(mut disk: ReleaseSpace, status: std.json.Value, free: u64) -> bool {
+    if free == std.u64.MAX || !release_full(string(status, "error")) { return false }
+    let marker = status.encode()
+    if disk.marker != marker {
+        disk.marker = marker
+        disk.baseline = number(status, "disk_free", free)
+    }
+    free > disk.baseline
+}
+
+test "a failed release waits for more bytes on its own volume" {
+    let disk = ReleaseSpace {}
+    let failed = json(r#"{"target":"1.2.3","at":1,"error":"ENOSPC","disk_free":100}"#)
+    assert !release_room(mut disk, failed, 99)
+    assert !release_room(mut disk, failed, 100)
+    assert !release_room(mut disk, failed, std.u64.MAX)
+    assert release_room(mut disk, failed, 101)
+    let later = json(r#"{"target":"1.2.3","at":2,"error":"No space left on device"}"#)
+    assert !release_room(mut disk, later, 200)
+    assert release_room(mut disk, later, 201)
+    assert !release_room(mut disk, json(r#"{"error":"a different problem","disk_free":0}"#), 500)
+    assert release_full("Disk full") && release_full(UPDATE_NO_SPACE)
+}
+
 priv struct ReleaseDesk {
     // Whether this build follows a hub at all.
     enabled: bool = false
@@ -68,6 +108,7 @@ priv struct ReleaseDesk {
     closed: bool = false
     retry: u64 = 0
     delays: u64 = 0
+    disk: ReleaseSpace = ReleaseSpace {}
 }
 
 priv fn release_blocked(kind: str, supervised: bool, refusal: str) -> (str, str) {
@@ -196,7 +237,7 @@ priv fn release_result(mut d: ReleaseDesk, step: str) -> str needs { Local, std.
 
 // True when the hub should hear of a change at once.
 priv fn release_tick(mut d: ReleaseDesk, version: str, features: std.json.Value, idle: bool, now: u64) -> bool
-    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !d.enabled { return false }
     if d.phase == "applied" {
         // The restart that follows ends this process, or it cannot come.
@@ -213,6 +254,7 @@ priv fn release_tick(mut d: ReleaseDesk, version: str, features: std.json.Value,
         d.want = version.clone()
         d.retry = 0
         d.delays = 0
+        d.disk = ReleaseSpace {}
     }
     match d.phase {
         "proving" | "applying" => {
@@ -230,7 +272,7 @@ priv fn release_tick(mut d: ReleaseDesk, version: str, features: std.json.Value,
             } else {
                 std.sys.Stdio.eprintln("Tico runner: could not update to release ${d.target}: $problem")
                 release_give_up(mut d, "failed", problem)
-                if applying { d.retry = now + UPDATE_SETTLED } else { let _ = release_delay(mut d, now) }
+                if applying || release_full(problem) { d.retry = now + UPDATE_SETTLED } else { let _ = release_delay(mut d, now) }
             }
         },
         "waiting" => {
@@ -255,7 +297,7 @@ priv fn release_tick(mut d: ReleaseDesk, version: str, features: std.json.Value,
     before != "${d.state} ${d.want} ${d.error}"
 }
 
-priv fn release_look(mut d: ReleaseDesk, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn release_look(mut d: ReleaseDesk, now: u64) needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock } {
     if !release_version(d.want) || !runner.lifecycle.behind(d.installed, d.want) {
         d.state = "idle"
         d.error = ""
@@ -266,9 +308,26 @@ priv fn release_look(mut d: ReleaseDesk, now: u64) needs { Local, std.sys.Fs, st
         d.error = if d.stands == "pinned" { "${d.reason} (${d.installed}); the server runs ${d.want}" } else { d.reason.clone() }
         return
     }
-    if now < d.retry { return }
+    if now < d.retry && (now < d.disk.look || !release_full(d.error)) { return }
     let status = json(std.sys.Fs.read_text("update-status.json") ?? "")
-    let past = release_past(status, d.want, std.time.wall_ns().to_u64() / 1000000000)
+    let wall = std.time.wall_ns().to_u64() / 1000000000
+    let past = release_past(status, d.want, wall)
+    let state = string(status, "state")
+    let when = number(status, "at", 0)
+    let error = string(status, "error")
+    if (state == "failed" || state == "rolled_back") && string(status, "target") == d.want &&
+        release_full(error) && wall - std.num.min<u64>(wall, when) < UPDATE_SETTLED / 1000 {
+        let free = runner.isolation.Probe.space(parent_folder(d.program), 1)
+        if !release_room(mut d.disk, status, free) {
+            d.disk.look = now + 5000
+            d.retry = now + 5000
+            d.state = state
+            d.error = UPDATE_NO_SPACE.clone()
+            return
+        }
+        past = ""
+    }
+    d.disk = ReleaseSpace {}
     if !past.is_empty() {
         d.state = past.clone()
         d.error = if past == "updating" { "" } else { empty_or(string(status, "error"), "the update was installed, but version ${d.installed} is still running") }

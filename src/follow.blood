@@ -61,14 +61,17 @@ priv fn discard(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
-priv fn unpack(archive: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn unpack(archive: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let tool = if std.sys.Fs.exists("/usr/bin/gzip") ?? false { "/usr/bin/gzip" } else { "/bin/gzip" }
     let unzip = std.sys.command(tool)
     unzip.args = ["-d", "-f", archive.clone()]
     unzip.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     unzip.timeout_ns = 60000000000
-    let _ = std.sys.Process.run(unzip) catch { _ => return false }
-    true
+    let _ = std.sys.Process.run(unzip) catch {
+        std.sys.Nonzero { output } => return if release_full(output.stderr) { UPDATE_NO_SPACE.clone() } else { "unpack failed" },
+        std.sys.IoError { .. } => return "unpack failed",
+    }
+    ""
 }
 
 // The new binary has to start here and call itself the requested version.
@@ -91,12 +94,14 @@ priv fn stage_release(releases: str, target: str, install: str, ca: str) -> Stag
     let staged = "$install.staged-${random_name()}"
     let sums = "$staged.sums"
     let status = Local.fetch("$base/tico-runner-SHA256SUMS", sums, ca, MAX_SUMS)
+    if status == -1 { return Staged { problem: UPDATE_NO_SPACE.clone() } }
     if status != 200 { return Staged { problem: "cannot download the checksums of release $target (HTTP $status)" } }
     let listed = listed_checksum(std.sys.Fs.read_text(sums) ?? "", name)
     discard(sums)
     if listed.is_empty() { return Staged { problem: "$name is not in this release" } }
     let archive = "$staged.gz"
     let fetched = Local.fetch("$base/$name", archive, ca, MAX_ASSET)
+    if fetched == -1 { return Staged { problem: UPDATE_NO_SPACE.clone() } }
     if fetched != 200 { return Staged { problem: "cannot download $name (HTTP $fetched)" } }
     let bytes = std.sys.Fs.read(archive) catch {
         _ => {
@@ -108,9 +113,11 @@ priv fn stage_release(releases: str, target: str, install: str, ca: str) -> Stag
         discard(archive)
         return Staged { problem: "$name does not match its checksum" }
     }
-    if !unpack(archive) || Local.seal(staged) != 1 {
+    let unpacked = unpack(archive)
+    if !unpacked.is_empty() || Local.seal(staged) != 1 {
         discard(archive)
         discard(staged)
+        if release_full(unpacked) { return Staged { problem: unpacked } }
         return Staged { problem: "cannot unpack $name" }
     }
     if !starts_as(staged, target) {
@@ -121,9 +128,14 @@ priv fn stage_release(releases: str, target: str, install: str, ca: str) -> Stag
 }
 
 priv fn record_update(folder: str, state: str, target: str, error: str) needs { Local, std.sys.Fs, std.sys.Clock } {
+    record_update_space(folder, state, target, error, std.u64.MAX)
+}
+
+priv fn record_update_space(folder: str, state: str, target: str, error: str, free: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(folder) ?? false) { return }
     let at = std.time.wall_ns() / 1000000000
-    let body = "{\"state\":${std.json.encode(state)},\"target\":${std.json.encode(target)},\"error\":${std.json.encode(error)},\"at\":$at}"
+    let disk = if free == std.u64.MAX { "" } else { ",\"disk_free\":$free" }
+    let body = "{\"state\":${std.json.encode(state)},\"target\":${std.json.encode(target)},\"error\":${std.json.encode(error)},\"at\":$at$disk}"
     let _ = replace_private(std.path.join(folder, "update-status.json"), body)
 }
 
@@ -145,7 +157,7 @@ test "a pin or an opt-out stops an update in either place" {
 // runner sees the handoff file, finishes its work and exits for its service
 // manager. The installed version then tries the new one, see trial_run.
 priv fn update_command(r: Registration, args: Vec<str>) -> u8
-    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let options = read_options(args, 1, ["--target", "--releases", "--install"], ["--apply", "--rollback", "--follow"])
     if !options.problem.is_empty() { return usage_error(options.problem) }
     let rollback = options.names.contains("--rollback")
@@ -196,7 +208,10 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
         } else if problem.is_empty() && apply && Local.swap(staged.path, install) != 1 { problem = "cannot replace $install" }
         if !staged.path.is_empty() && (!apply || !problem.is_empty()) { discard(staged.path) }
         if !problem.is_empty() {
-            if apply || follows { record_update(state, "failed", target, problem) }
+            if apply || follows {
+                let free = if release_full(problem) { runner.isolation.Probe.space(parent_folder(install), 1) } else { std.u64.MAX }
+                record_update_space(state, "failed", target, problem, free)
+            }
             return give_up(problem)
         }
     }
