@@ -757,9 +757,14 @@ def a_computer_that_sleeps_without_work(company):
 MARK = Path("/etc/tico/cloud-machine.json")
 
 
-def marked(user):
+def marked(user, cleanup):
     """Only an administrator can say that this is a cloud machine."""
-    subprocess.run(["sudo", "-n", "install", "-d", "-o", "root", "-m", "755", str(MARK.parent)], check=True)
+    from real_os import hosted
+    hosted()
+    # Only a successful, exclusive mkdir gives this test ownership.
+    subprocess.run(["sudo", "-n", "mkdir", "-m", "755", str(MARK.parent)], check=True)
+    cleanup.callback(subprocess.run, ["sudo", "-n", "rmdir", str(MARK.parent)], check=True)
+    cleanup.callback(subprocess.run, ["sudo", "-n", "rm", "-f", str(MARK)], check=True)
     subprocess.run(["sudo", "-n", "tee", str(MARK)], input=json.dumps(dict(user=user)), text=True, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["sudo", "-n", "chmod", "644", str(MARK)], check=True)
 
@@ -870,8 +875,9 @@ def tico_models_on_a_cloud_machine(company):
 
     before = hub.call("GET", "providers/gateway")
     hub.call("PUT", "providers/gateway", dict(key=key, url=gateway.url, expected_revision=before.get("revision", 0)))
-    try:
-        marked(pwd.getpwuid(os.geteuid()).pw_name)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(gateway.server.shutdown)
+        marked(pwd.getpwuid(os.geteuid()).pw_name, cleanup)
         computer.start()
         bot = computer.bot("cloud")
 
@@ -917,9 +923,6 @@ def tico_models_on_a_cloud_machine(company):
         print("  calls of the hub itself:", [(call["path"], call["given"][:200]) for call in gateway.calls if call not in gateway.turns()])
         assert not prompts("never") and len(gateway.turns()) == count, ("a Tico model ran on an ordinary computer", gateway.turns()[count:])
         assert not holds_key(), holds_key()
-    finally:
-        subprocess.run(["sudo", "-n", "rm", "-rf", str(MARK.parent)], check=True)
-        gateway.server.shutdown()
 
 
 if __name__ == "__main__":

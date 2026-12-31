@@ -6,6 +6,7 @@
 The project's settings and the ones a plan brings are in the fixture's own
 folders. `--computer` also writes this machine's folder for managed settings, so
 it is for a hosted machine that is thrown away and refuses to run anywhere else."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -152,16 +153,19 @@ def organization():
 
 def computer():
     """This machine's own managed folder: no servers from the runner, and one line that says so."""
-    assert os.environ.get("GITHUB_ACTIONS") == "true", "only a hosted machine that is thrown away"
-    assert not MANAGED.exists(), "this machine is managed already"
+    from real_os import hosted
+    hosted()
     sudo = ["sudo", "-n"]
 
     def write(name, content):
+        cleanup.callback(subprocess.run, [*sudo, "rm", "-f", str(MANAGED / name)], check=True)
         subprocess.run([*sudo, "tee", str(MANAGED / name)], input=json.dumps(content), text=True, check=True,
                        stdout=subprocess.DEVNULL)
 
-    try:
-        subprocess.run([*sudo, "mkdir", "-p", "-m", "755", str(MANAGED / "managed-settings.d")], check=True)
+    with ExitStack() as cleanup:
+        for folder in (MANAGED, MANAGED / "managed-settings.d"):
+            subprocess.run([*sudo, "mkdir", "-m", "755", str(folder)], check=True)
+            cleanup.callback(subprocess.run, [*sudo, "rmdir", str(folder)], check=True)
         write("managed-mcp.json", {"mcpServers": {}})
         said, starts, log = turns(TOKEN, nothing, lambda root: write("managed-settings.json", NO_BYPASS),
                                   lambda root: write("managed-settings.d/50-acme.json", NO_AUTO))
@@ -169,8 +173,6 @@ def computer():
         for row in starts:
             assert not {"--strict-mcp-config", "--mcp-config"} & set(row["flags"]), row
         assert "managed-mcp.json decides the MCP servers; the turn runs without its own (tico)" in log, log[-2000:]
-    finally:
-        subprocess.run([*sudo, "rm", "-rf", str(MANAGED)], check=True)
     print("PASS a managed computer's servers and modes are respected", flush=True)
 
 

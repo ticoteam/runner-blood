@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One functional shard on a fresh Tico Cloud remote-run VM (setup=rust).
-# After bootstrap, pass old|rust|blood and shard 1..6. Never time workloads.
+# After bootstrap, pass old|rust|blood and shard 1..6 or clis. Never time workloads.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = self-hosted
 test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
@@ -8,7 +8,7 @@ test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
 test "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64
 test -n "${RUNNER_TEMP:-}"
 case "${1:-}" in old|rust|blood) ;; *) exit 2 ;; esac
-[[ "${2:-}" =~ ^[1-6]$ ]] || exit 2
+[[ "${2:-}" =~ ^([1-6]|clis)$ ]] || exit 2
 cd "$(dirname "$0")/.."
 old=975f3542995bfadd5a729e461fe0a5568e2b037e
 current=995d5ccbcec0dd7545181745e7b6becce4fae029
@@ -23,7 +23,6 @@ if [[ "$1" == rust ]]; then
 fi
 export TICO_PYTHON="$TICO_SOURCE/.venv/bin/python"
 export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/release/tico-screen-relay"
-cargo build --release --locked --manifest-path "$TICO_SOURCE/relay-rs/Cargo.toml" --target-dir "$RUNNER_TEMP/relay"
 printf 'Blood source %s, hub %s, role %s, shard %s\n' "$(git rev-parse HEAD)" "$current" "$1" "$2"
 # Keep build products outside the source. The hub fixture also checks this.
 rust_binary() {
@@ -54,6 +53,35 @@ else
     runner="$RUNNER_TEMP/blood-runner"
     bash ci/claim-build.sh
 fi
+if [[ "$2" == clis ]]; then
+    # Use the exact provider releases from real-clis.yml on every VM.
+    # Only npm needs a network. Every provider process runs on loopback.
+    dir="$RUNNER_TEMP/clis"
+    mkdir -p "$dir/bin"
+    version() {
+        local pin
+        pin=$(awk -v key="$1:" '$1 == key {print $2}' .github/workflows/real-clis.yml)
+        [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+        printf '%s' "$pin"
+    }
+    claude=$(version CLAUDE_VERSION)
+    codex=$(version CODEX_VERSION)
+    pi=$(version PI_VERSION)
+    printf 'Claude %s, Codex %s, Pi %s\n' "$claude" "$codex" "$pi"
+    (
+        cd "$dir"
+        npm install --no-audit --no-fund --no-save "@anthropic-ai/claude-code@$claude" \
+            "@openai/codex@$codex" "@earendil-works/pi-coding-agent@$pi"
+        for name in claude codex pi; do
+            test -x "$dir/node_modules/.bin/$name"
+            ln -s "$dir/node_modules/.bin/$name" "bin/$name"
+        done
+    )
+    support=()
+    if [[ -n "$revision" ]]; then support=(--tico "$RUNNER_TEMP/$revision"); fi
+    exec ci/offline.sh python3 -B tests/real_clis.py "$runner" --clis "$dir/bin" "${support[@]}" claude-code codex pi
+fi
+cargo build --release --locked --manifest-path "$TICO_SOURCE/relay-rs/Cargo.toml" --target-dir "$RUNNER_TEMP/relay"
 other=()
 if [[ "$2" == 5 ]]; then
     # On a restart, pair both candidates with the original. Check the other
