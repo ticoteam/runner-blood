@@ -38,7 +38,7 @@ for build in config["builds"]:
 machines, tico, cases, pings, faults = (config[key] for key in ("machines", "tico", "cases", "pings", "faults"))
 if only:
     assert set(only) <= PARTS.keys(), only
-    machines = {" ".join(only): 4}
+    machines = {" ".join(only): 1}
 assert machines and sum(machines.values()) <= 60, "too many hosted machines at once"
 named = [part for group in machines for part in group.split()]
 assert set(named) <= PARTS.keys() and len(set(named)) == len(named), "every part once"
