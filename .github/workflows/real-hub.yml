@@ -51,13 +51,6 @@ jobs:
           key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
       - if: steps.relay.outputs.cache-hit != 'true'
         run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
-      - name: One-off, the new cases on the base without this branch
-        if: matrix.runner == 'blood'
-        run: |
-          git fetch -q --depth 1 origin b395242e || git fetch -q --depth 1 origin mchusma/prod-merge
-          git worktree add -q "$RUNNER_TEMP/base" FETCH_HEAD
-          (cd "$RUNNER_TEMP/base" && git log --oneline -1 && blood build --release runner.main -o "$RUNNER_TEMP/base-runner")
-          python3 tests/real_tools.py "$RUNNER_TEMP/base-runner" | grep -E "^(ok    |FAILED|PASS)" || true
       - name: AI commands, Rust runner
         if: matrix.runner == 'rust'
         run: python3 tests/real_tools.py "$RUST_RUNNER"
