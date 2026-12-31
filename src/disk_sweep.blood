@@ -335,7 +335,7 @@ priv fn has_left(c: Clearing, owner: str) -> bool needs { Local, std.sys.Clock, 
 
 test "a data folder belongs to a bot by its name, and one that works here keeps it" {
     assert data_owner("bot-one.data") == "bot-one" && data_owner("emp-old.data") == "emp-old"
-    for name in ["bot-.data", "bot-one", "mine.data", "bot-one.data.old", "bot-a/b.data", ".data"] { assert data_owner(name).is_empty() }
+    for name in ["bot-.data", "bot-one", "mine.data", "bot-one.data.old", "bot-a/b.data", ".data", "bot-one.set-aside-1700000000", ".bot-one.part", ".bot-one.data.part"] { assert data_owner(name).is_empty() }
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         let listed = json(r#"[{"bot":"one","runner_id":"me"},{"bot":"two","runner_id":"other"},{"bot":"three","config":{"folder":"site"}}]"#)
@@ -465,7 +465,8 @@ priv fn checkout_cause(repo: str, env: Vec<str>) -> str needs { std.sys.Fs, std.
         if runner.worktrees.sensitive_file(name) { return "credential_name" }
         if !runner.worktrees.generated_output(name) { return "ignored_files" }
     }
-    if !asked_git(repo, env, ["for-each-ref", "refs/stash"])?.is_empty() { return "stash" }
+    // Work of a task that was set aside in Git is as unsaved as a stash.
+    if !asked_git(repo, env, ["for-each-ref", "refs/stash", "refs/tico/session-wip", "refs/tico/session-recovery"])?.is_empty() { return "stash" }
     let origin = work_git(repo, env, ["config", "--local", "--get", "remote.origin.url"])
     if !origin.ok || !far_origin(origin.out.trim()) { return "unpushed" }
     let ahead = asked_git(repo, env, ["rev-list", "--count", "--exclude=refs/remotes/origin/*", "--all", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?

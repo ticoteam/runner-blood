@@ -647,16 +647,21 @@ priv fn middle(quads: std.json.Value) -> Option<Point> {
     .None
 }
 
-// Whether the page took the press, and whether it was too busy to say so.
+// A page that closes itself takes the press and never answers it.
+priv fn page_took(done: Answer) -> bool { done.ok || done.error == CLOSED }
+
+// Whether the page took the press, and whether it was too busy to say so. What
+// follows a press it took cannot undo it, so a page that is gone by then was
+// clicked too.
 priv fn mouse_press(mut t: Tab, mut c: Cdp, x: i64, y: i64) -> (bool, bool) needs { Sys } {
-    let taken = true
+    let taken = false
     for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
         let button = if kind == "mouseMoved" { "none" } else { "left" }
         let count: u64 = if kind == "mouseMoved" { 0 } else { 1 }
         let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"clickCount\":$count}"
         let done = page_call(mut c, "Input.dispatchMouseEvent", params, t.session)
         if done.late { return (false, true) }
-        if !done.ok { taken = false }
+        if kind == "mousePressed" { taken = page_took(done) }
     }
     (taken, false)
 }
@@ -744,7 +749,9 @@ priv fn page_key(mut t: Tab, mut c: Cdp, name: str) -> Verdict needs { Sys } {
     for kind in ["keyDown", "keyUp"] {
         let typed = if kind == "keyDown" { s.typed.clone() } else { "" }
         let params = "{\"type\":\"$kind\",\"key\":${quote(key)},\"code\":\"${s.code}\",\"windowsVirtualKeyCode\":${s.number},\"modifiers\":$held,\"text\":${quote(typed)}}"
-        if !page_call(mut c, "Input.dispatchKeyEvent", params, t.session).ok { return faulted("page_error", "The key could not be pressed") }
+        let done = page_call(mut c, "Input.dispatchKeyEvent", params, t.session)
+        // The page may be gone before the key is let go.
+        if done.late || (kind == "keyDown" && !page_took(done)) { return faulted("page_error", "The key could not be pressed") }
     }
     // Only these keys usually lead to another page.
     let watch: u64 = if bare == "Enter" || bare == "Space" || bare == "Escape" { WATCH_MS } else { 200 }
@@ -904,6 +911,11 @@ test "a tab that closes leads back to the one that opened it" {
     let tabs: Vec<Shown> = []
     for id in ["A", "B", "C"] { tabs.push(Shown { id: id.clone(), url: "", title: "", opener: "" }) }
     assert tab_after(t, tabs, "C") == "A" && tab_after(t, tabs, "B") == "C" && tab_after(t, [], "C") == ""
+}
+
+test "a page that closes at a press was pressed" {
+    assert page_took(Answer { ok: true }) && page_took(failure(CLOSED))
+    for why in [CRASHED, STOPPED, "Session with given id not found."] { assert !page_took(failure(why)) }
 }
 
 test "a script that threw has no value" {
