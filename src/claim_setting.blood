@@ -1,0 +1,23 @@
+namespace runner
+
+// A development build stays connected without taking work on an existing
+// registration. The isolated parity build also checks the normal Tico
+// enrollment contract, where an absent field means the runner accepts work.
+priv const WORK_BY_DEFAULT: bool = false
+
+priv fn claim_setting(data: std.json.Value, fallback: bool) -> bool {
+    if (try data.get("claim_work")) is .Ok(value) { return value == .Bool(true) }
+    fallback
+}
+
+priv fn work_enabled(data: std.json.Value) -> bool { claim_setting(data, WORK_BY_DEFAULT) }
+
+test "a local work preference wins over either build default" {
+    for enabled in [false, true] {
+        assert claim_setting(json("{}"), enabled) == enabled
+        assert claim_setting(json(r#"{"claim_work":true}"#), enabled)
+        assert !claim_setting(json(r#"{"claim_work":false}"#), enabled)
+        assert !claim_setting(json(r#"{"claim_work":null}"#), enabled)
+        assert !claim_setting(json(r#"{"claim_work":"yes"}"#), enabled)
+    }
+}

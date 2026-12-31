@@ -6,6 +6,9 @@ namespace runner
 
 priv const RELAY_DAY: u64 = 86400000
 priv const RELAY_WAIT: u64 = 10000
+// The hub lets go of an old key a day after it was handed out. A run ends a
+// little sooner, so that it never meets a dead one.
+priv const RELAY_RUN: u64 = 86310000
 priv const GATEWAY_KEY: str = "TICOAI_GATEWAY_KEY"
 priv const GATEWAY_URL: str = "TICOAI_GATEWAY_URL"
 
@@ -16,6 +19,8 @@ priv struct RelayLoan {
     token: str = ""
     base: str = ""
     until: u64 = 0
+    // When a run that uses it must be over. A fallback does not move it.
+    ends: u64 = 0
 }
 
 priv struct RelayDesk {
@@ -119,7 +124,7 @@ priv fn relay_lent(mut desk: RelayDesk, mut t: Turn, now: u64) -> bool needs { L
     let key = (t.real.vars.lookup(GATEWAY_KEY) ?? "").trim().clone()
     if key.is_empty() || !t.real.problem.is_empty() || key == t.loan.token { return true }
     if t.loan.stage.is_empty() {
-        t.loan = RelayLoan { stage: "refused", token: random_name(), until: now + RELAY_WAIT }
+        t.loan = RelayLoan { stage: "refused", token: random_name(), until: now + RELAY_WAIT, ends: now + RELAY_RUN }
         if relay_ask(mut desk, t, key, now) { t.loan.stage = "asked" }
     }
     if t.loan.stage == "asked" {

@@ -1,0 +1,106 @@
+namespace runner
+
+// A missing refs directory can make Git reject a mirror whose packed refs
+// and objects are still intact. Recover only the simple, proven case. Neither
+// a readable clone nor one with an unknown format can be moved safely.
+priv struct MirrorProof {
+    head: str
+    refs: str
+    config: str
+}
+
+priv fn mirror_proof(path: str, clean: Vec<str>) -> Option<MirrorProof>
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process } {
+    if is_present("$path/refs") || !mirror_tree(path) || !is_folder("$path/objects") ||
+        is_present("$path/reftable") || is_present("$path/worktrees") || is_present("$path/commondir") ||
+        is_present("$path/objects/info/alternates") || is_present("$path/objects/info/http-alternates") { return .None }
+    let .Some(config) = bot_text("$path/config") else { return .None }
+    let .Some(head) = bot_text("$path/HEAD") else { return .None }
+    let .Some(refs) = bot_text("$path/packed-refs") else { return .None }
+    let parsed = work_git_for("/", clean, ["config", "--file", "$path/config", "--no-includes", "--list"], 10)
+    if !parsed.ok { return .None }
+    let bare = false
+    let zero = false
+    for line in parsed.out.lines() {
+        let (key, value) = cut_at(line, "=")
+        if key == "core.bare" && value == "true" { bare = true }
+        else if key == "core.repositoryformatversion" && value == "0" && !zero { zero = true }
+        else if !key.is_empty() && key != "core.filemode" && key != "core.ignorecase" &&
+            key != "core.precomposeunicode" && key != "core.logallrefupdates" { return .None }
+    }
+    if !bare || !zero { return .None }
+    let probe = work_git_for("/", clean, ["--git-dir=$path", "rev-parse", "--is-bare-repository"], 10)
+    if !probe.not_repository { return .None }
+    .Some(MirrorProof { head, refs, config })
+}
+
+priv fn mirror_published(proof: MirrorProof, remote: str) -> bool {
+    let target = std.text.strip_prefix(proof.head.trim(), "ref: ") ?? ""
+    if !target.starts_with("refs/heads/") { return false }
+    let found = false
+    let published: Map<str, str> = []
+    for line in remote.lines() {
+        if line.is_empty() { continue }
+        let (sha, name) = cut_at(line, "\t")
+        if !commit_id(sha) || !name.starts_with("refs/") || published.contains(name) { return false }
+        published.insert(name, sha)
+    }
+    for line in proof.refs.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let (sha, name) = cut_at(line, " ")
+        if !commit_id(sha) || published.lookup(name) != .Some(sha.clone()) { return false }
+        if name == target { found = true }
+    }
+    found
+}
+
+test "every packed mirror ref must still have its exact remote commit" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let proof = MirrorProof { head: "ref: refs/heads/main", refs: "$a refs/heads/main\n", config: "" }
+    let remote = "$a\trefs/heads/main\n"
+    assert mirror_published(proof, remote)
+    assert !mirror_published(proof, "$b\trefs/heads/main\n")
+    proof.refs = "${proof.refs}$b refs/heads/private\n"
+    assert !mirror_published(proof, remote)
+}
+
+// Refuse the move if another object database might depend on this one.
+// Recovery scans only a single user's own projects and state. The check is
+// repeated after the remote request, before the rename.
+priv fn mirror_independent(workspace: str, state: str, path: str) -> bool needs { std.sys.Fs } {
+    let parent = "$state/mirrors"
+    let prefix = "${folder_leaf(path)}.broken-"
+    let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => return false }
+    for item in entries { if item.name.starts_with(prefix) { return false } }
+    let seen: Set<str> = []
+    let pending: Vec<str> = [workspace.clone(), state.clone()]
+    while !pending.is_empty() {
+        let dir = pending.pop() catch { std.NotFound {} => return false }
+        if !seen.insert(dir.clone()) { continue }
+        if seen.len() > 200000 { return false }
+        if is_present("$dir/objects/info/alternates") { return false }
+        let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+        for item in files {
+            if item.name == "objects" && is_present("$dir/HEAD") { continue }
+            let here = "$dir/${item.name}"
+            let info = std.sys.Fs.lstat(here) catch { std.sys.IoError { .. } => return false }
+            if info.kind is .Dir { pending.push(here) }
+        }
+    }
+    true
+}
+
+priv fn mirror_preserve(path: str, root: str, projects: str, url: str, clean: Vec<str>, env: Vec<str>) -> bool
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if Local.users_on() != 0 || !projects.starts_with("/") || projects == "/" || !is_folder(projects) { return false }
+    let .Some(before) = mirror_proof(path, clean) else { return false }
+    if !mirror_independent(projects, root, path) { return false }
+    let remote = work_git_for("/", env, ["-c", "protocol.file.allow=never", "-c", "protocol.ssh.allow=never",
+        "-c", "http.sslVerify=true", "ls-remote", "--refs", "--", url.clone()], 15)
+    if !remote.ok || !mirror_published(before, remote.out) || !mirror_independent(projects, root, path) { return false }
+    let .Some(after) = mirror_proof(path, clean) else { return false }
+    if before.head != after.head || before.config != after.config || before.refs != after.refs { return false }
+    let backup = "$path.broken-${wall_s()}-${random_name()}"
+    !is_present(backup) && (try std.sys.Fs.rename(path, backup)) is .Ok(_)
+}

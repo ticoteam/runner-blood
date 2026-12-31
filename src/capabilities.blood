@@ -7,7 +7,7 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
         "model_exit_v1", "model_exit_claude_v1",
         "model_exit_codex_v1", "browser_exit_v1",
         // The contract these fixtures are pinned to is older than this name.
-        "renew_hints_v1",
+        "renew_hints_v1", "pool_prompt_v1",
     ]
     let options = field(field(config, "synthetic"), "account_offers")
     if !flag(options, "turn_homes") {
@@ -33,7 +33,7 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
 // behind it exists. A fixture switches the same parts on by itself.
 priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     let missing: Vec<str> = []
-    if !flag(config, "claim_work") {
+    if !work_enabled(config) {
         missing.push("model_exit_claude_v1")
         missing.push("model_exit_codex_v1")
         missing.push("compute_jobs_v1")
@@ -42,6 +42,7 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         missing.push("burst_lease_v1")
         missing.push("inbox_rewrites_v1")
         missing.push("inbox_rewrites_v2")
+        missing.push("pool_prompt_v1")
         // No bot's folder is brought up to date for a push until then.
         missing.push("push_hints_v1")
         // A resident call and its input hints require a subscription-backed turn.
@@ -54,7 +55,7 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
             missing.push(name.clone())
         }
     }
-    if !flag(config, "claim_work") || !flag(field(field(config, "synthetic"), "installed"), "antigravity") {
+    if !work_enabled(config) || !flag(field(field(config, "synthetic"), "installed"), "antigravity") {
         missing.push("antigravity_acp_v1")
         missing.push("antigravity_plan_v1")
     }
@@ -107,7 +108,7 @@ priv fn capabilities(n: Negotiation, at: u64) -> Vec<str> {
         "task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1",
         "source_continue_v1", "model_sign_out_v1", "model_remove_v1", "model_connect_v1",
         "claude_login_v1", "turns_at_once_v1", "private_lanes_v1", "model_subscriptions_v1",
-        "inbox_rewrites_v1", "inbox_rewrites_v2", "attempt_credentials_v1", "model_subscription_activation_v1",
+        "inbox_rewrites_v1", "inbox_rewrites_v2", "pool_prompt_v1", "attempt_credentials_v1", "model_subscription_activation_v1",
         "browser_exit_v1", "threads_v1", "harness_allocation_v1", "make_page",
         "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1", "voice_sessions_v1",
         "push_hints_v1", "voice_session_resume_v1", "voice_inputs_v1", "relay_hints_v1", "renew_hints_v1",
@@ -130,7 +131,7 @@ priv fn capabilities(n: Negotiation, at: u64) -> Vec<str> {
 
 priv fn newest_capabilities() -> Vec<str> {
     [
-        "renew_hints_v1", "burst_lease_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",
+        "renew_hints_v1", "burst_lease_v1", "pool_prompt_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",
         "inbox_rewrites_v1", "antigravity_acp_v1", "burst_preparation_v1", "model_exit_codex_v1",
         "model_exit_claude_v1", "antigravity_plan_v1", "model_exit_v1", "attempt_credentials_v1",
         "relay_hints_v1", "voice_inputs_v1", "voice_session_resume_v1", "push_hints_v1",
@@ -188,15 +189,16 @@ test "a real computer offers only what it can do" {
     let base: Vec<str> = ["task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1", "source_continue_v1",
         "turns_at_once_v1", "private_lanes_v1", "browser_exit_v1", "threads_v1", "harness_allocation_v1", "make_page",
         "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1", "relay_hints_v1", "renew_hints_v1", "model_exit_v1"]
-    assert offered("{}") == base
+    assert offered(r#"{"claim_work":false}"#) == base
     let working = offered(r#"{"claim_work":true}"#)
+    assert offered("{}") == (if WORK_BY_DEFAULT { working.clone() } else { base.clone() })
     for name in ["model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
         "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1",
         "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1", "model_exit_claude_v1", "model_exit_codex_v1"] {
         assert working.contains(name)
     }
-    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && working.contains("compute_jobs_v2") && working.len() == base.len() + 19 && !working.contains("antigravity_acp_v1")
-    assert working.contains("burst_preparation_v1") && !working.contains("burst_lease_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && working.contains("compute_jobs_v2") && working.len() == base.len() + 20 && !working.contains("antigravity_acp_v1")
+    assert working.contains("pool_prompt_v1") && working.contains("burst_preparation_v1") && !working.contains("burst_lease_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     // Only once a look has shown that its jobs are kept apart.
     let bare = capabilities(Negotiation { unavailable: unsupported_actions(json(r#"{"claim_work":true}"#)), compute: true }, 0)
@@ -236,7 +238,7 @@ test "page, browser, fresh and fork compatibility remove only the rejected capab
     check_drop(["make_page","browser_v1"], 1, "browser_v1")
     check_drop(["task_lanes_v2", "threads_v1", "make_page"], 2, "make_page")
     let base = capabilities(Negotiation { compute: true }, 0)
-    for offer in ["fork_session_v1", "fresh_session_v1", "inbox_rewrites_v2", "make_page"] {
+    for offer in ["fork_session_v1", "fresh_session_v1", "pool_prompt_v1", "inbox_rewrites_v2", "make_page"] {
         let n = Negotiation { compute: true }
         let kept: Vec<str> = []
         assert base.contains(offer)
@@ -248,7 +250,7 @@ test "page, browser, fresh and fork compatibility remove only the rejected capab
         assert capabilities(n, 13) == kept
     }
     let n = Negotiation { compute: true }
-    for name in ["renew_hints_v1", "compute_jobs_v1", "inbox_rewrites_v2", "inbox_rewrites_v1", "antigravity_acp_v1",
+    for name in ["renew_hints_v1", "pool_prompt_v1", "compute_jobs_v1", "inbox_rewrites_v2", "inbox_rewrites_v1", "antigravity_acp_v1",
         "burst_preparation_v1", "model_exit_codex_v1", "model_exit_claude_v1", "antigravity_plan_v1",
         "model_exit_v1", "attempt_credentials_v1", "relay_hints_v1", "voice_inputs_v1",
         "voice_session_resume_v1", "push_hints_v1", "voice_sessions_v1", "plan_switch_resume_v1",

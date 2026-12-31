@@ -263,6 +263,8 @@ priv struct GitSaid {
     why: str = ""
     // Exit 2, by which ls-remote says that nothing matched.
     none: bool = false
+    // A mirror can only be set aside when Git rejects it as a repository.
+    not_repository: bool = false
     // It could not run or used up its time, so nothing is known.
     late: bool = false
     // Nothing was sent, because a look for secrets keeps the commit here.
@@ -292,6 +294,7 @@ priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -
             let said = GitSaid { out: output.stdout.clone(), why: empty_or(git_reason(output.stderr), "no reason given") }
             let status: i64 = -1
             if output.status is .Code { code } { said.none = code == 2; status = code.to_i64() }
+            said.not_repository = status == 128 && output.stderr.contains("not a git repository")
             flight_git_done(folder, args, started, seconds, status, false)
             return said
         },

@@ -114,7 +114,11 @@ class Computer:
         assert self.process is None
         # Blood takes no work until its registration says so. Rust ignores the names it does not know.
         kept = self.settings()
-        kept.update(claim_work=True, browser=browser, clean_caches=False)
+        if getattr(self, "native_enrollment", False):
+            assert "claim_work" not in kept, "a parity case must start from unmodified enrollment"
+        else:
+            kept["claim_work"] = True
+        kept.update(browser=browser, clean_caches=False)
         self.config.write_text(json.dumps(kept))
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([self.runner, "--config", self.config, "run"], env=self.env, cwd=self.home,
@@ -294,7 +298,9 @@ def enrol_and_enrol_again(company):
 
 @case
 def chat_turn(company):
-    hub, computer = company.hub, company.computer("chat").enrol().start()
+    computer = company.computer("chat").enrol()
+    computer.native_enrollment = getattr(company, "native_enrollment", False)
+    hub, computer = company.hub, computer.start()
     bot = computer.bot("chat")
     message = bot.do("hello", stream=30, env="HUB_BOT")
     runs = answered(hub, message)

@@ -38,7 +38,7 @@ test "mirror paths follow the names and file URLs of an earlier runner" {
 
 // Check before opening a config or invoking Git. Never follow a link, read a
 // pipe, or remove a damaged mirror to make a fetch succeed.
-priv fn mirror_safe(path: str, clean: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+priv fn mirror_tree(path: str) -> bool needs { std.sys.Fs, runner.isolation.Probe } {
     if !is_folder(path) || runner.isolation.Probe.folder_owner(path) != runner.isolation.Probe.identity(0).to_i64() { return false }
     let pending: Vec<str> = [path.clone()]
     while !pending.is_empty() {
@@ -47,11 +47,16 @@ priv fn mirror_safe(path: str, clean: Vec<str>) -> bool needs { Local, std.sys.F
         for entry in entries {
             let file = "$dir/${entry.name}"
             let info = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+            if entry.name.ends_with(".lock") || (info.mode & 18u16) != 0 { return false }
             if info.kind is .Dir { pending.push(file) }
             else if info.kind != .File || info.nlink > 1 { return false }
         }
     }
-    if is_present("$path/objects/info/alternates") || is_present("$path/objects/info/http-alternates") ||
+    true
+}
+
+priv fn mirror_safe(path: str, clean: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    if !mirror_tree(path) || is_present("$path/objects/info/alternates") || is_present("$path/objects/info/http-alternates") ||
         is_present("$path/commondir") || !is_folder("$path/objects") || !is_folder("$path/refs") { return false }
     // No URL rewriting, helper, external include or per-host HTTP setting
     // can override the supervisor's connection to GitHub.
@@ -89,7 +94,7 @@ priv fn mirror_pull(path: str, address: str, branch: str, env: Vec<str>, seconds
 
 // Called only as the supervisor in its state folder. A refresh from a turn
 // has a short budget. A pass for the whole computer has the repository's.
-priv fn mirror_refresh(name: str, wanted: str, token: str, seconds: u64, cached: bool) -> BaseMirror
+priv fn mirror_refresh(name: str, wanted: str, token: str, seconds: u64, cached: bool, projects: str) -> BaseMirror
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } fails { Kept } {
     if !github_name(name) || !runner.commands.plain_token(token) || Local.users_acting() != 0 { fail kept("Mirror refresh unavailable") }
     let root = std.sys.Fs.resolve(".") ?? ""
@@ -107,8 +112,10 @@ priv fn mirror_refresh(name: str, wanted: str, token: str, seconds: u64, cached:
     env.push("LC_ALL=C")
     let url = repository_address(name)
     let last = ""
+    if is_present(path) && !mirror_safe(path, clean) && !mirror_preserve(path, root, projects, url, clean, env) {
+        fail kept("The mirror of $name needs attention; left as it is")
+    }
     if is_present(path) {
-        if !mirror_safe(path, clean) { fail kept("The mirror of $name needs attention; left as it is") }
         let head = work_git_for(path, clean, ["symbolic-ref", "HEAD"], 10)
         if head.ok { last = std.text.strip_prefix(head.out.trim(), "refs/heads/") ?? "" }
     }
@@ -180,8 +187,8 @@ priv fn mirror_for_base(w: TaskCheckout, grant: str) -> BaseMirror
     let separate = Local.users_acting() != 0
     let was = Local.act("")
     defer Local.act_back(was)
-    let m = if grant.is_empty() { mirror_refresh(w.name, w.default_branch, base_token(w.name)?, w.seconds, false)? }
-        else { mirror_refresh(w.name, "", grant, 15, true)? }
+    let m = if grant.is_empty() { mirror_refresh(w.name, w.default_branch, base_token(w.name)?, w.seconds, false, w.workspace)? }
+        else { mirror_refresh(w.name, "", grant, 15, true, w.workspace)? }
     if m.empty || !separate { return m }
     let nonce = random_name()
     let file = "${m.path}.$nonce.bundle"

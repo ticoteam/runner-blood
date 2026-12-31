@@ -36,6 +36,7 @@ suite() {
     shift
     check "$name" python3 -B "tests/$name.py" "$runner" "$@"
 }
+check lint blood lint
 check unit blood test
 suite full_transport_auth
 check private-registration sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
@@ -47,6 +48,7 @@ suite real_voice
 suite agy_plan
 suite real_antigravity
 suite real_managed_claude
+suite real_pool_prompts
 suite real_relay_hints
 suite real_model_exit
 suite real_browser_exit
@@ -56,6 +58,8 @@ git -C "${TICO_SRC:?missing Tico checkout}" show 975f3542995bfadd5a729e461fe0a55
 suite docker_real_updater "$RUNNER_TEMP/updater.py"
 suite full_providers_login
 suite full_e2e_real_mode
+suite full_real_scheduler handed_back gateway_limit command_words run_limit relay_restart
+check command-paths python3 -B ci/command_paths.py "${TICO_SRC:?missing Tico checkout}/runner-rs/src/hosts/hub_paths.rs" --check
 suite bot_folder
 suite repositories
 if ! command -v Xvfb || ! command -v x11vnc || ! command -v openbox; then

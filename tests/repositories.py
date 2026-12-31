@@ -400,6 +400,31 @@ def mirrors(world):
         assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
         return json.loads(result.stdout) if ok else None
 
+    # Losing an empty refs folder should preserve the whole mirror before
+    # rebuilding, but only after ruling out other users of its objects.
+    world.git("pack-refs", "--all", "--prune", cwd=mirror)
+    saved = (mirror / "packed-refs").read_text()
+    for directory in ("heads", "tags", ""):
+        place = mirror / "refs" / directory
+        if place.is_dir():
+            place.rmdir()
+    dependency = world.work / "other.git/objects/info/alternates"
+    dependency.parent.mkdir(parents=True)
+    dependency.write_text(str(mirror / "objects") + "\n")
+    world.note(name, attempted_at=0, fetched_at=0)
+    refused, _ = world.look()
+    assert refused[name]["state"] == "failed" and not (mirror / "refs").exists(), refused
+    dependency.unlink()
+    (mirror / "packed-refs").write_text(saved + "a" * 40 + " refs/heads/private\n")
+    refused, _ = world.look(fresh=True)
+    assert refused[name]["state"] == "failed" and not (mirror / "refs").exists(), refused
+    (mirror / "packed-refs").write_text(saved)
+    repaired, _ = world.look(fresh=True)
+    assert repaired[name]["state"] == "cloned", repaired
+    backup, = mirror.parent.glob("acme__site.git.broken-*")
+    assert (backup / "packed-refs").read_text() == saved
+    assert world.git("rev-parse", "HEAD", cwd=mirror) == world.git("rev-parse", "HEAD", cwd=source)
+
     # The default branch changed before the hub's listing caught up.
     world.git("switch", "-qc", "trunk", cwd=source)
     tip = world.push(source, "new-file", "trunk")

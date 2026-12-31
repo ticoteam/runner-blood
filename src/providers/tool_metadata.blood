@@ -50,26 +50,6 @@ priv fn runs(line: str) -> Vec<str> {
     shell_body(line).replace("&&", "\n").replace("||", "\n").replace("|", "\n").replace(";", "\n").split("\n")
 }
 
-priv fn program(line: str) -> str {
-    let first = ""
-    for part in runs(line) {
-        let words = command_tokens(part)
-        if words.is_empty() { continue }
-        let path = words[0].split("/")
-        let head = summary_text(path[path.len() - 1])
-        if head == "tico" || head == "hub" {
-            if words.len() > 2 {
-                let topic = summary_text(words[1])
-                let verb = summary_text(words[2])
-                if !topic.starts_with("-") && !verb.starts_with("-") { return "$head $topic $verb" }
-            }
-            return head
-        }
-        if first.is_empty() || first == "cd" || first == "source" || first == "export" || first == "." { first = head }
-    }
-    first
-}
-
 priv fn read_command(words: Vec<str>) -> bool {
     if words.is_empty() { return false }
     let cmd = words[0].clone()

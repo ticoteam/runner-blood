@@ -1,6 +1,6 @@
-# What the old Rust runner did and this one does not
+# Old Rust runner compatibility
 
-This compares the Rust runner of Tico v0.6.618 (`975f3542995b`, folder `runner-rs`) with this repository at `810cb9b`. It was made by reading both, module by module, with the server's code for what each answer is used for. Nothing was measured for it. The Rust runner that came later is left out on purpose.
+The original inventory compares the Rust runner of Tico v0.6.618 (`975f3542995b`, folder `runner-rs`) with this repository at `810cb9b`. It was made by reading both, module by module, with the server's code for what each answer is used for. Nothing was measured for it. The subsequent implementation notes track work on the combined branch. A test link identifies coverage to run. It does not imply the latest revision passed.
 
 "Common" means that an ordinary computer meets it in a normal week. Sizes are S (under a day), M (a few days) and L (more). A branch is named without its `mchusma/prod-next-` prefix.
 
@@ -82,7 +82,7 @@ These two are on `ai-commands`.
 | The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
 | Antigravity plans, Gemini keys and Agent Platform | [Registered ACP tests](../tests/real_antigravity.py) exercise method selection, a switch from legacy to unified sign-in, and a revision change. Keeping the thread ID alone loses the conversation on a new plan. The command needs access to its conversation folder and index, while each plan keeps its login private. |
-| Private Git mirrors | [Local Git tests](../tests/repositories.py) cover a renamed default branch, stale hub metadata, an offline task and refusal to use a damaged mirror. [Image checks](../tests/real_image.py) check ownership. The authenticated fetch belongs in the supervisor's state folder. A separate checkout owner receives only a Git bundle, so the runner's folder remains private. A damaged or unsupported mirror is kept for inspection. Automatic rebuilding after proving every ref is published still differs from Rust. |
+| Private Git mirrors | [Local Git tests](../tests/repositories.py) cover a renamed default branch, stale hub metadata, an offline task and refusal to use a damaged mirror. [Image checks](../tests/real_image.py) check ownership. The authenticated fetch belongs in the supervisor's state folder. A separate checkout owner receives only a Git bundle, so the runner's folder remains private. A missing, empty refs directory can be recovered for a single user after verifying every packed ref remotely, checking for other users of the objects, and preserving the entire old mirror. Other uncertain cases, including isolated ownership, stay in place for inspection. |
 | Burst workers | [Registered Burst checks](../tests/real_burst.py) use a private local Git remote. Preparation and launch each check the checkout. A successful push alone cannot establish handoff to Base. The commit must be on the remote default branch before completion. A restart can verify it but cannot push unreviewed commits. |
 | Voice sessions, resume and input hints | Implemented in real mode. [Registered call checks](../tests/real_voice.py) cover subscription requirements, long notes, interruptions and accounting. The shared loop already handled speech in fixtures. The real HTTP path capped a query-bearing input poll at 64 KiB, and settlement dropped the filtered token events. |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
@@ -93,26 +93,25 @@ These two are on `ai-commands`.
 | --- | --- | --- | --- | --- |
 | An image with this runner, for the updater beside it | The runner asks an updater, but no image of it is published | Docker computers | M | `follow.rs`; `docker_updater.blood` |
 
-## Rare
+## Integration checks still required
 
-| What is missing | Size |
-| --- | --- |
-| Another computer as the exit for models or the browser | L |
-| The computer's screen, and a virtual display for a turn | L |
-| Claude managed by an organisation | M |
-| Moving an older computer's secrets into the vault | M |
-| Certificates from the macOS keychain, and an embedded root list | M |
-| Ending a turn's search of the whole disk | S |
-| `flight summary`, `screen` commands, and a `doctor` that asks the providers | M |
-| The status that `scripts/tico-computer` reads from files | S |
-| `repos` in `runner.json`, a Claude session's name, the `Tico-Run` line in a bot's own commits | S |
-| Refusing a bot's folder inside Tico's own installation | S |
-| An update that failed for want of space is tried again as soon as there is room | S |
+The historical combined revision passed ten suites. Later edits are pending a fresh build. Run [focused regressions](../ci/parity.sh) and the [common hub cases](../ci/parity-hub.sh) on separate disposable VMs. The [hub driver](../tests/parity_hub.py) does not mark a particular Rust failure as a success. Confirm any fixture differences on both Rust versions.
 
-One difference is a choice. The Rust runner asked for relay hints each minute, which this one does not need.
+| User-visible behavior | Relevant source or test | What remains to verify |
+| --- | --- | --- |
+| A freshly enrolled computer can take its first assignment | [Work preference](../src/claim_setting.blood), [test build](../ci/claim-build.sh) | A normal development binary stays idle without explicit permission. Compare the separate work-enabled binary with Rust, including an explicit false. |
+| Remote browser and model connections | [Browser](../tests/real_browser_exit.py), [models](../tests/real_model_exit.py) | Loopback tests cover authorization, routing and refusal. Real upstream service compatibility remains unverified. |
+| Shared screens and per-turn virtual displays | [Settings](../tests/real_screen.py), [Xvfb](../tests/real_screen_host.py) | Validate the operating system, both session roles, cleanup and restart. |
+| Organization-managed Claude and session naming | [Policy](../src/providers/claude_policy.blood), [turns](../tests/real_managed_claude.py) | A real managed deployment has not been used. Check prompt jobs separately. |
+| Vault migration from pre-grant registrations | [Source planning](../src/commands/migration.blood), [imports](../src/accounts/real_imports.blood) | Admin-directed single imports and file protection are distinct from the old automatic migration. Full upgrade behavior remains open. |
+| Company proxies and certificate roots | [Trust selection](screen-exit-trust.md) | Validate the OS store on a Mac. There is no embedded fallback here. |
+| Disk pressure and updates | [Search policy](../src/disk_searches.blood), [transport](../tests/full_transport_auth.py), [updater](../tests/docker_real_updater.py) | Check two-sample decisions without running a real disk-wide search. Verify recovery and rollback against the pinned companion. |
+| Flight history, status files and provider login checks | [Recorder](../tests/flight_live.py), [registration](../tests/full_transport_auth.py) | Verify live writes, startup and concurrent doctor with per-bot users. |
+| Custom folders, checkout boundaries and run attribution | [Provider tests](../tests/full_providers_login.py), [Git tests](../tests/bot_folder.py) | Check registered paths, shared sources and aliases. Exercise existing and missing trailers with and without remote progress. |
+| Meeting importer changes | [Relay hints](../tests/real_relay_hints.py) | Verify updates during an existing read, reconnect and polling fallback. |
 
 ## What the comparison did not settle
 
 These old modules were read quickly, and no difference was found in them: `drive`, `continuity`, `capture`, `redact`, `run_diagnostics`, `reap`, `turn_sweep`, `wire`, `manifest`, `cli_contract`, `hosts/pi`, `hub_paths`, `events`, `client`, `lease`, `upload_pace`, `model_subscriptions`, `tool_relay`, and the start and outline of the browser. A difference there would show in the real hub suite only for what that suite does. Whether Claude gives its reset credits to this runner's user agent, `tico-runner`, was not proven either way.
 
-These settings of the Rust runner are ignored: `TICO_RUNNER_ENTRY`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD` and `TICO_GITHUB_BOT`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
+The review found handlers for `TICO_TURN_PATH`, `TICO_GITHUB_BOT`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS` and the watcher and per-user settings. Rust emits `TICO_UPDATE_RETRY` without a current reader. `TICO_UPDATER_CHECKOUT_PARSER` and `TICO_REPLAY_RECORD` are test controls. `TICO_GIT_OWNED_ROOTS` is for the Python checkout updater. Blood has its own binary updater. For `TICO_RUNNER_ENTRY`, verify the current `runner_support` value against the hub. Legacy Python entrypoints remain specific to the original deployment.

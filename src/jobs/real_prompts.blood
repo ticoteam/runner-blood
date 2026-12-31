@@ -29,7 +29,7 @@ priv struct RealPrompts {
 
 priv fn open_prompts(config: std.json.Value) -> RealPrompts needs { Local, std.sys.Fs } {
     let registration = string(field(config, "synthetic"), "registration")
-    if !registration.starts_with("/") || !flag(config, "claim_work") { return RealPrompts {} }
+    if !registration.starts_with("/") || !work_enabled(config) { return RealPrompts {} }
     // A drain that was killed leaves a home with a sign-in in it.
     let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
     let folder = absolute(".")
@@ -78,26 +78,42 @@ priv fn prompts_finish(mut p: RealPrompts) needs { Local } {
     p.running = false
 }
 
-// The plan is one of the three kinds that carry nothing which could renew it.
+// Sign-in shape is checked before any file is created or program is run.
+priv fn prompt_value(s: str) -> bool {
+    !s.is_empty() && !s.contains("\0") && !s.contains("\n") && !s.contains("\r")
+}
+
+priv fn prompt_absent(plan: std.json.Value, name: str) -> bool {
+    let part = field(plan, name)
+    part.is_null() || part == .Str("")
+}
+
 priv fn prompt_plan(plan: std.json.Value) -> bool {
     let billing = field(plan, "billing")
     if !(billing is .Null) && string(plan, "billing") != "subscription" { return false }
     let runtime = string(plan, "runtime")
     let kind = string(plan, "kind")
     if runtime == "claude" && kind == "claude_token" {
-        return string(plan, "env") == "CLAUDE_CODE_OAUTH_TOKEN" && string(plan, "file").is_empty()
+        return string(plan, "env") == "CLAUDE_CODE_OAUTH_TOKEN" && prompt_absent(plan, "file") &&
+            prompt_absent(plan, "home_env") && prompt_value(string(plan, "value"))
     }
-    if !string(plan, "env").is_empty() { return false }
+    if !prompt_absent(plan, "env") { return false }
     let held = json(string(plan, "value"))
     if runtime == "claude" && kind == "claude_login" {
         let login = field(held, "claudeAiOauth")
-        return string(plan, "file") == ".credentials.json" && !string(login, "accessToken").is_empty() && (field(login, "refreshToken") is .Null)
+        return string(plan, "file") == ".credentials.json" && string(plan, "home_env") == "CLAUDE_CONFIG_DIR" &&
+            prompt_value(string(login, "accessToken")) && (field(login, "refreshToken") is .Null)
+    }
+    if !prompt_absent(plan, "home_env") { return false }
+    if runtime == "antigravity" && kind == "antigravity_login" {
+        return string(plan, "file") == "antigravity-cli/antigravity-oauth-token" &&
+            prompt_value(string(field(held, "token"), "access_token"))
     }
     if runtime == "codex" && kind == "codex_login" {
         let tokens = field(held, "tokens")
         return string(plan, "file") == "auth.json" && string(held, "auth_mode") == "chatgptAuthTokens" &&
             (field(held, "OPENAI_API_KEY") is .Null) && (field(tokens, "refresh_token") is .Null) &&
-            !string(tokens, "access_token").is_empty() && !string(tokens, "account_id").is_empty()
+            prompt_value(string(tokens, "access_token")) && prompt_value(string(tokens, "account_id"))
     }
     false
 }
@@ -154,6 +170,8 @@ priv struct PromptTalk {
     run: RealRun = RealRun {}
     lines: Vec<str> = []
     next: u64 = 0
+    acp: bool = false
+    skipped: u64 = 0
     total: u64 = 0
     count: u64 = 0
     thread: str = ""
@@ -174,7 +192,14 @@ priv fn prompt_hear(mut k: Keep, mut t: PromptTalk) -> Option<std.json.Value> ne
             if line.trim().is_empty() { continue }
             t.count += 1
             if line.len() > PROMPT_OUTPUT || t.total > PROMPT_TALK || t.count > 4096 { return .None }
-            let message = json(line)
+            let message = std.json.Value.parse(line) catch {
+                _ => {
+                    if !t.acp || line.starts_with("Open the following link to authenticate the ACP server: ") { return .None }
+                    t.skipped += 1
+                    if t.skipped > 100 { return .None }
+                    continue
+                },
+            }
             return if message.is_object() { .Some(message) } else { .None }
         }
         let step = real_run_step(mut t.run, keep_now())
@@ -340,9 +365,11 @@ priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str nee
     let system_text = string(job, "system")
     let source = string(job, "source")
     if !prompt_plan(plan) || !rewrite_model(runtime, model) || !rewrite_content(system_text, 65536) ||
-        !rewrite_content(source, 262144) || (json(source) is .Null) { return "" }
+        !rewrite_content(source, 262144) { return "" }
+    let _ = std.json.Value.parse(source) catch { _ => return "" }
     let folder = "${k.home}/$PROMPT_FOLDER/one"
-    if !job_dir(PROMPT_FOLDER) || !job_dir(folder) { return "" }
+    if !job_dir(PROMPT_FOLDER) { return "" }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return "" }
     for name in ["home", "work", "config", "tmp", "xdg-config", "xdg-cache"] { if !job_dir("$folder/$name") { return "" } }
     let vars = prompt_vars(folder)
     let order = command_order(vars.lookup("PATH") ?? "/usr/bin:/bin", managed, cloud_machine())
@@ -356,19 +383,25 @@ priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str nee
         let switches = prompt_switches()
         for name in switches.keys_view() { vars.insert(name.clone(), switches.lookup(name) ?? "") }
         entry.files.push(SkillFile { path: ".claude.json", content: "{\"hasCompletedOnboarding\":true}" })
+    } else if runtime == "antigravity" {
+        if !job_dir("$folder/config/antigravity-cli") { return "" }
+        agy_environment(mut vars, "$folder/config", true)
+        entry.files.push(SkillFile { path: "antigravity-cli/settings.json", content: PROMPT_ACP_POLICY.clone() })
     } else {
         // Only a sign-in over the protocol, which leaves nothing on the disk.
         if entry.login.is_empty() || !entry.files.is_empty() { return "" }
         vars.insert("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "tico-keeper")
     }
     for file in entry.files {
-        std.sys.write_text("$folder/config/${file.path}", file.content) catch { std.sys.IoError { .. } => return "" }
+        if Local.write_new("$folder/config/${file.path}", file.content) != 1 { return "" }
     }
     let answer = ""
     if runtime == "claude" {
         std.sys.write_text("$folder/system", system_text) catch { std.sys.IoError { .. } => return "" }
         std.sys.write_text("$folder/source", source) catch { std.sys.IoError { .. } => return "" }
         answer = prompt_claude(mut k, folder, program, model, vars)
+    } else if runtime == "antigravity" {
+        answer = prompt_acp(mut k, folder, program, model, vars, system_text, source)
     } else {
         answer = prompt_codex(mut k, folder, program, model, vars, entry.login, system_text, source)
     }
@@ -382,7 +415,7 @@ priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs } {
         keep_hear(mut k)
         if k.quit || k.stopped || (i > 0 && keep_now() >= began + PROMPTS_BUDGET) { return }
         let found = exchange(k.port, "POST", "$route/claim", "{}", "", 2000000)
-        if i == 0 && (found.status == 404 || found.status == 405) {
+        if route == "runner-pool-prompts" && (found.status == 404 || found.status == 405) {
             // A hub from before the prompts had a name of their own.
             route = "runner-inbox-rewrites"
             found = exchange(k.port, "POST", "$route/claim", "{}", "", 2000000)
@@ -430,8 +463,8 @@ test "a prompt takes a plan that cannot renew itself and nothing else" {
     assert prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"CLAUDE_CODE_OAUTH_TOKEN","value":"t"}"#))
     assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"ANTHROPIC_API_KEY","value":"t"}"#))
     assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"CLAUDE_CODE_OAUTH_TOKEN","value":"t","billing":"api"}"#))
-    assert prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\"}}"}"#))
-    assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\"}}"}"#))
+    assert prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","home_env":"CLAUDE_CONFIG_DIR","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\"}}"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","home_env":"CLAUDE_CONFIG_DIR","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\"}}"}"#))
     assert prompt_plan(json(r#"{"runtime":"codex","kind":"codex_login","file":"auth.json","value":"{\"auth_mode\":\"chatgptAuthTokens\",\"tokens\":{\"access_token\":\"a\",\"account_id\":\"b\"}}"}"#))
     assert !prompt_plan(json(r#"{"runtime":"codex","kind":"codex_login","file":"auth.json","value":"{\"OPENAI_API_KEY\":\"k\"}"}"#))
     assert !prompt_plan(json(r#"{"runtime":"antigravity","kind":"antigravity_login","value":"{}"}"#))

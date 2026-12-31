@@ -20,6 +20,9 @@ SECRET = "fixture-router-key-0123456789-and-its-end"
 # No cut leaves a part that is short enough to be shown on purpose.
 PIECES = [SECRET[:12], SECRET[12:27], SECRET[27:]]
 VERSIONS = {"claude": "2.1.200 (Claude Code)", "codex": "codex-cli 0.154.0", "pi": "0.80.1", "agy": "1.5.22"}
+# What a turn runs, and all that its tool events may say about it.
+COMMANDS = {"tico find payroll-dispute quickly": "tico find", "tico task close 7f3a --reason payroll-dispute": "tico task close",
+            "NOTE='payroll-dispute today' npm test": "npm", "cd 'a; payroll-dispute' && [[ a || payroll-dispute ]]": ""}
 THIRD_LOGIN = "third-access-token-of-the-plan"
 THREAD = "00000000-0000-4000-8000-000000000001"
 
@@ -180,6 +183,11 @@ def claude():
                 dict(type="tool_use", id="look", name="Read", input=dict(file_path="picture.png"))]))
             send(type="user", message=dict(role="user", content=[
                 dict(type="tool_result", tool_use_id="look", content=[picture])]))
+        for n, command in enumerate(COMMANDS if case == "commands" else []):
+            send(type="assistant", message=dict(id=f"c{n}", model="claude-opus-5-6", content=[
+                dict(type="tool_use", id=f"run-{n}", name="Bash", input=dict(command=command))]))
+            send(type="user", message=dict(role="user", content=[
+                dict(type="tool_result", tool_use_id=f"run-{n}", content="ok")]))
         for piece in ["before ", *PIECES, " after"] if case == "split" else []:
             send(type="stream_event", event=dict(type="content_block_delta", index=0,
                                                  delta=dict(type="text_delta", text=piece)))
@@ -342,6 +350,8 @@ class Hub(base.Hub):
         self.threads = defaultdict(list)   # the provider threads the hub was told, in order
         self.withheld = set()              # attempts whose credentials are refused for good
         self.unready = set()               # attempts whose credentials cannot be read yet
+        self.grant_reads = defaultdict(int)
+        self.grant_delay = {}              # how many reads fail before the grant arrives
         self.models = []                   # who each call to the model gateway said it was
         self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
         self.padding = {}                  # how much longer the hub's answer to one is
@@ -390,10 +400,13 @@ class Hub(base.Hub):
         if path.endswith("/refreshed"):
             super().answer(path, body, token, key)
             return 200, dict(stored=True, revision=body["revision"] + 1)
-        if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
-            return 503, {}
-        if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.withheld:
-            return 403, dict(error="forbidden", detail="Not for this turn")
+        if path == "credential-runtime":
+            name = token.removesuffix("-attempt-token")
+            self.grant_reads[name] += 1
+            if name in self.unready or self.grant_reads[name] <= self.grant_delay.get(name, 0):
+                return 503, {}
+            if name in self.withheld:
+                return 403, dict(error="forbidden", detail="Not for this turn")
         if path == "github/token":
             # No GitHub App, so Git reaches a remote with the computer's own access.
             return 200, dict(configured=False)
@@ -618,6 +631,40 @@ def run_limit():
         assert said(hub, "abort"), "the provider was not asked to stop"
 
 
+def lend_gateway(hub, row):
+    hub.grants[row["token"]]["credentials"] = [
+        dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value="fixture-model-key"),
+        dict(id=2, name="Address", env="TICOAI_GATEWAY_URL", value=f"http://127.0.0.1:{hub.server_port}/v1")]
+
+
+def gateway_limit():
+    """A run that may last two days hears that the gateway's key ends it sooner. No other run does."""
+    with fixture() as hub:
+        (hub.root / "finish").touch()
+        hub.turns = [attempt(hub, "lent", "pi", "gateway", dict(max_run_minutes=2880)),
+                     attempt(hub, "usual", "pi", "gateway"),
+                     attempt(hub, "own", "pi", "hello", dict(max_run_minutes=2880))]
+        for row in hub.turns[:2]:
+            lend_gateway(hub, row)
+        base.runs(hub, lambda: len(hub.completions) == 3, 60)
+        assert {row["outcome"] for row in hub.completions.values()} == {"completed"}, hub.completions
+        told = {name: json.dumps(hub.events[name]).count("limits this attempt to just under 24 hours")
+                for name in hub.completions}
+        assert told == dict(lent=1, usual=0, own=0), told
+
+
+def command_words():
+    """A tool event names a command and never what the command was given."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "runs", "claude-code", "commands")]
+        base.runs(hub, lambda: hub.completions, 60)
+        assert hub.completions["runs"]["outcome"] == "completed", hub.completions
+        rows = [dict(row, **(row.get("payload") or {})) for row in hub.events["runs"]]
+        shown = [row["summary"] for row in rows if row.get("tool") == "Bash" and row.get("status") == "started"]
+        assert shown == list(COMMANDS.values()), shown
+        assert "payroll" not in json.dumps(hub.events["runs"]), hub.events["runs"]
+
+
 def handed_back():
     """What stops a turn before its start gives it back. A missing command reaches its fallback."""
     fallback = dict(harness="claude-code", runtime="claude", model="claude-opus-5-6")
@@ -625,15 +672,27 @@ def handed_back():
         (hub.root / "bin/codex").unlink()
         hub.unready.add("unread")
         hub.withheld.add("withheld")
-        hub.turns = [attempt(hub, "unread", "pi", "hello"),
+        hub.grant_delay["recovered"] = 2
+        # A malformed synthetic claim cannot even open the credential read.
+        missing = attempt(hub, "no-grant", "pi", "hello")
+        hub.grants.pop(missing.pop("token"))
+        hub.turns = [attempt(hub, "unread", "pi", "hello"), missing,
                      attempt(hub, "withheld", "pi", "hello"),
+                     attempt(hub, "recovered", "pi", "hello"),
                      attempt(hub, "covered", "codex", "hello", dict(model="gpt-test", fallback=fallback)),
                      attempt(hub, "missing", "codex", "hello", dict(model="gpt-test"))]
         for row in hub.turns:
             row["start_reservation_seconds"] = 30
         # A bot runs one turn at a time, and the first asks for its grants for a minute.
-        base.runs(hub, lambda: len(hub.completions) == 4, 120)
+        base.runs(hub, lambda: len(hub.completions) == 6, 120)
         assert not hub.refused, hub.refused
+        assert hub.completions["no-grant"]["outcome"] == "interrupted" and "no-grant" not in hub.started, hub.completions
+        assert "credential is unavailable" in json.dumps(hub.events["no-grant"]), hub.events["no-grant"]
+        assert "" not in hub.grant_reads and base.RUNNER_TOKEN not in hub.grant_reads, hub.grant_reads
+        assert hub.grant_reads["withheld"] == 1 and 2 <= hub.grant_reads["unread"] <= 61, hub.grant_reads
+        assert hub.grant_reads["recovered"] == 3 and hub.started.count("recovered") == 1, hub.started
+        assert hub.completions["recovered"]["outcome"] == "completed", hub.completions
+        assert all(len(hub.settled[name]) == 1 for name in ("unread", "withheld", "recovered", "no-grant")), hub.settled
         assert hub.completions["unread"]["outcome"] == "interrupted" and "unread" not in hub.started, hub.completions
         assert "HTTP 503" in json.dumps(hub.events["unread"]), hub.events
         assert hub.completions["withheld"]["outcome"] == "interrupted" and "withheld" not in hub.started, hub.completions
@@ -717,9 +776,7 @@ def relay_restart():
 
     with fixture() as hub:
         row = attempt(hub, "calls", "pi", "gateway")
-        hub.grants[row["token"]]["credentials"] = [
-            dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value="fixture-model-key"),
-            dict(id=2, name="Address", env="TICOAI_GATEWAY_URL", value=f"http://127.0.0.1:{hub.server_port}/v1")]
+        lend_gateway(hub, row)
         hub.turns = [row]
         with runner(hub) as process:
             until(hub, lambda: said(hub, "model"), process=process)
@@ -893,7 +950,7 @@ def line_break():
 
 
 CASES = dict(pieces=pieces, silence=silence, stop_hint=stop_hint, long_answer=long_answer, long_line=long_line,
-             run_limit=run_limit, handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
+             run_limit=run_limit, gateway_limit=gateway_limit, command_words=command_words, handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
              stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
              killed_turns=killed_turns, killed_commit=killed_commit, unseen_commit=unseen_commit, named_thread=named_thread, line_break=line_break)
 

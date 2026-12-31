@@ -1,0 +1,59 @@
+namespace runner.providers;
+
+test "a Tico command shows its path and never what follows it" {
+    assert program("tico find payroll dispute") == "tico find"
+    assert program("tico history review") == "tico history"
+    assert program("tico task close 7f3a") == "tico task close"
+    assert program("tico task note private-token close") == "tico task"
+    assert program("tico message send finance \"private question\"") == "tico message send"
+    assert program("tico bot status history") == "tico bot status history"
+    assert program("tico health") == "tico health" && program("tico") == "tico"
+    assert program("/usr/local/bin/hub nosuch command") == "hub"
+    assert program("tico task 'close,create' x") == "tico task"
+    assert program("tico --token private-token task list") == "tico"
+    assert program("env HUB_TOKEN=private-token tico task list") == "tico task list"
+    assert program("cd /repo && tico task close --id 42 --reason 'private-token'") == "tico task close"
+    assert program("/bin/zsh -lc 'cd /w && tico needs-you show'") == "tico needs-you show"
+}
+
+test "a command is named by its program or not at all" {
+    assert program("cd web && npm test") == "npm" && program("cd /tmp") == "cd"
+    assert program("FOO=\"my secret\" npm test") == "npm"
+    assert program("cargo test 2>&1 | tail") == "cargo"
+    assert program("cd /repo # note; private-token\nnpm test") == "npm"
+    assert program("echo '# x'; tico task list") == "tico task list"
+    assert program("bash -oc /tmp/private.sh") == "bash"
+    assert program("cat <<'EOF'\ntico approval approve\nEOF") == "cat"
+    assert program("") == "" && program("café x") == ""
+}
+
+test "no line shows its private words whatever it quotes, redirects or tests" {
+    let lines: Vec<str> = [
+        r#"export X="$(printf '%s' "a; private-token")""#,
+        r#"cd "a; private-token""#,
+        r#"TOKEN=$(echo private-token) curl x"#,
+        r#"TOKEN=${T:-a private-token} curl x"#,
+        "TOKEN=`echo private-token` curl x",
+        "cd /repo <<'EOF'\nprivate-token\nEOF\nnpm test",
+        "cd /repo && >/tmp/private-123.json printf ok",
+        "cd /tmp && >|private-token printf ok",
+        "cd /tmp && [[ a == a || private-token == other ]]",
+        "(( 1 || private_token ))",
+        "2> >(printf private-token) true",
+        "tico search private-token more",
+    ]
+    for line in lines { assert !program(line).contains("private") }
+}
+
+test "a command's summary reaches the event without its arguments" {
+    for harness in ["claude-code", "codex"] {
+        let s = Session { harness: harness.clone(), active: true }
+        let line = if harness == "codex" {
+            r#"{"method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","status":"inProgress","command":"/bin/bash -lc 'tico find payroll dispute'"}}}"#
+        } else {
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"tico find payroll dispute"}}]}}"#
+        }
+        let events = std.text.join(receive(mut s, line).events, "\n")
+        assert events.contains(r#""summary":"tico find""#) && !events.contains("payroll")
+    }
+}

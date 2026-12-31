@@ -719,7 +719,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer real_run_stop(mut releases.run)
     if live { bridge.drain.limit_ms = std.num.min<u64>(number(config, "drain_timeout_seconds", 0), 86400) * 1000 }
     // A real registration takes work only once its operator allows it.
-    let claims_open = !live || flag(config, "claim_work")
+    let claims_open = !live || work_enabled(config)
     if live && claims_open { company_open(mut harnesses.company, checkup.base.registration) }
     let outage = Outage {}
     let room = true
@@ -1089,7 +1089,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     }
                     if prepared_burst(field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     if newly_ready(mut claims_clock, field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, false) }
-                    jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
+                    // Only a posted heartbeat accepts the offer. An expired
+                    // refusal during a request cannot change what was sent.
+                    if !quiet { jobs.relay_accepted = offers(negotiation, "relay_hints_v1", round.began) }
                     voice_release = if offers(negotiation, "voice_inputs_v1", at) { .Some(feed.release.clone()) } else { .None }
                     reporting.enabled = flag(reply.body, "performance")
                     window_capabilities(mut windows, reply.body)

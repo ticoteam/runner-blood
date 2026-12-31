@@ -27,6 +27,7 @@ def main():
     def run(batch, binary, other=None, direction=""):
         with tempfile.TemporaryDirectory(prefix="parity-", dir=os.environ["RUNNER_TEMP"]) as tmp:
             company = hub.Company(Path(tmp), binary, other, False)
+            company.native_enrollment = True
             company.rust_layout = role != "blood" if not direction else binary == old or role == "rust"
             try:
                 for case in batch:

@@ -24,6 +24,39 @@ priv fn run_limit(cfg: std.json.Value) -> RunLimit {
     RunLimit { ms: (minutes * 60000.0).to_u64(), name: "Timeout: max_run_minutes ($shown minutes)" }
 }
 
+priv const GATEWAY_LIMIT: str = "Timeout: Gateway credential lifetime (24 hours)"
+priv const GATEWAY_NOTE: str = "Tico Gateway limits this attempt to just under 24 hours from when it received its key, including any fallback, so the key remains valid after rotation."
+
+// Whether the gateway's key ends this run before its own limit does. Under the
+// usual day that is the same limit, and the run keeps its usual words.
+priv fn key_ends_first(limit: RunLimit, loan: RelayLoan, start: u64) -> bool {
+    loan.stage == "open" && loan.ends > 0 && loan.ends < start + limit.ms && limit.ms > (RUN_MINUTES * 60000.0).to_u64()
+}
+
+// A run on the gateway's key ends while the key still works.
+priv fn run_end(limit: RunLimit, loan: RelayLoan, start: u64) -> u64 {
+    let end = start + limit.ms
+    if loan.stage == "open" && loan.ends > 0 { std.num.min<u64>(end, loan.ends) } else { end }
+}
+
+test "a run on the gateway's key ends before the key and says so only past a day" {
+    let lent = RelayLoan { stage: "open", ends: 1000 + RELAY_RUN }
+    let long = run_limit(json(r#"{"max_run_minutes":2880}"#))
+    let day = run_limit(json("{}"))
+    let hour = run_limit(json(r#"{"max_run_minutes":60}"#))
+    assert RELAY_RUN + 90000 == RELAY_DAY
+    // The run began five seconds after the key came, and that changes nothing.
+    assert run_end(long, lent, 6000) == 86311000 && key_ends_first(long, lent, 6000)
+    assert run_end(day, lent, 6000) == 86311000 && !key_ends_first(day, lent, 6000)
+    assert run_end(hour, lent, 6000) == 3606000 && !key_ends_first(hour, lent, 6000)
+    // Late in the day a short limit still counts from the start of the run.
+    assert run_end(hour, lent, 86000000) == 86311000 && !key_ends_first(hour, lent, 86000000)
+    for stage in ["", "asked", "refused"] {
+        let none = RelayLoan { stage: stage.clone(), ends: 1000 + RELAY_RUN }
+        assert run_end(long, none, 6000) == 172806000 && !key_ends_first(long, none, 6000)
+    }
+}
+
 test "a run limit keeps the words the hub looks for and falls back to a day" {
     let short = run_limit(json(r#"{"max_run_minutes":0.05}"#))
     assert short.ms == 3000 && short.name == "Timeout: max_run_minutes (0.05 minutes)"
@@ -48,7 +81,7 @@ priv fn enforce_limit(db: runner.storage.Db, mut t: Turn, now: u64)
     t.resume_at = 0
     abandon(mut t.polling)
     let limit = run_limit(field(t.attempt, "config"))
-    let reason = std.json.encode(limit.name)
+    let reason = std.json.encode(if t.key_limit { GATEWAY_LIMIT.clone() } else { limit.name.clone() })
     record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], now_us())?
     if t.hop.is_some() || t.awaiting_host || t.child.is_none() {
         real_run_stop(mut t.real.run)

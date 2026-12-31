@@ -1,0 +1,296 @@
+namespace runner.providers;
+
+// What a tool event says about a shell command: `tico` and the path of the
+// Tico command, else the name of the program. It is read from the text as it
+// was written. Where that does not plainly start with a program, nothing is
+// shown, because any other word may be private.
+
+priv fn shell_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn program_byte(c: u8) -> bool { name_byte(c) || c == '.' || c == '+' || c == '-' || c == '/' }
+
+priv fn after_space(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && shell_space(text.byte(at)) { at += 1 }
+    at
+}
+
+// The end of `NAME=value` where the value is plain or plainly quoted, so that
+// nothing in it can run. Otherwise the place it was asked about.
+priv fn after_assignment(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && name_byte(text.byte(at)) { at += 1 }
+    if at == start || at == text.len() || text.byte(at) != '=' || (text.byte(start) >= '0' && text.byte(start) <= '9') { return start }
+    at += 1
+    while at < text.len() && !shell_space(text.byte(at)) {
+        let c = text.byte(at)
+        if c == '\'' || c == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != c {
+                let held = text.byte(at)
+                if c == '"' && (held == '\\' || held == '$' || held == '`') { return start }
+                at += 1
+            }
+            if at == text.len() { return start }
+        } else if !program_byte(c) && c != ':' && c != '@' && c != '%' && c != ',' {
+            return start
+        }
+        at += 1
+    }
+    at
+}
+
+// Past the assignments that a command may start with.
+priv fn after_assignments(text: str, start: u64) -> u64 {
+    let at = after_space(text, start)
+    loop {
+        let end = after_assignment(text, at)
+        let next = after_space(text, end)
+        // An assignment that ends the text starts nothing.
+        if end == at || next == end { break }
+        at = next
+    }
+    at
+}
+
+// `env NAME=value program` reads as the program. A flag other than -i and -0
+// may take a word of its own, so then `env` stays the program.
+priv fn without_env(run: str) -> str {
+    let first = after_space(run, 0)
+    if !run[first..run.len()].starts_with("env") { return run.clone() }
+    let at = first + 3
+    if after_space(run, at) == at { return run.clone() }
+    at = after_space(run, at)
+    loop {
+        let end = after_assignment(run, at)
+        let rest = run[at..run.len()].clone()
+        if rest.starts_with("-i") || rest.starts_with("-0") { end = at + 2 }
+        let next = after_space(run, end)
+        if end == at || next == end { break }
+        at = next
+    }
+    let rest = run[at..run.len()].clone()
+    if rest.trim().is_empty() || rest.starts_with("-") { return run.clone() }
+    rest
+}
+
+priv struct Started {
+    // Without its folder, and empty where the text starts with anything else.
+    name: str = ""
+    end: u64 = 0
+}
+
+priv fn started_program(text: str) -> Started {
+    let start = after_assignments(text, 0)
+    let end = start
+    let first = start
+    while end < text.len() && program_byte(text.byte(end)) {
+        if text.byte(end) == '/' { first = end + 1 }
+        end += 1
+    }
+    if first == end || end - first > 40 { return Started {} }
+    if end < text.len() {
+        let c = text.byte(end)
+        if !shell_space(c) && c != '\n' && c != ';' && c != '|' && c != '&' { return Started {} }
+    }
+    Started { name: text[first..end].clone(), end }
+}
+
+// A line cut at `&&`, `||`, `|`, `;` and newlines. One inside quotes, `$(...)`
+// or backticks cuts nothing, and a comment is in no part.
+priv fn command_parts(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let quote: u8 = 0
+    let depth: u64 = 0
+    let ticked = false
+    while at < line.len() {
+        let c = line.byte(at)
+        let before: u8 = if at == 0 { ' ' } else { line.byte(at - 1) }
+        if quote == '\'' {
+            if c == quote { quote = 0 }
+        } else if c == '\\' {
+            at += 1
+        } else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if c == '(' && before == '$' {
+            depth += 1
+        } else if c == ')' && depth > 0 {
+            depth -= 1
+        } else if c == '`' {
+            ticked = !ticked
+        } else if c == '#' && (shell_space(before) || before == '\n' || before == '\r' || before == ';' || before == '|' ||
+            before == '&' || before == '(' || before == ')') {
+            let end = line.find_from("\n", at) ?? line.len()
+            if depth == 0 && !ticked {
+                parts.push(line[start..at].clone())
+                start = end
+            }
+            // The newline itself is read next.
+            at = end
+            continue
+        } else if depth == 0 && !ticked {
+            let double = (c == '&' || c == '|') && at + 1 < line.len() && line.byte(at + 1) == c
+            if double || c == '|' || c == ';' || c == '\n' {
+                parts.push(line[start..at].clone())
+                if double { at += 1 }
+                start = at + 1
+            }
+        }
+        at += 1
+    }
+    parts.push(line[start..line.len()].clone())
+    parts
+}
+
+// The words as a shell hands them over, or nothing when a quote stays open.
+priv fn command_words(text: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if quote == '\'' {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+            continue
+        }
+        if c == '\\' {
+            if at == text.len() { return .None }
+            let next = text.byte(at)
+            at += 1
+            if next == '\n' { continue }
+            // Inside double quotes it stays before anything it cannot escape.
+            if quote == '"' && next != '$' && next != '`' && next != '"' && next != '\\' { word.push_byte(c) }
+            word.push_byte(next)
+            open = true
+            continue
+        }
+        if quote == '"' {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+            continue
+        }
+        if c == '\'' || c == '"' {
+            quote = c
+            open = true
+        } else if shell_space(c) || c == '\n' {
+            if open { words.push(word.to_str() catch { std.Malformed { .. } => return .None }) }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+    }
+    if quote != 0 { return .None }
+    if open { words.push(word.to_str() catch { std.Malformed { .. } => return .None }) }
+    .Some(words)
+}
+
+// A dollar sign or a backtick that the outer shell would replace. Then the
+// inner script is not the text that is written here.
+priv fn outer_expands(line: str) -> bool {
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if quote == '\'' {
+            if c == quote { quote = 0 }
+        } else if c == '\\' {
+            at += 1
+        } else if c == '$' || c == '`' {
+            return true
+        } else if c == '"' {
+            quote = if quote == 0 { c } else { 0 }
+        } else if c == '\'' && quote == 0 {
+            quote = c
+        }
+        at += 1
+    }
+    false
+}
+
+// Codex runs every command as `/bin/bash -lc '...'`. The script says more.
+priv fn wrapped_script(line: str) -> Option<str> {
+    let .Some(words) = command_words(line) else { return .None }
+    if words.len() != 3 || outer_expands(line) { return .None }
+    let shell = started_program(line)
+    let kinds: Vec<str> = ["sh", "bash", "zsh", "dash"]
+    let flags: Vec<str> = ["-c", "-lc", "-ic", "-ec", "-xc", "-lic", "-ilc"]
+    if !kinds.contains(shell.name) || !flags.contains(words[1]) { return .None }
+    // Both stand there unquoted, so nothing between them redirects or cuts.
+    let first = after_space(line, 0)
+    let flag = after_space(line, shell.end)
+    if !line[first..line.len()].starts_with(words[0]) || first + words[0].len() != shell.end || flag == shell.end { return .None }
+    let rest = line[flag..line.len()].clone()
+    if !rest.starts_with(words[1]) || rest.len() == words[1].len() || !shell_space(rest.byte(words[1].len())) { return .None }
+    .Some(words[2].clone())
+}
+
+// `cd web`, `source x`, `export A=b` and the like only prepare the next part.
+priv fn prepares(part: str) -> bool {
+    let .Some(words) = command_words(part) else { return false }
+    if words.is_empty() { return true }
+    let first = words[0].clone()
+    let assigned: u64 = 0
+    let plain = true
+    for i in 0..words.len() {
+        let text = words[i].clone()
+        let end: u64 = 0
+        while end < text.len() && name_byte(text.byte(end)) { end += 1 }
+        let sets = end > 0 && end < text.len() && text.byte(end) == '='
+        if sets { assigned += 1 }
+        if i > 0 && any_word(text, ["<", ">", "|", "&", ";"]) { plain = false }
+        if i > 0 && first == "env" && !sets && text != "-i" && text != "-0" { return false }
+    }
+    match first {
+        "cd" | "source" | "." => words.len() <= 2 && plain,
+        "export" => words.len() > 1 && assigned == words.len() - 1,
+        "env" => true,
+        _ => assigned == words.len(),
+    }
+}
+
+// Tico's command as far as its words are ones Tico has. It ends at the first
+// other word, so an argument, a recipient or a note is never shown.
+priv fn tico_command(name: str, rest: str) -> str {
+    let .Some(words) = command_words(rest) else { return name.clone() }
+    if words.is_empty() { return name.clone() }
+    let .Some(paths) = command_paths(words[0]) else { return name.clone() }
+    let shown = "$name ${words[0]}"
+    let path = ""
+    for i in 1..std.num.min<u64>(words.len(), 3) {
+        // A comma would reach over the end of one path into the next.
+        if words[i].is_empty() || words[i].contains(",") { break }
+        let longer = if path.is_empty() { words[i].clone() } else { "$path ${words[i]}" }
+        if !paths.contains(",$longer,") { break }
+        path = longer
+    }
+    if path.is_empty() { shown } else { "$shown $path" }
+}
+
+priv fn program(command: str) -> str {
+    if wrapped_script(command) is .Some(script) { return program(script) }
+    // The body of a here-document is text and never names a step.
+    let line = if command.contains("<<") { command[0..command.find("\n") ?? command.len()].clone() } else { command.clone() }
+    let work: Vec<str> = []
+    for part in command_parts(line) {
+        if part.trim().is_empty() { continue }
+        let run = without_env(part)
+        let found = started_program(run)
+        if found.name == "tico" || found.name == "hub" { return tico_command(found.name, run[found.end..run.len()].clone()) }
+        // A line that only prepares is named by its last part.
+        if work.is_empty() || prepares(work[0]) { work = [part.clone()] }
+    }
+    if work.is_empty() { return "" }
+    started_program(without_env(work[0])).name
+}

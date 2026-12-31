@@ -44,7 +44,7 @@ if [[ -n "$revision" ]]; then
     runner="$RUNNER_TEMP/$revision/runner"
 else
     runner="$RUNNER_TEMP/blood-runner"
-    blood build --release runner.main -o "$runner"
+    bash ci/claim-build.sh
 fi
 other=()
 if [[ "$2" == 5 ]]; then

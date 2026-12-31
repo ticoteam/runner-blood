@@ -314,15 +314,30 @@ priv fn truthy(value: std.json.Value) -> bool {
     (value.as_bool() ?? false) || (value.as_u64() ?? 0) != 0 || value.len() > 0
 }
 
+// Failure to open either transport is a lost read, just like a connection
+// that closed without an answer. No provider has run on an initial read.
+// An activation belongs to a fallback whose primary may already have acted.
+priv fn grant_unopened(mut real: RealTurn, stage: str, now: u64) {
+    if stage == "credentials" {
+        if !real.token.is_empty() && real_again(mut real, Fetched {}, "open", now) { return }
+        real.unread = true
+    }
+    real_fail(mut real, "The attempt's provider credential is unavailable", false)
+}
+
 priv fn real_ask(mut real: RealTurn, path: str, stage: str, now: u64) needs { Local, std.sys.Fs } {
+    if real.token.is_empty() {
+        grant_unopened(mut real, stage, now)
+        return
+    }
     if live_mode() && grant_open(mut real.run, path, real.token) {
         real.stage = stage.clone()
         return
     }
     let request = RealFetch { url: "${real.url}/api/v2/$path", token: real.token.clone(),
         ca: host_env("TICO_CA_BUNDLE"), total_s: 15 }
-    if real.token.is_empty() || !fetch_open(mut real.run, request, real.root, now) {
-        real_fail(mut real, "The attempt's provider credential is unavailable", false)
+    if !fetch_open(mut real.run, request, real.root, now) {
+        grant_unopened(mut real, stage, now)
         return
     }
     real.stage = stage.clone()

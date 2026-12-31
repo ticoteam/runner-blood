@@ -1,0 +1,28 @@
+namespace runner.storage
+
+// A prompt has a fresh private directory. Check the one ACP conversation's
+// latest step before and after sending the prompt, never earlier answers.
+// -1 means no steps yet, -2 an unreadable log. Step 17 is a provider error.
+priv fn prompt_log(path: str, before: i64) -> i64 needs { SQLite } fails { Error } {
+    let .Some(conn) = SQLite.connect(path, 1) else { return -2 }
+    defer SQLite.disconnect(conn)
+    SQLite.timeout(conn, 100)
+    let _ = run(conn, "PRAGMA trusted_schema=OFF", [])?
+    let valid = run(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps'", [])?
+    if valid.len() != 1 { return -1 }
+    if before < -1 {
+        let result = run(conn, "SELECT coalesce(max(idx),-1) FROM steps", [])?
+        if result.len() == 1 { return number(result[0][0])? }
+        return -2
+    }
+    let result = run(conn, "SELECT step_type FROM steps WHERE idx>CAST(?1 AS INTEGER) ORDER BY idx DESC LIMIT 1", ["$before"])?
+    if result.len() != 1 { return -1 }
+    number(result[0][0])?
+}
+
+pub fn prompt_step(path: str, before: i64) -> i64 needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return -1 }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return -2 }
+    if info.kind != .File || info.nlink != 1 || (std.sys.Fs.resolve(path) ?? "") != path { return -2 }
+    provide { SQLite } { prompt_log(path, before) ?? -2 }
+}

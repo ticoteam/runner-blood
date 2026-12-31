@@ -128,6 +128,8 @@ priv struct Turn {
     admitted: bool = false
     // When this run has used its time, and whether it was told so.
     run_until: u64 = 0
+    // Whether the gateway's key sets that time and not the bot's own limit.
+    key_limit: bool = false
     over: bool = false
     awaiting_host: bool = false
     waiting_fallback: bool = false
@@ -572,6 +574,36 @@ priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs {
     let _ = real_prepared_until(mut pool, mut t, runtime, "plan", now)
 }
 
+// A credential read that never started, like one refused by the hub,
+// cannot acknowledge a start. If a start may already have reached the hub,
+// resolve that outstanding request before making any other decision.
+priv fn return_unread(mut t: Turn) -> bool {
+    if !t.real.unread || t.uncertain_start || t.admitted { return false }
+    t.outcome = "failed"
+    t.text = t.real.problem.clone()
+    true
+}
+
+test "an unopened initial grant retries then returns without acknowledging the turn" {
+    let t = real_sample("pi")
+    t.real.stage = "open"
+    grant_unopened(mut t.real, "credentials", 1000)
+    assert t.real.stage == "open" && t.real.again == 2000 && !t.real.unread
+    grant_unopened(mut t.real, "credentials", 61000)
+    assert t.real.stage == "ready" && t.real.unread
+    t.uncertain_start = true
+    assert !return_unread(mut t) && t.outcome.is_empty()
+    t.uncertain_start = false
+    assert return_unread(mut t) && !t.admitted && t.outcome == "failed" && t.text.contains("credential is unavailable")
+    let missing = real_sample("codex")
+    missing.real.token = ""
+    grant_unopened(mut missing.real, "credentials", 1000)
+    assert missing.real.again == 0 && return_unread(mut missing)
+    let fallback = real_sample("codex")
+    grant_unopened(mut fallback.real, "activate", 1000)
+    assert !fallback.real.problem.is_empty() && !return_unread(mut fallback)
+}
+
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
     needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
@@ -591,12 +623,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     }
     if t.real.active && !t.continuation_lost &&
         (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) { return }
-    if t.real.unread && !t.uncertain_start {
-        // Nothing was acknowledged, so the hub can give this turn out again.
-        t.outcome = "failed"
-        t.text = t.real.problem.clone()
-        return
-    }
+    if return_unread(mut t) { return }
     if !skilled || !known || !lent { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
@@ -684,10 +711,15 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     mark_turn(t)
     // Its fallbacks share this limit.
     let limit = run_limit(field(t.attempt, "config"))
-    t.run_until = stamp + limit.ms
+    t.run_until = run_end(limit, t.loan, stamp)
+    t.key_limit = key_ends_first(limit, t.loan, stamp)
     t.poll_ms = stamp + 250
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?
+    if t.key_limit {
+        let note = std.json.encode(GATEWAY_NOTE)
+        record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"text\":$note}"], now_us())?
+    }
     if t.continuation_lost { interrupt_continuation(mut t); return }
     // A reserved kept host stays blank through every unaccepted /started.
     if runtime == "codex" && t.provider.warm && t.child is .Some(kept) {

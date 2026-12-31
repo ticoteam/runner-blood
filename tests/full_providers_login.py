@@ -403,7 +403,7 @@ OPERATOR = dict(OPENROUTER_API_KEY="operator-router", ANTHROPIC_API_KEY="operato
 # acts on every name, so one more name here is a promise somebody has to keep.
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
     model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
-    inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 browser_exit_v1 threads_v1 harness_allocation_v1 make_page
+    inbox_rewrites_v1 inbox_rewrites_v2 pool_prompt_v1 attempt_credentials_v1 model_subscription_activation_v1 browser_exit_v1 threads_v1 harness_allocation_v1 make_page
     fork_session_v1 fresh_session_v1 plan_switch_resume_v1 voice_sessions_v1 push_hints_v1 voice_session_resume_v1
     voice_inputs_v1 relay_hints_v1 renew_hints_v1 model_exit_v1 antigravity_plan_v1 model_exit_claude_v1 model_exit_codex_v1 burst_preparation_v1 antigravity_acp_v1 compute_jobs_v1
     plan_usage_v1""".split()
@@ -412,7 +412,7 @@ if sys.platform == "darwin":
 # Jobs, prompts and accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
              "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_plan_v1", "burst_preparation_v1", "antigravity_acp_v1", "compute_jobs_v1",
-             "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1", "model_exit_claude_v1", "model_exit_codex_v1",
+             "inbox_rewrites_v1", "inbox_rewrites_v2", "pool_prompt_v1", "push_hints_v1", "model_exit_claude_v1", "model_exit_codex_v1",
              "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1"}
 # An older hub answers these with 404. Without push the runner asks on a timer,
 # and without the wanted release it leaves out a result's optional fields. Other
