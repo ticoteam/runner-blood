@@ -347,3 +347,35 @@ test "startup cleanup recognizes only turn and probe folder names" {
     assert !screen_temp("tico-screen-$suffix") && !screen_temp("tico-turn-screen-$suffix-a")
     assert !screen_temp("tico-turn-screen-OTHER02cae6204cc7aae317783593bab")
 }
+
+test "the hub opts into a desktop and its turn list separately" {
+    let s = ScreenDesk { status: json(r#"{"screen":"on"}"#) }
+    s.primary = ScreenDisplay { up: true, number: 101 }
+    s.turns.push(ScreenDisplay { number: 122, up: true, bot: "demo", attempt: "a", profile: "/private" })
+    let r = Reporting {}
+    assert screen_state(s, r.features, true).is_null()
+    r.features = json(r#"{"screen_v1":true}"#)
+    assert flag(screen_state(s, r.features, true), "available")
+    assert field(screen_state(s, r.features, true), "displays").is_null()
+    r.features = json(r#"{"screen_v1":true,"screen_displays_v1":true,"runner_entry":true}"#)
+    assert !flag(screen_state(s, r.features, false), "available")
+    let seen = field(screen_state(s, r.features, true), "displays")
+    assert seen == json(r#"[{"bot":"demo","display":":122"}]"#)
+    accept_features(mut r, Reply { status: 503 })
+    assert flag(r.features, "screen_v1")
+    accept_features(mut r, Reply { status: 404 })
+    assert screen_state(s, r.features, true).is_null() && flag(r.features, "runner_entry")
+    let turn = real_sample("pi")
+    let vars: Map<str, str> = []
+    screen_variables(s, mut turn, mut vars)
+    assert vars.lookup("DISPLAY") == .Some(":122")
+    assert vars.lookup("CHROMIUM_FLAGS") == .Some("--user-data-dir=/private")
+    let other = real_sample("pi")
+    other.id = "other"
+    let safe: Map<str, str> = []
+    screen_variables(s, mut other, mut safe)
+    assert safe.lookup("DISPLAY") == .Some(":101") && !safe.contains("CHROMIUM_FLAGS")
+    safe.insert("TICO_BROWSER_PROXY", "http://127.0.0.1:21001")
+    screen_variables(s, mut turn, mut safe)
+    assert safe.lookup("DISPLAY") == .Some(":122") && !safe.contains("CHROMIUM_FLAGS")
+}

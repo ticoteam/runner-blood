@@ -707,6 +707,8 @@ def base_owner(suite):
         bench.wait(lambda: any(row["state"] == "cloned" for row in told(bench, "acme/live")), 120, "the clone")
         holds(bench.owned(place) == {str(SHARED)}, f"the clone belongs to {bench.owned(place)}")
         assert owned(bench.volume / "state-live-1/repositories.json") == RUNNER
+        assert bench.owned("state-live-1/mirrors/acme__live.git") == {str(RUNNER)}
+        assert not list((bench.volume / "workspace/repos").glob(".mirror-*.bundle"))
         assert bench.ended(bench.send("use"))["outcome"] == "completed"
         row = journal(bench, "use")
         assert row["code"] == 0 and row["out"].split("\n")[0] == "Add README.md", row

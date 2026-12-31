@@ -19,7 +19,7 @@ priv fn mirror_uri(path: str) -> str {
 }
 
 priv fn mirror_location(url: str, name: str) -> str {
-    let .Some(rest) = std.text.strip_prefix(url, "file://") else { return "" }
+    let rest = std.text.strip_prefix(url, "file://") catch { std.NotFound {} => return "" }
     let path = ""
     std.enc.push_percent_decode(mut path, rest) catch { std.Malformed { .. } => return "" }
     if !path.starts_with("/") || path.contains("/../") || path.contains("/./") || path.contains("\n") ||
@@ -156,6 +156,8 @@ priv fn mirror_refresh(name: str, wanted: str, token: str, seconds: u64, cached:
 // user. Its path is never resolved by a privileged Git process.
 priv fn mirror_copy(file: std.os.Fd, to: str) -> bool needs { std.sys.Fs } {
     let output = std.sys.Fs.open(to, .CreateNew) catch { std.sys.IoError { .. } => return false }
+    let complete = false
+    defer { if !complete { let _ = try std.sys.Fs.remove(to) } }
     defer std.sys.Fs.close_quiet(move output)
     let size = std.sys.Fs.size(file) catch { std.sys.IoError { .. } => return false }
     let at: u64 = 0
@@ -168,15 +170,17 @@ priv fn mirror_copy(file: std.os.Fd, to: str) -> bool needs { std.sys.Fs } {
         std.sys.Fs.write_all(output, bytes.view_of()) catch { std.sys.IoError { .. } => return false }
         at += n
     }
-    size > 0
+    complete = size > 0
+    complete
 }
 
-priv fn mirror_for_base(w: TaskCheckout) -> BaseMirror
+priv fn mirror_for_base(w: TaskCheckout, grant: str) -> BaseMirror
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } fails { Kept } {
     let separate = Local.users_acting() != 0
     let was = Local.act("")
     defer Local.act_back(was)
-    let m = mirror_refresh(w.name, w.default_branch, base_token(w.name)?, w.seconds, false)?
+    let m = if grant.is_empty() { mirror_refresh(w.name, w.default_branch, base_token(w.name)?, w.seconds, false)? }
+        else { mirror_refresh(w.name, "", grant, 15, true)? }
     if m.empty || !separate { return m }
     let nonce = random_name()
     let file = "${m.path}.$nonce.bundle"
@@ -186,12 +190,11 @@ priv fn mirror_for_base(w: TaskCheckout) -> BaseMirror
     }
     let input = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail kept("Could not read the local copy") }
     defer std.sys.Fs.close_quiet(move input)
-    let supervisor = Local.act(CHECK_USER)
-    defer Local.act_back(supervisor)
+    Local.act_back(was)
+    defer { let _ = Local.act("") }
     if Local.users_acting() == 0 { fail kept("Could not become the checkout owner") }
     m.bundle = "${w.workspace}/repos/.mirror-$nonce.bundle"
     if !mirror_copy(input, m.bundle) {
-        let _ = try std.sys.Fs.remove(m.bundle)
         fail kept("Could not deliver the local copy to the checkout owner")
     }
     m

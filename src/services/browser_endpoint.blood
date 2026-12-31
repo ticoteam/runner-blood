@@ -1,8 +1,8 @@
 namespace runner
 
-// One connection inherited by one disposable process, which has a single one
-// for a browser and may have several for a model. Only a grant
-// for fixture.invalid on the same numeric loopback hub can move any bytes.
+// An inherited fixture socket or a model client's loopback peer. A browser
+// fixture can request only fixture.invalid. Model routes have their own
+// allowlist and must match the plan provider at both ends.
 priv struct BrowserEndpoint {
     model: ModelPipe = ModelPipe {}
     // A real model connection has a loopback peer. A synthetic endpoint
@@ -218,7 +218,14 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
     // Tools can run for any time between model requests. Start the clock at
     // the first byte of a request, not when the socket becomes idle.
     let idle = model && ch.stage == "head" && ch.endpoint.model.total == 0 && ch.endpoint.incoming.len() == 0
-    if idle || ch.endpoint.deadline == 0 { ch.endpoint.deadline = now + (if model { 25000u64 } else { 10000u64 }) }
+    if (idle && ch.endpoint.peer.is_none()) || ch.endpoint.deadline == 0 {
+        ch.endpoint.deadline = now + (if model { 25000u64 } else { 10000u64 })
+    }
+    // Model generation can be silent for minutes. Only opening the tunnel
+    // and sending the request have a deadline on a real local connection.
+    if ch.endpoint.peer.is_some() && ch.stage == "pump" && ch.endpoint.model.sent {
+        ch.endpoint.deadline = std.u64.MAX
+    }
     if ch.endpoint.sent < ch.endpoint.reply.len() {
         let n = endpoint_write(ch.endpoint, child)
         if n < 0 { ch.endpoint.model.dropped = true }
@@ -258,7 +265,19 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
         return
     }
     if ch.stage == "head" {
-        let status = child_request(mut ch.endpoint, mut bridge.services, child)
+        let status: u64 = 0
+        if ch.endpoint.model.waiting {
+            if !runner.services.model_reserve(mut bridge.services, ch.endpoint.model.attempt, ch.endpoint.model.wire) {
+                if now < ch.endpoint.model.wait_until { return }
+                ch.endpoint.model.reason = "model_exit_busy"
+                endpoint_error(mut ch, 502)
+                return
+            }
+            ch.endpoint.model.waiting = false
+            if ch.endpoint.incoming.len() == ch.endpoint.model.total { status = 200 }
+        }
+        if status == 0 { status = child_request(mut ch.endpoint, mut bridge.services, child) }
+        if ch.endpoint.model.waiting { ch.endpoint.model.wait_until = now + 250 }
         if status == 0 { return }
         if ch.endpoint.model.closed { finish_endpoint(mut ch, child); return }
         if status != 200 { endpoint_error(mut ch, status); return }

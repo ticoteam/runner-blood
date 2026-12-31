@@ -19,10 +19,12 @@ priv struct PendingModel {
     wire: u64
     order: u64
     kib: u64
+    waiting: u64 = 0
 }
 
 priv struct ModelState {
     attempt: str
+    listener: bool = false
     serial: u64 = 0
     settled: u64 = 0
     failed: bool = false
@@ -100,9 +102,15 @@ priv fn model_call(mut state: ModelState, e: Event, meta: ModelMeta, used: u64) 
             order = state.serial
         }
         let kib = (meta.body_bytes + 1023) / 1024
-        if used + kib > 262144 || state.pending.len() >= 64 {
+        let maximum: u64 = if state.listener { 256 } else { 64 }
+        if state.pending.len() >= maximum || (!state.listener && used + kib > 262144) {
             settle_model(mut state, order, true)
             return rejected("model_exit_busy", 502)
+        }
+        if used + kib > 262144 {
+            // Keep this request's order while waiting for a previous upload.
+            state.pending.push(PendingModel { wire: e.wire_id, order, kib: 0, waiting: kib })
+            return "{\"status\":202}"
         }
         state.pending.push(PendingModel { wire: e.wire_id, order, kib })
         let protocol = std.json.encode(kept)
@@ -139,10 +147,10 @@ priv fn model_step(mut w: World, e: Event) -> str {
         std.json.decode<ModelMeta>(e.meta.encode()) catch { _ => return rejected("model_exit_bad_request", 400) }
     }
     if e.verb == "open" && meta.authority != "127.0.0.1:123" { return rejected("model_exit_bad_request", 400) }
-    model_dispatch(mut w, e, meta)
+    model_dispatch(mut w, e, meta, false)
 }
 
-priv fn model_dispatch(mut w: World, e: Event, meta: ModelMeta) -> str {
+priv fn model_dispatch(mut w: World, e: Event, meta: ModelMeta, listener: bool) -> str {
     let used: u64 = 0
     let slot = w.models.len()
     for i in 0..w.models.len() {
@@ -152,7 +160,7 @@ priv fn model_dispatch(mut w: World, e: Event, meta: ModelMeta) -> str {
     if slot == w.models.len() {
         if e.verb != "open" { return rejected("missing_attempt", 404) }
         if w.models.len() >= 256 { return rejected("attempt_capacity", 409) }
-        w.models.push(ModelState { attempt: e.attempt.clone() })
+        w.models.push(ModelState { attempt: e.attempt.clone(), listener })
     }
     model_call(mut w.models[slot], e, meta, used)
 }
@@ -166,7 +174,8 @@ pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64
 }
 
 pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64) -> (u64, str, u64) {
-    begin_model_local(mut w, id, wire_id, runtime, head, received, "127.0.0.1:123", "synthetic")
+    if !safe_identifier(id) { return (400, "", 0) }
+    model_checked(mut w, id, wire_id, runtime, head, received, "127.0.0.1:123", "synthetic", "fixture")
 }
 
 // Only the local socket knows this request's bearer. The ledger and the
@@ -174,7 +183,7 @@ pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: s
 pub fn begin_model_local(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64,
                          authority: str, token: str) -> (u64, str, u64) {
     if token.is_empty() || authority.is_empty() || !safe_identifier(id) { return (400, "", 0) }
-    model_checked(mut w, id, wire_id, runtime, head, received, authority, token, true)
+    model_checked(mut w, id, wire_id, runtime, head, received, authority, token, "listener")
 }
 
 // The owner trusts only the provider returned by its hub. It parses the
@@ -182,11 +191,12 @@ pub fn begin_model_local(mut w: World, id: str, wire_id: u64, runtime: str, head
 pub fn model_wire(runtime: str, head: str, received: u64) -> (u64, str, u64) {
     let w = empty()
     let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
-    model_checked(mut w, "", 0, runtime, head, received, host, "", false)
+    model_checked(mut w, "", 0, runtime, head, received, host, "", "owner")
 }
 
 priv fn model_checked(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64,
-                      authority: str, token: str, local: bool) -> (u64, str, u64) {
+                      authority: str, token: str, source: str) -> (u64, str, u64) {
+    let local = source != "owner"
     let bad = (400u64, "", 0u64)
     let lines = head.split("\r\n")
     if lines.len() < 3 || lines.len() > 128 { return bad }
@@ -223,9 +233,11 @@ priv fn model_checked(mut w: World, id: str, wire_id: u64, runtime: str, head: s
     let request = Event { op: "model", attempt: id.clone(), wire_id, verb: "open",
         runtime: runtime.clone(), path: path.clone(), meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null }
     let .Some(names) = model_request(request, meta) else { return bad }
+    let status: u64 = 200
     if local {
-        let result = model_dispatch(mut w, request, meta)
-        if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
+        let result = model_dispatch(mut w, request, meta, source == "listener")
+        if result == "{\"status\":202}" { status = 202 }
+        else if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
     }
     let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
     let length = meta.body_bytes
@@ -235,7 +247,26 @@ priv fn model_checked(mut w: World, id: str, wire_id: u64, runtime: str, head: s
         wire.push("$name: $value\r\n")
     }
     wire.push("\r\n")
-    (200, wire, length)
+    (status, wire, length)
+}
+
+// The caller pauses socket reads until this request owns its upload space.
+pub fn model_reserve(mut w: World, id: str, wire_id: u64) -> bool {
+    let used: u64 = 0
+    for state in w.models {
+        for held in state.pending { used += held.kib }
+    }
+    for state in mut w.models {
+        if state.attempt != id { continue }
+        for held in mut state.pending {
+            if held.wire != wire_id { continue }
+            if held.waiting == 0 || used + held.waiting > 262144 { return false }
+            held.kib = held.waiting
+            held.waiting = 0
+            return true
+        }
+    }
+    false
 }
 
 pub fn model_uploaded(mut w: World, id: str) { model_uploaded_at(mut w, id, 1) }
@@ -415,4 +446,24 @@ test "the owner checks the provider, host, length and route and rebuilds the hea
     let (host, _, _) = model_wire("codex", "$head\r\nHost: example.invalid", 0)
     let (path, _, _) = model_wire("codex", "POST /anything HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 0", 0)
     assert other == 400 && extra == 400 && host == 400 && path == 400
+}
+
+test "a live model listener waits for upload space and admits more than 64 calls" {
+    let w = empty()
+    let host = "127.0.0.1:4700"
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer local\r\nContent-Length: "
+    for i in 1..9 {
+        let (status, _, _) = begin_model_local(mut w, "turn", i, "claude", "${head}33554432", 0, host, "local")
+        assert status == 200
+    }
+    let (pending, _, _) = begin_model_local(mut w, "turn", 9, "claude", "${head}1", 0, host, "local")
+    assert pending == 202 && !model_reserve(mut w, "turn", 9)
+    model_uploaded_at(mut w, "turn", 2)
+    assert model_reserve(mut w, "turn", 9)
+    assert !model_reserve(mut w, "turn", 9)
+    for i in 10..66 {
+        let (status, _, _) = begin_model_local(mut w, "turn", i, "claude", "${head}0", 0, host, "local")
+        assert status == 200
+    }
+    assert w.models[0].pending.len() == 65
 }

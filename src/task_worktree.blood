@@ -505,6 +505,7 @@ priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, st
     let mirror = mirror_local(w, path)
     if mirror.empty { fail kept("${w.name} has no commits yet, so there is nothing to check out") }
     if !mirror.path.is_empty() {
+        defer { if !mirror.bundle.is_empty() { let _ = try std.sys.Fs.remove(mirror.bundle) } }
         let adopted = is_present(path) && (!base_marker(path).is_object() || flag(base_marker(path), "adopted"))
         mirror_apply(mut w, mirror, path, adopted)?
         return path

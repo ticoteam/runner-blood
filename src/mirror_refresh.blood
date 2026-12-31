@@ -63,6 +63,14 @@ priv fn mirror_command(ask: std.json.Value) -> u8
 priv fn mirror_local(w: TaskCheckout, base: str) -> BaseMirror
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if w.machine || !github_name(w.name) { return BaseMirror {} }
+    // A hub-ordered restore already holds this repository's read grant.
+    for setting in w.net {
+        let grant = std.text.strip_prefix(setting, "TICO_LENT_TOKEN=") ?? ""
+        if !grant.is_empty() {
+            let fresh = mirror_for_base(w, grant) catch { Kept { .. } => BaseMirror {} }
+            if fresh.empty || !fresh.path.is_empty() { return fresh }
+        }
+    }
     let reply = if w.net.is_empty() { runner.commands.refresh_mirror(w.name) } else { std.json.Value.Null }
     if flag(reply, "empty") { return BaseMirror { empty: true } }
     let path = mirror_location(string(reply, "mirror"), w.name)

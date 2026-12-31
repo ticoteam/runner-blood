@@ -102,6 +102,10 @@ class API(BaseHTTPRequestHandler):
             status, answer = (200, dict(repositories=hub.listed, configured=True)) if hub.listed is not None else (503, {})
         elif path == "runners/me/repositories/token":
             status, answer = 200, dict(token=LENT, repositories=hub.lends if hub.lends is not None else [r["full_name"] for r in hub.listed])
+        elif path == "tasks/offline/worktrees":
+            status, answer = 200, dict(link_id="offline-link", path="tasks/offline/site", branch="tico/offline", state="pending")
+        elif path == "tasks/offline/links/offline-link":
+            status = 200
         elif path == "runners/assignments":
             status, answer = 200, hub.bots
         elif path == "runners/eligible":
@@ -374,7 +378,64 @@ def reported(world):
     print("PASS the hub hears of each clone, a bot's old commits go out, and a broken folder is cloned again")
 
 
+def mirrors(world):
+    name = "acme/site"
+    source = world.publish(name)
+    remote = world.root / "github/acme/site.git"
+    world.hub.listed = [dict(full_name=name, default_branch="main", access="write")]
+    seen, _ = world.look()
+    assert seen[name]["state"] == "cloned", seen
+    base = world.base(name)
+    mirror = world.state / "mirrors/acme__site.git"
+    assert world.git("rev-parse", "--is-bare-repository", cwd=mirror) == "true"
+    assert world.git("remote", "get-url", "tico-mirror", cwd=base) == mirror.as_uri()
+    assert world.git("remote", "get-url", "origin", cwd=base) == "https://github.com/acme/site.git"
+    assert not (base / ".git/objects/info/alternates").exists()
+    assert (mirror / "tico-fetched-at").is_file() and LENT not in (mirror / "config").read_text()
+
+    def refresh(ok=True):
+        result = subprocess.run([RUNNER, "mirror-refresh"], cwd=world.state, env=world.env, capture_output=True,
+                                input=json.dumps(dict(repository=name, token=LENT)), text=True, timeout=65)
+        assert LENT not in result.stdout + result.stderr
+        assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
+        return json.loads(result.stdout) if ok else None
+
+    # The default branch changed before the hub's listing caught up.
+    world.git("switch", "-qc", "trunk", cwd=source)
+    tip = world.push(source, "new-file", "trunk")
+    world.git("symbolic-ref", "HEAD", "refs/heads/trunk", cwd=remote)
+    world.git("update-ref", "-d", "refs/heads/main", cwd=remote)
+    answer = refresh()
+    assert answer["refreshed"] and answer["default_branch"] == "trunk", answer
+    assert world.git("rev-parse", "HEAD", cwd=mirror) == tip
+    remote.rename(remote.with_suffix(".offline"))
+    answer = refresh()
+    assert answer["cached"] and "minutes old" in answer["warning"], answer
+    # No turn socket is available. Use the last mirror, including the renamed
+    # branch. No fetch from the origin should be attempted for a local copy.
+    requests = len(world.github.asked)
+    env = dict(world.env, HUB_API_URL=world.url, HUB_TOKEN=TOKEN, HUB_WORKSPACE=str(world.work),
+               HUB_BOT="demo", HUB_TASK_ID="offline")
+    result = subprocess.run([RUNNER, "worktree", "add", name], cwd=world.work, env=env,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    row = json.loads(result.stdout)
+    assert "local mirror" in row["warning"] and len(world.github.asked) == requests, row
+    assert world.git("rev-parse", "HEAD", cwd=Path(row["workspace_path"])) == tip
+    assert world.git("rev-parse", "origin/HEAD", cwd=base) == tip
+    # An unexpected link blocks refresh before any request. Preserve the
+    # entire mirror and the link for inspection.
+    marker = mirror / "unexpected"
+    marker.symlink_to(source / "README.md")
+    refresh(False)
+    assert marker.is_symlink() and len(world.github.asked) == requests
+    assert world.git("rev-parse", "HEAD", cwd=mirror) == tip
+    print("PASS mirror refresh, rename, offline worktree and refusal of a damaged mirror")
+
+
 def main():
+    with tempfile.TemporaryDirectory(prefix="mirror test ", dir=os.environ.get("RUNNER_TEMP")) as scratch:
+        mirrors(World(Path(scratch).resolve()))
     with tempfile.TemporaryDirectory(prefix="repositories-", dir=os.environ.get("RUNNER_TEMP")) as scratch:
         world = World(Path(scratch).resolve())
         for part in (ahead, refused, unused, reported):

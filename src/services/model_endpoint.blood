@@ -1,15 +1,15 @@
 namespace runner
 
-// One inherited synthetic socket, with no listener or general-purpose URL.
-// A child that asks for keep-alive can send another request after each reply.
-// Every request gets its own grant and WebSocket. Requests overlap only when
-// the child has several sockets, and `wire` tells them apart in the ledger.
-// Host names on the wire are labels only. The only peer is the fixture hub.
+// One model request on a local connection or inherited fixture socket.
+// The latter can stay open for another request. Every request gets its own
+// grant and WebSocket. The ledger orders overlapping calls by wire number.
 priv struct ModelPipe {
     attempt: str = ""
     runtime: str = ""
     wire: u64 = 1
     total: u64 = 0
+    waiting: bool = false
+    wait_until: u64 = 0
     offset: u64 = 0
     started: bool = false
     complete: bool = false
@@ -119,19 +119,21 @@ priv fn model_head(mut ep: BrowserEndpoint, mut world: runner.services.World, he
     } else {
         runner.services.begin_model_at(mut world, ep.model.attempt, ep.model.wire, ep.model.runtime, head, ep.incoming.len())
     }
-    if status != 200 {
+    if status != 200 && status != 202 {
         if status == 502 {
             ep.model.reason = "model_exit_busy"
             if !head.starts_with("POST /v1/messages/count_tokens") { ep.model.failed = true }
         }
         return status
     }
+    ep.model.waiting = status == 202
     ep.model.keep = ep.peer.is_none() && keeps_connection(head)
     ep.model.total = canonical.len() + length
     let data = std.bytes.Bytes.new()
     data.push_bytes(canonical)
     data.push_bytes(ep.incoming.view_of())
     ep.incoming = move data
+    if ep.model.waiting { return 0 }
     if ep.incoming.len() == ep.model.total { 200 } else { 0 }
 }
 
