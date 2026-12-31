@@ -1,6 +1,7 @@
 namespace runner
 
 priv struct Negotiation {
+    migration: Migration = Migration {}
     device: str = ""
     held: Map<str, u64> = []
     unavailable: Vec<str> = []
@@ -32,6 +33,7 @@ priv struct BeatRound {
     began: u64 = 0
     periodic: bool = false
     listed: bool = false
+    migration_checked: bool = false
     readied: bool = false
     call: Flight = Flight {}
     posted: bool = false
@@ -54,17 +56,29 @@ priv fn offers(n: Negotiation, name: str, at: u64) -> bool {
     !n.unavailable.contains(name) && (n.held.get(name) ?? 0) <= at
 }
 
-priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool) -> str {
+priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool, mut migration: Migration) -> str {
     let checked: Vec<str> = []
     for t in active {
         let name = if lanes { "${t.bot}|${turn_lane(t.attempt)}" } else { t.bot.clone() }
         if !checked.contains(name) { checked.push(move name) }
     }
     checked.sort()
-    let busy = std.json.encode(checked)
+    let bots: Vec<str> = migration.pending.clone()
+    if !lanes {
+        for bot in checked { if !bots.contains(bot) { bots.push(bot.clone()) } }
+    }
+    let only = ""
+    if !migration.pending.is_empty() && bots.len() > 32 {
+        let target = migration_target(mut migration, bots)
+        if target.is_empty() { return "" }
+        only = ",\"bot\":${std.json.encode(target)}"
+        bots.clear()
+    }
+    bots.sort()
+    let busy = std.json.encode(bots)
     let places = if managed { ",\"start_places\":true" } else { "" }
-    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy$places}" }
-    "{\"next_run\":true,\"busy_bots\":[],\"busy_lanes\":$busy$places}"
+    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy$only$places}" }
+    "{\"next_run\":true,\"busy_bots\":$busy,\"busy_lanes\":${std.json.encode(checked)}$only$places}"
 }
 
 priv fn outstanding(n: Negotiation, at: u64) -> bool {
@@ -79,7 +93,8 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
             // A hub that refused lanes is too old for start places. One that
             // was never offered lanes still hands them out.
             let lanes = offers(n, "busy_lanes", at)
-            n.body = claims(active, lanes, n.managed && (lanes || n.unavailable.contains("busy_lanes")))
+            n.body = claims(active, lanes, n.managed && (lanes || n.unavailable.contains("busy_lanes")), mut n.migration)
+            if n.body.is_empty() { n.unanswered = ""; return .Some(Reply {}) }
             n.sent_at = at
             // The hub answers a repeated name with the same turn. Two copies of
             // one registration wake at the same moment, and uptime begins
@@ -94,7 +109,8 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
             else { n.held.insert("busy_lanes", at + 600000000) }
             // The older form names no lanes, so this happens at most once.
             n.replay = false
-            n.body = claims(active, false, false)
+            n.body = claims(active, false, false, mut n.migration)
+            if n.body.is_empty() { n.unanswered = ""; return .Some(Reply {}) }
             n.unanswered = "claim:${random_name()}"
             n.sent_at = at
             continue

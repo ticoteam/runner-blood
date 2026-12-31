@@ -1,0 +1,32 @@
+namespace runner
+
+test "granted MCP servers use the relay only for the mapped proxied credential" {
+    let real = RealTurn { active: true, url: "https://hub.example", names: ["DOCS_KEY", "OTHER_KEY"] }
+    real.tool_roots.insert("DOCS_KEY", "http://127.0.0.1:43117")
+    real.granted = json(r#"{"mcp_servers":[
+        {"tool":"Docs","env":"DOCS_KEY","proxied":true,"url":"https://public.example/api/v2/tool-proxy/7/mcp"},
+        {"tool":"Direct","env":"DOCS_KEY","url":"https://direct.example/mcp"},
+        {"tool":"Other","env":"OTHER_KEY","proxied":true,"url":"https://public.example/api/v2/tool-proxy/8/mcp"}
+    ]}"#)
+    let found = real_servers(real, "claude-code")
+    let given = json(found.config)
+    assert found.problems.is_empty() && given.len() == 3
+    assert string(field(given, "docs"), "url") == "http://127.0.0.1:43117/api/v2/tool-proxy/7/mcp"
+    assert string(field(given, "direct"), "url") == "https://direct.example/mcp"
+    assert string(field(given, "other"), "url") == "https://hub.example/api/v2/tool-proxy/8/mcp"
+}
+
+test "declared and granted MCP paths for the same credential share the relay" {
+    let real = declared_sample()
+    real.tool_roots.insert("DOCS_KEY", "http://127.0.0.1:43117")
+    real.granted = json(r#"{
+        "credentials":[{"env":"DOCS_KEY","tool":"Docs","proxy_url":"https://public.example/api/v2/tool-proxy/7","url_env":"TICO_TOOL_DOCS_URL","base_url":"https://docs.example/"}],
+        "mcp_servers":[{"tool":"Search","env":"DOCS_KEY","proxied":true,"url":"https://public.example/api/v2/tool-proxy/7/search","upstream":"https://docs.example/search"}]
+    }"#)
+    let found = real_servers(real, "claude-code")
+    let given = json(found.config)
+    assert found.problems.is_empty() && given.len() == 3
+    assert string(field(given, "docs"), "url") == "http://127.0.0.1:43117/api/v2/tool-proxy/7/mcp"
+    assert string(field(given, "search"), "url") == "http://127.0.0.1:43117/api/v2/tool-proxy/7/search"
+    assert string(field(given, "open"), "url") == "https://open.example/sse"
+}

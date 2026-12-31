@@ -355,6 +355,8 @@ class Hub(Quiet):
         return (200, dict(name="Fixture Team", members=[])) if path == "org?team=R%26D" else self.unknown(path)
 
     def runner_answer(self, path, body, key):
+        if path == "runner-credential-migration":
+            return 200, dict(bots=[])
         if path == "runners/assignments":
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":
