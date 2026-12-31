@@ -286,14 +286,21 @@ priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -
     cmd.cwd = folder.clone()
     cmd.env = .Some(env.clone())
     cmd.timeout_ns = seconds * 1000000000
+    let started = Local.elapsed_us()
     let done = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => {
             let said = GitSaid { out: output.stdout.clone(), why: empty_or(git_reason(output.stderr), "no reason given") }
-            if output.status is .Code { code } { said.none = code == 2 }
+            let status: i64 = -1
+            if output.status is .Code { code } { said.none = code == 2; status = code.to_i64() }
+            flight_git_done(folder, args, started, seconds, status, false)
             return said
         },
-        std.sys.IoError { .. } => return GitSaid { why: "Git could not be run or took too long", late: true },
+        std.sys.IoError { .. } => {
+            flight_git_done(folder, args, started, seconds, -1, true)
+            return GitSaid { why: "Git could not be run or took too long", late: true }
+        },
     }
+    flight_git_done(folder, args, started, seconds, 0, false)
     GitSaid { ok: true, out: done.stdout.clone() }
 }
 

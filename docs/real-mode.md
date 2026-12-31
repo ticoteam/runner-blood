@@ -1,6 +1,6 @@
 # Real mode
 
-The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree`, `profile` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
+The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree`, `profile`, `flight summary` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
 This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the Rust runner beside it, against Tico's own server on a new database with a stand-in provider, in [its own workflow](../.github/workflows/real-hub.yml). [tests/real_jobs.py](../tests/real_jobs.py) does the same for the work around a turn, in [another](../.github/workflows/real-jobs.yml). Everything else meets local stand-ins. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The other evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, `tests/full_real_scheduler.py` for what must not wait or get lost, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision. The hubs in the three `full_` drivers after the first fail a run that asks for a route they do not know, except the event stream, which they leave out.
 
@@ -8,6 +8,7 @@ This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the
 | --- | --- |
 | `enroll --url URL --code-file FILE --label LABEL --projects DIR [--environment ENV]` | Exchanges a one-time code for a registration. Retries a lost reply under the same key and drops the device ID for an older hub that refuses it. An existing file is never replaced. |
 | `status`, `adopt` | Same output and scope rules as the fixture commands. |
+| `flight summary [--since 1h] [--dir DIR]` | Summarizes the registration’s [flight records](#flight-recorder). Use `--dir` to read a copied archive without a registration. |
 | `doctor` | Checks assignments against this computer. No model calls. |
 | `run` | Holds one lock per registration, migrates older state, sends heartbeats and follows events. **It takes no work unless the registration has `"claim_work": true`.** |
 | `update --target VERSION --releases URL [--install PATH] [--apply]` | Downloads one named version, checks its SHA-256 and that it starts as that version. Only `--apply` goes on to use it. The installed version then starts the new one on trial, and installs it, atomically, once it has reached the hub and run for a minute. The old one stays for `update --rollback`, which also ends a trial. A supervised runner also follows the version its hub wants by itself, see [updates](#updates). |
@@ -16,6 +17,16 @@ This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the
 | `profile add NAME [--share-operator]`, `profile list`, `profile login NAME RUNTIME` | A folder of logins that belong to the runner and not to the person. Turns, the sign-in report and a sign-out use it once it is the registration's `default_profile`. It touches this computer only. |
 | `git-credential`, `gh` | Ask the running runner for a token for one repository. A turn's Git and `gh` call them. |
 | `fixture-tools '${HUB_TOKEN}'` | Tico's hub tools over MCP. It needs `HUB_API_URL`, `HUB_BOT` and `HUB_TOKEN`, and rereads the token before each call, so an ended lease gives `no_active_turn`. |
+
+## Flight recorder
+
+`run` writes private `flight.ndjson` files under the registration’s state folder. It keeps the current file and four generations of up to 10 MiB each. The summary reads the five files in time order, skips malformed lines and shows the newest 20 turns in the requested interval. It calculates phase statistics over all turns in that interval. For example, `flight summary --since 30m` shows the last half hour.
+
+Each completed turn records its outcome, provider, elapsed time and phase marks. Heartbeats that fail or take at least a second and Git commands that fail to start, time out or take at least two seconds have their own rows. Once a minute the writer records memory, CPU time, active turns and dropped records. Set `TICO_FLIGHT_RECORDER=0` to disable the local journal. The hub can still request timings. Set `TICO_RUNNER_TIMINGS=1` to print timing marks to standard error independently.
+
+The scheduler feeds a bounded queue. A writer thread holds the state directory open while the scheduler switches between bots. A bot’s folder helper can report Git events only through its normal reply. That reply has room for up to 16 KiB of extra records. If it is full or the helper dies, those events can be lost. The runner filters fields again before writing and excludes Git arguments, command output and provider text.
+
+On a Tico Cloud worker, `python3 -B tests/flight_live.py "$BLOOD_RUNNER" --sample` exercises recording and summary with a loopback hub, throwaway registration, local Git and stand-in providers. The `--sample` case waits for a real minute of process accounting.
 
 ## During a turn
 
@@ -64,8 +75,9 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 | Part | Behavior |
 | --- | --- |
+| Antigravity | A registered computer taking work offers ACP and plan support when it finds `agy`. A plan uses a private Google login. Without a plan, a granted Gemini API key takes precedence, then Agent Platform credentials, then the computer’s Google account. [The plan tests](../tests/real_antigravity.py) use a local peer and cover switching logins without losing the conversation. |
 | Voice | A call keeps a marked Codex or Claude Code process for the meeting. Only a delivered company subscription may pay for speech. The hub can interrupt a question and ask another without reopening the command. A completed Codex primer belongs to the same call and job even when the bot keeps no chat history. [Registered calls](../tests/real_voice.py) use synthetic peers, as do the [restart and handoff cases](../tests/providers/voice.py). |
-| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, Antigravity plans, burst machines, the screen, and the relay hints. It says that compute jobs are confined only where they have users and limits. Without `"claim_work": true` it leaves out voice, the push hints, compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, burst machines, the screen, and the relay hints. It says that compute jobs are confined only where they have users and limits. Without `"claim_work": true` it leaves out voice, the push hints, compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. It says whether the installed Claude Code or Codex takes goals and which commands a chat can offer, with the skills and commands of the bot's own repository. The text of each bot's `AGENTS.md` goes along when it changed. What it has not seen yet is not reported as ready. |
 | A bot's repository | `src/repository_facts.blood` says whether the bot's folder is a repository, at which commit, and whether all of it is published. Git runs beside the loop. The hub refuses to move a bot whose history is only here. |
 | Results | A result carries the optional fields that the hub lists in `runners/desired`: session, timings, kind of failure and the reset of a limit. A hub that lists none gets none. |
@@ -130,7 +142,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 
 * A compute job that asks for Docker goes to another computer. This runner claims that a plain job is kept out of Docker and to its memory (`compute_jobs_v2`) only with [a user for each bot and limits](bot-users.md#jobs). Elsewhere jobs run as the runner's own user, while the Rust runner can give them one of their own.
 * A user for each bot needs Linux and a runner that is root, and has gaps of its own, see [a user for each bot](bot-users.md). The Rust runner has one user for all bots, and gives a user per turn only to Pi and to turns on Tico models. In Tico's Docker image this runner does the same.
-* Not built for real use, so not offered: another computer as the exit for models or the browser, a second Antigravity plan, the computer's screen, burst machines, and a virtual display for a turn.
+* Not built for real use, so not offered: another computer as the exit for models or the browser, the computer's screen, burst machines, and a virtual display for a turn.
 * Older computers' secrets are not moved into the vault.
 * A runner that ends by a trap or a fatal signal leaves one line in `crash.txt`. Its next start sends the version and, for a trap, the source file and line. The same crash is sent once an hour at most. An end by `kill -9`, for want of memory or with a power cut leaves nothing to send, and neither does one on a full disk whose `reserve` is used up. A version that crashed on trial is named in the report, also when the version before it sends that.
 * Inbox summaries are not answered with Antigravity. The Codex path is covered by unit tests only.
@@ -145,7 +157,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * One frame to a provider is at most four million bytes.
 * A bot has at most 30 task worktrees. For the next task the runner removes the ones that have been idle longest: no process works in them, every commit is on the remote and there is no other work in them. The branch stays. If none can go, the new task works in the bot's folder. The Rust runner also removed worktrees with unsaved work after it had put that work in a Git reference. This runner keeps them.
 * With a GitHub App, each repository of this computer's bots is cloned into `repos` ahead of time and fetched every 15 minutes, one after another. The heartbeat reports each clone. A failure waits 5 minutes, then longer, up to 6 hours, and a restart tries again at once. A clone that the hub has not listed for 30 days is removed unless it has a worktree, a file or a commit that is nowhere else, or a program works in it. The runner keeps no private mirror beside the clone, which the Rust runner did.
-* No screen, flight or maintenance command works outside the fixture.
+* The maintenance command still requires a fixture.
 * `version` is 0.5.4, the number of the protocol. The Rust runner sends the same one. The hub reads `release`, which is `dev` here.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Releases carry a checksum but no signature. [old-runner-parity.md](old-runner-parity.md) lists everything else that the Rust runner of v0.6.618 did and this one does not.

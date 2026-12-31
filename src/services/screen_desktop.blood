@@ -12,6 +12,8 @@ priv struct ScreenProcess {
 
 priv struct ScreenDisplay {
     number: u64 = 0
+    folder_pin: i32 = -1
+    profile_pin: i32 = -1
     folder: str = ""
     profile: str = ""
     attempt: str = ""
@@ -50,6 +52,8 @@ priv fn screen_finish(mut d: ScreenDisplay) needs { Local, std.sys.Fs } {
     screen_reap(mut d.x)
     if !d.profile.is_empty() { let _ = try std.sys.Fs.remove_tree(d.profile) }
     if !d.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(d.folder) }
+    Local.screen_close(d.profile_pin)
+    Local.screen_close(d.folder_pin)
     d = ScreenDisplay {}
 }
 
@@ -115,12 +119,14 @@ priv fn screen_vnc(mut p: ScreenProcess, folder: str, display: str, file: str, c
         for word in ["-rfbport", "0", "-rfbportv6", "-1", "-unixsock", file.clone()] { args.push(word.clone()) }
         screen_program(mut p, folder, display, ["x11vnc"], args, now)
     }
-    p.child.is_some() && is_present(file)
+    p.child.is_some() && Local.screen_ready(file) == 1
 }
 
 priv fn screen_begin(mut d: ScreenDisplay, number: u64, now: u64) -> bool needs { Local, std.sys.Fs } {
     d.folder = screen_folder(if d.attempt.is_empty() { "tico-screen-" } else { "tico-turn-screen-" })
     if d.folder.is_empty() { return false }
+    d.folder_pin = Local.screen_hold(d.folder)
+    if d.folder_pin < 0 { return false }
     d.number = number
     let display = ":$number"
     screen_program(mut d.x, d.folder, display, ["Xvfb"],
@@ -141,6 +147,10 @@ priv fn screen_running(mut d: ScreenDisplay, now: u64) -> bool needs { Local, st
     }
     if !d.up && !d.attempt.is_empty() && Local.users_on() == 0 {
         d.profile = screen_folder("tico-turn-chrome-")
+        if !d.profile.is_empty() {
+            d.profile_pin = Local.screen_hold(d.profile)
+            if d.profile_pin < 0 { return false }
+        }
     }
     d.up = true
     true
@@ -269,7 +279,7 @@ priv fn screen_supervise(mut s: ScreenDesk, mut active: Vec<Turn>, registration:
         if now < s.next { return false }
         s.next = now + 5000
         let .Some(n) = screen_select(mut s) else { return false }
-        let _ = screen_begin(mut s.primary, n, now)
+        if !screen_begin(mut s.primary, n, now) { screen_finish(mut s.primary); return false }
     }
     if !screen_running(mut s.primary, now) {
         if now > s.primary.x.born + 60000 { s.failures = 0 }
@@ -299,4 +309,41 @@ test "only a colon and one to five digits can name a display" {
     for x in [":", "7", ":-9", ":2a", ":123456", "localhost:2"] { assert screen_requested(x).is_none() }
     for x in ["OFF", " 0", "false", "nO"] { assert !screen_individual(x) }
     assert screen_individual("") && screen_individual("on")
+}
+
+priv fn screen_temp(name: str) -> bool {
+    for prefix in ["tico-turn-screen-", "tico-turn-chrome-", "tico-browser-probe-"] {
+        if name.starts_with(prefix) && name.len() == prefix.len() + 32 {
+            for i in prefix.len()..name.len() {
+                let b = name.byte(i)
+                if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') { continue }
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+// A startup after a crash may find an old turn's temporary folder. Leave
+// unfamiliar names, foreign owners, live handles and uncertain cases alone.
+priv fn screen_sweep() needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    if Local.darwin() != 0 { return }
+    for entry in std.sys.Fs.list("/tmp") ?? [] {
+        if !(entry.kind is .Dir) || !screen_temp(entry.name) { continue }
+        let path = "/tmp/${entry.name}"
+        let owner = runner.isolation.Probe.folder_owner(path)
+        if owner < 0 || owner.to_u64() != Local.users_me().to_u64() || runner.isolation.Probe.held(path) != 0 { continue }
+        let seen = look_over(path)
+        if seen.ok && seen.bits == 0 {
+            let _ = runner.isolation.Probe.remove(path, seen.device, seen.inode, seen.newest, 0)
+        }
+    }
+}
+
+test "startup cleanup recognizes only turn and probe folder names" {
+    let suffix = "fcae302cae6204cc7aae317783593bab"
+    assert screen_temp("tico-turn-screen-$suffix") && screen_temp("tico-turn-chrome-$suffix")
+    assert !screen_temp("tico-screen-$suffix") && !screen_temp("tico-turn-screen-$suffix-a")
+    assert !screen_temp("tico-turn-screen-OTHER02cae6204cc7aae317783593bab")
 }

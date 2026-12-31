@@ -301,6 +301,8 @@ def agy():
         return print("gemini-4-neon")
     if "usage" in sys.argv:
         login = Path(os.environ["HOME"]) / ".gemini/antigravity-cli/antigravity-oauth-token"
+        if login.with_name(login.name + "-unified-session").exists():
+            login = login.with_name(login.name + "-unified")
         reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
         journal(login=login.read_text(), private=login.stat().st_mode & 0o077 == 0)
         bucket = dict(id="gemini-weekly", window="weekly", remaining_fraction=.25, reset_time=reset, disabled=False)
@@ -318,9 +320,34 @@ def agy():
         if method == "initialize":
             result = dict(agentInfo=dict(version="1.5.22"),
                           agentCapabilities=dict(sessionCapabilities=dict(resume={}), auth=dict(logout={})))
-        elif method == "authenticate" and not turn:
+        elif method == "authenticate":
             folder = Path(sys.argv[sys.argv.index("--gemini-dir") + 1]) / "antigravity-cli"
-            assert "google-refresh" in (folder / "antigravity-oauth-token-unified").read_text()
+            if not turn:
+                assert "google-refresh" in (folder / "antigravity-oauth-token-unified").read_text()
+            elif (HOME / "inspect-agy").exists():
+                auth = row["params"]["methodId"]
+                plan = ""
+                if folder.parent != HOME / ".gemini":
+                    assert folder.parent == Path(os.environ["GEMINI_HOME"])
+                    assert (folder.parent / "GEMINI.md").read_text() == "synthetic rules"
+                    assert not (folder / "settings.json").exists()
+                    assert (folder / "conversation_summaries.db").is_symlink()
+                    token = folder / "antigravity-oauth-token"
+                    unified = token.with_name(token.name + "-unified-session").exists()
+                    if unified:
+                        assert not token.exists()
+                        token = token.with_name(token.name + "-unified")
+                    login = json.loads(token.read_text())
+                    assert login["unified"] == unified and token.stat().st_mode & 0o077 == 0
+                    plan = login["label"]
+                with (HOME / "agy-auth").open("a") as out:
+                    out.write(json.dumps(dict(auth=auth, plan=plan, home=str(folder.parent))) + "\n")
+                if marker().startswith("browser-"):
+                    print("Open the following link to authenticate the ACP server: https://invalid.test/private-link", flush=True)
+                    continue
+                if marker().startswith("unsupported-"):
+                    send(jsonrpc="2.0", id=row["id"], error=dict(code=-32603, message="Unsupported method"))
+                    continue
         elif method == "logout":
             assert not turn
             signed_in("agy").unlink()
@@ -378,13 +405,13 @@ OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 s
     model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
     inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
     fork_session_v1 fresh_session_v1 plan_switch_resume_v1 voice_sessions_v1 push_hints_v1 voice_session_resume_v1
-    voice_inputs_v1 renew_hints_v1 antigravity_acp_v1 compute_jobs_v1
+    voice_inputs_v1 renew_hints_v1 antigravity_plan_v1 antigravity_acp_v1 compute_jobs_v1
     plan_usage_v1""".split()
 if sys.platform == "darwin":
     OFFERED.remove("compute_jobs_v1")  # jobs of the Pool run on Linux only
 # Jobs, prompts and accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
-             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1", "compute_jobs_v1",
+             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_plan_v1", "antigravity_acp_v1", "compute_jobs_v1",
              "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1",
              "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1"}
 # An older hub answers these with 404. Without push the runner asks on a timer,

@@ -64,6 +64,8 @@ pub struct Session {
     pub plan_limits: std.json.Value = .Null,
     pub resume_method: str = "",
     pub acp_managed: bool = false,
+    pub acp_method: str = "oauth-personal",
+    pub acp_own: bool = false,
     pub acp_conversation: str = "",
     pub acp_restore: str = "",
     pub acp_owed: bool = false,
@@ -460,6 +462,13 @@ pub fn receive(mut s: Session, line: str) -> Batch {
         if s.harness == "codex" && s.confirmed {
             let late = std.json.Value.parse(line) ?? .Null
             codex_idle(mut s, mut b, late)
+        }
+        return b
+    }
+    if s.harness == "antigravity" && line.starts_with("Open the following link to authenticate the ACP server: ") {
+        if s.acp_method == "oauth-personal" {
+            failure(mut s, mut b, "Authentication required: Antigravity asked for a Google sign-in in a browser",
+                r#","class":"permission_error","code":"authentication_failed","retryable":false"#)
         }
         return b
     }

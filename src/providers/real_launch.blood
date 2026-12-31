@@ -466,6 +466,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     t.real.masks = [t.real.token.clone()]
     t.real.login = ""
     t.real.home = ""
+    if t.plan_home.starts_with("real-turns/agy-") { t.plan_home = "" }
     t.real.plan = ""
     t.real.plan_file = ""
     t.real.names = []
@@ -491,6 +492,10 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let (plan, payable) = real_plan(t, runtime)
     if !payable {
         real_fail(mut t.real, "The attempt's provider credential is unavailable", false)
+        return
+    }
+    if runtime == "antigravity" && turn_plan(t.attempt, runtime).is_object() && !plan.is_object() {
+        real_fail(mut t.real, "The selected Antigravity plan was not delivered", false)
         return
     }
     if !voice_plan(t, plan, runtime) {
@@ -523,19 +528,13 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         real_fail(mut t.real, "The turn's folder could not be prepared", false)
         return
     }
-    let extra = runner.catalog.manifest_environment(t.real.harness)
-    let signed_in = !t.real.home.is_empty()
-    // A sign-in from the hub is kept in files, and only this storage finds it.
-    let in_files = signed_in || (runtime == "antigravity" && agy_files("$operator/.gemini"))
-    for name in extra.keys_view() {
-        // File storage belongs to a plan's private home. The operator's own
-        // sign-in may be in the keychain.
-        if runtime == "antigravity" && !in_files && name != "AGY_CLI_DISABLE_AUTO_UPDATE" { continue }
-        vars.insert(name.clone(), extra.lookup(name) ?? "")
-    }
     if runtime == "antigravity" {
-        vars.insert("PYTHONUNBUFFERED", "1")
-        if !signed_in { t.real.home = "$operator/.gemini" }
+        let plan_login = !t.real.home.is_empty()
+        if !plan_login { t.real.home = "$operator/.gemini" }
+        agy_environment(mut vars, t.real.home, plan_login)
+    } else {
+        let extra = runner.catalog.manifest_environment(t.real.harness)
+        for name in extra.keys_view() { vars.insert(name.clone(), extra.lookup(name) ?? "") }
     }
     if runtime == "pi" {
         t.real.home = "${t.real.root}/pi-sessions/${t.bot}"
@@ -626,6 +625,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     let lent = string(plan, "source") == "attempt"
     let value = string(plan, "value")
     for secret in secret_parts(value) { t.real.masks.push(secret.clone()) }
+    if runtime == "antigravity" {
+        if !agy_install(mut pool, mut t, vars, plan) { return refused }
+        return ""
+    }
     let external = string(json(value), "auth_mode") == "chatgptAuthTokens"
     let folder = if lent && !external { "real-turns/${t.id}/$runtime" } else { "subscriptions/$id/$bot/$runtime" }
     let result = plan_sign_in(mut vars, plan, runtime, "${t.real.root}/$folder")
@@ -738,6 +741,10 @@ priv fn real_session(mut t: Turn) needs { Local, std.sys.Fs } {
     if !t.real.active { return }
     t.provider.input_names = session_uuid(random_name())[0..24].clone()
     t.provider.home = empty_or(t.real.home, ".")
+    if t.provider.harness == "antigravity" {
+        t.provider.acp_own = t.real.plan.is_empty()
+        t.provider.acp_method = agy_method(t.real.vars, !t.provider.acp_own)
+    }
     t.provider.cwd = t.real.folder.clone()
     t.provider.codex_login = if t.provider.harness == "codex" { t.real.login.clone() } else { "" }
     t.provider.own_settings = t.provider.harness == "codex" && own_codex_servers(t.real)
@@ -862,6 +869,10 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
 // A child that prints a value it was given must not publish it.
 priv fn child_line(mut t: Turn, line: str) -> str {
     if !t.real.active { return line.clone() }
+    // An interactive sign-in URL has no place in a turn or its capture.
+    if t.provider.harness == "antigravity" && line.starts_with("Open the following link to authenticate the ACP server: ") {
+        return "Open the following link to authenticate the ACP server: [redacted]"
+    }
     veil_learn(mut t.veil, t.real.masks)
     let shown = veil_hide(line, t.veil.forms)
     if t.provider.codex_login.is_empty() { shown } else { signed_token_mask(shown) }

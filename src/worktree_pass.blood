@@ -187,7 +187,7 @@ priv fn look_inside(mut out: std.json.Value, mut step: str, mut w: TaskCheckout,
     }
     if !unready {
         step = "catch up its moved branch"
-        catch_up_branch(full, w.env)
+        catch_up_branch(full, w.env, w.link)
     }
     step = "read its changes"
     put(mut out, "state", .Str(if unready { "pending" } else { "present" }))
@@ -449,7 +449,7 @@ priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, s
     let metadata = checkout_metadata(w.workspace, "${w.workspace}/${w.path}")
     let saved = if trouble.is_empty() { head } else { string(row, "known") }
     save_copy_note(metadata, trouble, c.late, saved)
-    if output("{\"copied\":${trouble.is_empty()}}") { 0 } else { 1 }
+    if output(flight_reply("{\"copied\":${trouble.is_empty()}}", 0)) { 0 } else { 1 }
 }
 
 // ---- The hub's actions ----
@@ -630,6 +630,7 @@ priv fn save_memory(p: WorkPass) needs { std.sys.Fs } {
 priv fn worktree_pass(name: str) -> u8
     needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, runner.worktrees.MergeGit } {
     let ask = json(input())
+    flight_collect(ask)
     let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
     if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the worktree check could not start: $trouble") }
@@ -676,7 +677,7 @@ priv fn worktree_pass(name: str) -> u8
     }
     save_memory(p)
     let told = "{\"reports\":[${std.text.join(reports, ",")}],\"due\":[${std.text.join(due, ",")}],\"waiting\":[${std.text.join(waiting, ",")}],\"rows\":${p.links.len()}}"
-    if output(told) { 0 } else { 1 }
+    if output(flight_reply(told, 16)) { 0 } else { 1 }
 }
 
 test "a low disk hurries only removals the hub asked for and did not give up" {

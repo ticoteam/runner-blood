@@ -12,7 +12,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from full_real_scheduler import SECRET, attempt, base, fixture, runner, until  # noqa: E402
+from full_real_scheduler import Repository, SECRET, attempt, base, fixture, runner, until  # noqa: E402
 
 
 def summary(root, *options, config=None, expected=0):
@@ -78,12 +78,33 @@ def turns(sample):
                     "saved", "flushed", "complete_posted", "done"} <= phases.keys(), turn
             assert re.search(rf"timing mark=done attempt={name} mono_ms=\d+ wall_ms=\d+",
                              (hub.root / "run.log").read_text())
+        assert recorded["flight-claude"]["runtime"] == "claude"
         phases = recorded["flight-claude"]["phases"]
         assert phases["claude_spawned"] <= phases["claude_init"] <= phases["claude_result"]
         report = summary(hub.root, "--since=1h", config=hub.config)
         assert "Turns: 2" in report and "demo pi completed" in report, report
         for text in [SECRET, "case=split", base.RUNNER_TOKEN, "granted-claude-token", "-attempt-token"]:
             assert text not in path.read_text() + report
+
+
+def slow_git():
+    """A long status call in the folder helper is reported without private command arguments."""
+    with fixture() as hub:
+        Repository(hub)
+        hub.turns = [attempt(hub, "flight-git", "pi", "unseen")]
+        path = hub.state / "flight.ndjson"
+        with runner(hub) as process:
+            until(hub, (hub.root / "looking").exists, process=process)
+            time.sleep(2.1)
+            (hub.root / "finish").touch()
+            until(hub, lambda: "flight-git" in hub.completions and hub.offered is not None
+                  and any(x["kind"] == "runner.git" and x["verb"] == "status" for x in rows(path)),
+                  process=process)
+            stop(process)
+        record = next(x for x in rows(path) if x["kind"] == "runner.git" and x["verb"] == "status")
+        assert record["repo"] == "bot-demo" and record["code"] == 0 and record["ms"] >= 2000
+        assert set(record) == {"v", "kind", "ts", "repo", "verb", "code", "ms"}
+        assert SECRET not in path.read_text()
 
 
 def rotate():
@@ -133,6 +154,7 @@ def archived():
 if __name__ == "__main__":
     archived()
     turns("--sample" in sys.argv)
+    slow_git()
     rotate()
     disabled()
     print("Live flight recording, rotation, opt-out and archive summaries passed")

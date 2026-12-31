@@ -1,0 +1,30 @@
+// scripts/tico-computer reads these files even if the hub is unavailable.
+// The launch directory is the private state directory by this point.
+namespace runner
+
+priv fn computer_revision() needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return }
+    let root = install_path()
+    if !root.is_empty() {
+        let reply = work_git_for(root, folder_alone(), ["rev-parse", "HEAD"], 10)
+        let head = reply.out.trim().clone()
+        if reply.ok && head.len() == 40 && commit_id(head) {
+            let row = std.json.object()
+            row.push("revision", .Str(head))
+            row.push("version", .Str(program_version()))
+            row.push("started", std.json.Value.from_u64(wall_s()))
+            if replace_private("$state/runner-revision", row.finish().encode()) { return }
+        }
+    }
+    // A previous checkout must never stand in for this one.
+    let _ = try std.sys.Fs.remove("runner-revision")
+}
+
+priv fn computer_heartbeat(ready: std.json.Value) needs { Local, std.sys.Fs } {
+    let state = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return }
+    // Only accepted posts advance the marker. Timer ticks, a suppressed
+    // duplicate and a failed contact do not mean the hub saw us.
+    let _ = replace_private("$state/heartbeat", "")
+    let runtimes = field(ready, "runtimes")
+    if runtimes.is_object() { let _ = replace_private("$state/runtimes.json", runtimes.encode()) }
+}

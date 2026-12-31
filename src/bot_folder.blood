@@ -1492,6 +1492,7 @@ priv fn folder_alone_here(main: str) -> bool needs { Local, std.sys.Clock, std.s
 priv fn folder_command(text: str) -> u8
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let ask = json(text)
+    flight_collect(ask)
     let what = string(ask, "what")
     if !string(ask, "main").starts_with("/") { return usage_error("expected a request from the runner") }
     let paths = texts(field(ask, "checkouts"))
@@ -1525,5 +1526,5 @@ priv fn folder_command(text: str) -> u8
         _ => std.json.Value.Null,
     }
     if reply.is_null() { return usage_error("expected a request from the runner") }
-    if output(reply.encode()) { 0 } else { 1 }
+    if output(flight_reply(reply.encode(), 0)) { 0 } else { 1 }
 }

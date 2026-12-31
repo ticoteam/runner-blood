@@ -93,3 +93,19 @@ int32_t dev_screen_write(int32_t fd, const uint8_t *buf, size_t len) {
     return screen_progress(send(fd, buf, len, MSG_NOSIGNAL));
 }
 void dev_screen_close(int32_t fd) { if (fd >= 0) close(fd); }
+
+/* Pin each private folder between uses. The startup sweep (including
+ * an older Rust process's sweep) recognizes open descriptors. */
+int32_t dev_screen_hold(const char *path, size_t n) {
+    char name[PATH_MAX] = {0};
+    if (!n || n >= sizeof name || memchr(path, 0, n)) return -1;
+    memcpy(name, path, n);
+    return open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+}
+int32_t dev_screen_ready(const char *path, size_t n) {
+    char name[PATH_MAX] = {0};
+    if (!n || n >= sizeof name || memchr(path, 0, n)) return 0;
+    memcpy(name, path, n);
+    struct stat st;
+    return !lstat(name, &st) && S_ISSOCK(st.st_mode) && st.st_uid == geteuid();
+}

@@ -224,11 +224,12 @@ priv fn worktree_say(mut d: WorktreeDesk, note: str) needs { std.sys.Stdio } {
     if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: $note") }
 }
 
-priv fn pass_over(mut d: WorktreeDesk, step: str, now: u64) -> bool needs { std.sys.Stdio } {
+priv fn pass_over(mut d: WorktreeDesk, step: str, now: u64) -> bool needs { Local, std.sys.Stdio } {
     let said: std.json.Value = .Null
     if step == "done" {
         for line in real_run_text(d.run).lines() { if !line.is_empty() { said = json(line) } }
     }
+    flight_read(said)
     d.next = now + PASS_BUSY
     if !field(said, "reports").is_array() {
         worktree_say(mut d, "could not look at this computer's task worktrees; trying again")
@@ -294,6 +295,7 @@ priv fn copies_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, now: u64
     let i: u64 = 0
     while i < d.copies.len() {
         if real_run_step(mut d.copies[i].run, now) == "waiting" { i += 1; continue }
+        flight_read(json(real_run_text(d.copies[i].run)))
         real_run_stop(mut d.copies[i].run)
         let _ = d.copies.try_remove(i)
         // The next look reports the copy, or why there is none.
@@ -311,7 +313,7 @@ priv fn copies_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, now: u64
         ask.push("masks", json(masks))
         ask.push("row", row)
         let copy = CopyRun { link: string(row, "id"), run: RealRun {} }
-        if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, pass_vars(), ask.finish().encode(), now + COPY_RUN) {
+        if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, pass_vars(), flight_request(ask.finish().encode()), now + COPY_RUN) {
             d.copies.push(move copy)
         }
     }
@@ -372,7 +374,7 @@ priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, l
     d.wanted = false
     d.next = now + PASS_BUSY
     d.run = RealRun {}
-    d.busy = real_run_open(mut d.run, own_program(), ["worktree-pass"], d.root, pass_vars(), words, now + PASS_LIMIT)
+    d.busy = real_run_open(mut d.run, own_program(), ["worktree-pass"], d.root, pass_vars(), flight_request(words), now + PASS_LIMIT)
     d.acting = d.busy && !d.taken.is_empty()
     if !d.busy { worktree_say(mut d, "could not start the check of this computer's task worktrees") }
     false

@@ -427,15 +427,21 @@ priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
     }
     let release = flag(o.action, "release")
     let metadata = asked_git(full, w.env, ["rev-parse", "--path-format=absolute", "--git-dir"])?
-    let merge = runner.worktrees.clear_merge(full, metadata, release)
+    let (merge, conflicts) = runner.worktrees.clear_merge(full, metadata, release)
     if !merge.is_empty() { fail kept(merge) }
+    if conflicts is .Some(count) {
+        let row = std.json.object()
+        row.push("link", .Str(w.link.clone()))
+        row.push("conflicted_paths", std.json.Value.from_u64(count))
+        flight_event("worktree_merge_aborted", row.finish())
+    }
     // A tree left on a computer its bot no longer runs on is never worked in
     // here again. What Git ignores in it is moved beside it just before it
     // goes. For any other tree such files are a reason to keep it.
     let moved = moved_checkout(o.detail)
     let ignored = kept_ignored(full, w.env)?
     if !moved && !ignored.is_empty() { fail kept("kept: ignored files") }
-    catch_up_branch(full, w.env)
+    catch_up_branch(full, w.env, w.link)
     let dirty = !asked_git(full, w.env, ["status", "--porcelain"])?.is_empty()
     let wip = wip_branch(w)
     if defaults.contains(wip) { fail kept("Snapshot branch matches the default branch; kept worktree") }

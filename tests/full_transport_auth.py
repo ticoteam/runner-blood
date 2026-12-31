@@ -353,6 +353,36 @@ def running(root, path, program=RUNNER, **extra):
             process.wait()
 
 
+def check_local_status():
+    """The status script reads these files from a separate process."""
+    with home() as root, serving() as hub:
+        path = register(root, hub)
+        state = path.parent / "state-live-1"
+        install = root / "install"
+        install.mkdir()
+        def git(*args):
+            return subprocess.run(["/usr/bin/git", *args], cwd=install, env=environment(root),
+                                  check=True, text=True, capture_output=True, timeout=10).stdout.strip()
+        git("init", "-q")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "start")
+        started = int(time.time())
+        with running(root, path, TICO_ROOT=str(install)) as proc:
+            wait_for(proc, lambda: (state / "runtimes.json").exists(), 30, "local status")
+            marker = state / "heartbeat"
+            assert marker.stat().st_mtime >= started and hub.requests("runners/heartbeat")
+            row = json.loads((state / "runner-revision").read_text())
+            assert row["revision"] == git("rev-parse", "HEAD") and row["version"] and row["started"] >= started
+            runtimes = (state / "runtimes.json").read_text()
+            assert isinstance(json.loads(runtimes), dict) and TOKEN not in runtimes
+            for name in ("runner-revision", "runtimes.json", "heartbeat"):
+                assert mode(state / name) == 0o600
+        (install / ".git").rename(root / "saved")
+        hub.seen.clear()
+        with running(root, path, TICO_ROOT=str(install)) as proc:
+            wait_for(proc, lambda: hub.requests("runners/heartbeat"), 30, "standalone run")
+            assert not (state / "runner-revision").exists()
+
+
 def check_outage():
     with home() as root, serving() as hub:
         path = register(root, hub, claim_work=True)
@@ -558,7 +588,7 @@ def check_service():
 
 assert "TICO_SYNTHETIC" not in os.environ
 for check in (check_https_enrollment, check_enrollment_answers, check_commands, check_run_migrations,
-              check_outage, check_update, check_follow, check_service):
+              check_local_status, check_outage, check_update, check_follow, check_service):
     check()
     print("ok", check.__name__, flush=True)
 print("PASS real-mode TLS, enrollment, commands, upgrades, outage backoff, self-update and service files")

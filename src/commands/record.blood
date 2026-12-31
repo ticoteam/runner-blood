@@ -76,7 +76,7 @@ priv fn flight_git(fields: std.json.Value) -> (str, str) {
     match verb {
         "log" | "clone" | "fetch" | "diff" | "push" | "commit" | "status" | "checkout" | "merge" |
         "add" | "worktree" | "rev-parse" | "ls-files" | "show" | "reset" | "config" | "branch" |
-        "merge-tree" | "merge-file" | "update-ref" | "commit-tree" | "write-tree" | "ls-tree" |
+        "remote" | "ls-remote" | "read-tree" | "reflog" | "merge-base" | "check-ref-format" | "merge-tree" | "merge-file" | "update-ref" | "commit-tree" | "write-tree" | "ls-tree" |
         "for-each-ref" | "hash-object" | "fsck" | "symbolic-ref" | "rebase" | "cherry-pick" => (verb, repo),
         _ => ("other", repo),
     }
@@ -95,10 +95,14 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
 // Shared allowlist. A full result, provider frame, or command line must never
 // reach a flight file, even if a caller adds another field to a report.
 pub fn flight_line(kind: str, fields: std.json.Value) -> str needs { std.sys.Clock } {
+    flight_line_at(kind, fields, (std.time.wall_ns() / 1_000_000).to_f64() / 1000.0)
+}
+
+pub fn flight_line_at(kind: str, fields: std.json.Value, stamp: f64) -> str {
     let out = std.json.object()
     out.push("v", std.json.Value.from_u64(1))
     out.push("kind", .Str(kind.clone()))
-    out.push("ts", std.json.Value.from_f64((std.time.wall_ns() / 1_000_000).to_f64() / 1000.0))
+    out.push("ts", std.json.Value.from_f64(stamp))
     match kind {
         "runner.start" => {
             if field(fields, "pid").as_u64().is_some() { out.push("pid", field(fields, "pid")) }
@@ -139,9 +143,21 @@ pub fn flight_line(kind: str, fields: std.json.Value) -> str needs { std.sys.Clo
             out.push("repo", .Str(repo))
             let code = field(fields, "code")
             if code.as_i64().is_some() { out.push("code", code) } else { out.push("code", .Null) }
-            if !fault.is_empty() { out.push("fault", .Str(fault)) }
+            if fault == "io" || fault == "timeout" || fault == "stopped" { out.push("fault", .Str(fault)) }
         },
-        "runner.worktree_merge_aborted" => {
+        "worktree_caught_up" => {
+            let link = text(fields, "link")
+            if !identifier(link) { return "" }
+            out.push("link", .Str(link))
+            for key in ["from", "to"] {
+                let hash = text(fields, key)
+                if hash.len() != 40 && hash.len() != 64 { return "" }
+                let bytes: [u8] = hash
+                for c in bytes { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" } }
+                out.push(key, .Str(hash))
+            }
+        },
+        "worktree_merge_aborted" | "runner.worktree_merge_aborted" => {
             let link = token(fields, "link")
             if !link.is_empty() { out.push("link", .Str(link)) }
             out.push("conflicted_paths", std.json.Value.from_u64(number(fields, "conflicted_paths")))
@@ -162,4 +178,23 @@ priv fn write_records(config: std.json.Value) -> (u8, str) needs { std.sys.Fs, s
         if record(config, text(rows[i], "kind"), rows[i]) { written += 1 }
     }
     (0, "{\"written\":$written}")
+}
+
+test "flight rows keep the measured facts without the surrounding provider or Git payload" {
+    let report = json(r#"{"attempt":"a1","runtime":"pi","outcome":"completed","bot":"demo","settled":true,"total_ms":21,"heard_ms":3,"text":"PRIVATE","phases":{"claimed":0,"first_text":13,"PRIVATE":14,"done":21}}"#)
+    let line = flight_line_at("runner.turn", report, 100.25)
+    let turn = json(line)
+    assert !line.contains("PRIVATE") && number(turn, "v") == 1
+    assert text(turn, "attempt") == "a1" && yes(turn, "settled") && number(turn, "heard_ms") == 3
+    assert number(field(turn, "phases"), "first_text") == 13
+    let short = json(r#"{"ms":1999,"code":1,"argv":["git","fetch","PRIVATE"]}"#)
+    assert flight_line_at("runner.git", short, 100.25).is_empty()
+    let late = json(r#"{"ms":20,"fault":"io","argv":["git","-C","/PRIVATE/demo","-c","PRIVATE","fetch","PRIVATE"],"stderr":"PRIVATE"}"#)
+    let call = flight_line_at("runner.git", late, 100.25)
+    assert !call.contains("PRIVATE") && text(json(call), "repo") == "demo" && text(json(call), "verb") == "fetch"
+    assert text(json(call), "fault") == "io" && field(json(call), "code").is_null()
+    assert flight_line_at("runner.heartbeat", json(r#"{"ok":true,"ms":999}"#), 100.25).is_empty()
+    let failure = json(r#"{"ok":false,"ms":90,"status":503,"tries":2,"code":"busy","detail":"PRIVATE"}"#)
+    let beat = flight_line_at("runner.heartbeat", failure, 100.25)
+    assert !beat.contains("PRIVATE") && number(json(beat), "status") == 503 && number(json(beat), "tries") == 2
 }

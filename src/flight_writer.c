@@ -152,8 +152,11 @@ static void *write_flight(void *unused) {
             pthread_cond_timedwait(&changed, &guard, &until);
         }
     }
-    close(state_dir);
+    int dir = state_dir;
     state_dir = -1;
+    pthread_mutex_unlock(&guard);
+    close(dir);
+    pthread_mutex_lock(&guard);
     queue.finished = 1;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&guard);
@@ -181,7 +184,44 @@ void dev_flight_count(uint64_t turns) {
     pthread_mutex_unlock(&guard);
 }
 
+/* Helpers can run as a bot. They never open or inherit the journal.
+ * A single, bounded list of events goes back with the normal helper reply. */
+static char collected[16384];
+static size_t used;
+static int collecting;
+
+void dev_flight_collect(void) { collecting = 1; }
+
+uint64_t dev_flight_collected(char *out, size_t room) {
+    size_t count = used;
+    used = 0;
+    if (count > room) return 0;
+    memcpy(out, collected, count);
+    return count;
+}
+
+uint64_t dev_flight_wall_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000L;
+}
+
+int32_t dev_flight_enabled(void) {
+    pthread_mutex_lock(&guard);
+    int32_t enabled = state_dir >= 0 && !queue.stopping;
+    pthread_mutex_unlock(&guard);
+    return enabled;
+}
+
 void dev_flight_send(const char *row, size_t size) {
+    if (collecting) {
+        if (size && size < LINE_SIZE && used + size + 1 <= sizeof collected) {
+            if (used) collected[used++] = ',';
+            memcpy(collected + used, row, size);
+            used += size;
+        }
+        return;
+    }
     pthread_mutex_lock(&guard);
     if (state_dir >= 0 && !queue.stopping) {
         char *line = NULL;

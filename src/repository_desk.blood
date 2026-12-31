@@ -329,6 +329,7 @@ priv fn bring_base(mut row: std.json.Value, repo: std.json.Value, workspace: str
 // and token on its input.
 priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let ask = json(input())
+    flight_collect(ask)
     let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
     if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the repositories could not be looked at: $trouble") }
@@ -357,7 +358,8 @@ priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.C
         if !is_present("$root/${repository_folder(list[i].name)}") { put(mut list[i].row, "partial", .Bool(true)) }
     }
     if !save_bases(list) { return give_up("could not save the state of this computer's repositories; free disk space and check permissions") }
-    if !output(told_bases(list, false)) { return 1 }
+    let initial = told_bases(list, false)
+    if !output(initial) { return 1 }
     for i in 0..list.len() {
         let left = moment(list[i].row, "left_at")
         if left == 0 || now < left + BASE_KEPT_FOR || string(list[i].row, "state") == "removed" { continue }
@@ -375,7 +377,7 @@ priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.C
         }
     }
     let _ = save_bases(list)
-    if output(told_bases(list, due_base(list, wall_s()) is .Some(_))) { 0 } else { 1 }
+    if output(flight_reply(told_bases(list, due_base(list, wall_s()) is .Some(_)), initial.len() + 1)) { 0 } else { 1 }
 }
 
 // ---- The run loop's side ----
@@ -441,6 +443,7 @@ priv fn repository_desk_tick(mut d: RepositoryDesk, open: bool, now: u64) -> boo
         let said = told_repositories(real_run_text(d.run))
         let changed = repositories_heard(mut d, said)
         if step == "waiting" { return changed }
+        flight_read(said)
         real_run_stop(mut d.run)
         d.busy = false
         if step != "done" && !d.complained { std.sys.Stdio.eprintln("Tico runner: could not look at this computer's repositories; trying again") }
@@ -457,7 +460,7 @@ priv fn repository_desk_tick(mut d: RepositoryDesk, open: bool, now: u64) -> boo
     ask.push("workspace", .Str(d.workspace.clone()))
     ask.push("fresh", .Bool(d.fresh))
     d.run = RealRun {}
-    d.busy = real_run_open(mut d.run, own_program(), ["repository-pass"], d.root, pass_vars(), ask.finish().encode(), now + BASE_LIMIT)
+    d.busy = real_run_open(mut d.run, own_program(), ["repository-pass"], d.root, pass_vars(), flight_request(ask.finish().encode()), now + BASE_LIMIT)
     d.wanted = false
     d.fresh = false
     d.next = now + BASE_LOOK

@@ -59,7 +59,11 @@ priv fn accept_features(mut r: Reporting, reply: Reply) {
         r.features = field(reply.body, "features")
         r.answered = true
         r.version = string(reply.body, "version")
-    } else if reply.status == 404 || reply.status == 405 { r.version = "" }
+    } else if reply.status == 404 || reply.status == 405 {
+        r.version = ""
+        // Legacy hubs reject the screen fields in readiness.
+        r.features = without_field(without_field(r.features, "screen_v1"), "screen_displays_v1")
+    }
 }
 
 // What a real heartbeat says of the program, once the hub has named a release.

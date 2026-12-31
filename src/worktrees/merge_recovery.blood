@@ -240,14 +240,14 @@ priv fn recover_untouched_merge(name: str, task: str, release: bool, keep_ignore
 
 // A checkout of a real task. Its two folders may be named in full. An empty
 // answer means that no merge is open any more; other text says why it stays.
-pub fn clear_merge(path: str, metadata: str, release: bool) -> str needs { std.sys.Fs, std.sys.Process, MergeGit } {
-    if !(std.sys.Fs.exists("$metadata/MERGE_HEAD") ?? true) { return "" }
-    if release { return merge_refusal(true) }
-    let _ = clear_untouched(path, metadata) catch {
-        Refusal { detail } => return detail.clone(),
-        std.sys.IoError { .. } => return merge_refusal(false),
+pub fn clear_merge(path: str, metadata: str, release: bool) -> (str, Option<u64>) needs { std.sys.Fs, std.sys.Process, MergeGit } {
+    if !(std.sys.Fs.exists("$metadata/MERGE_HEAD") ?? true) { return ("", .None) }
+    if release { return (merge_refusal(true), .None) }
+    let result = clear_untouched(path, metadata) catch {
+        Refusal { detail } => return (detail.clone(), .None),
+        std.sys.IoError { .. } => return (merge_refusal(false), .None),
     }
-    ""
+    ("", .Some(result.conflicted_paths))
 }
 
 // The caller has seen MERGE_HEAD. Only when every proof below succeeds does

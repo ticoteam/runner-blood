@@ -39,11 +39,14 @@ priv fn screen_close_client(mut c: ScreenClient) needs { Local, std.sys.Fs } {
     }
 }
 
-priv fn screen_upgrade(mut ch: Channel, port: u64, id: str, token: str, now: u64) -> bool needs { Local } {
-    if !live_mode() || !identifier(id) || id.contains(".") || token.is_empty() { return false }
-    for c in std.bytes.of_str(token) { if c < 32 || c > 126 { return false } }
+priv fn screen_upgrade(mut ch: Channel, port: u64, id: str, now: u64) -> bool needs { Local } {
+    if !live_mode() || !identifier(id) || id.contains(".") { return false }
     let path = "/api/v2/runners/me/screen/$id/ws"
-    let headers = "Authorization: Bearer $token\r\nUser-Agent: Tico-Client/0.2.1\r\n"
+    let room = std.bytes.Bytes.zeroed(4300)
+    let size = Local.channel_authorization(mut room.slice_mut(0, 4300))
+    if size <= 0 { return false }
+    let headers = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+    if headers.is_empty() { return false }
     ch.screen = true
     open_channel(mut ch, port, path, headers, now)
 }
@@ -99,7 +102,7 @@ priv fn screen_pump(mut c: ScreenClient, mut scratch: std.bytes.Bytes, now: u64)
     true
 }
 
-priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, token: str, now: u64, mut scratch: std.bytes.Bytes) -> bool
+priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
     if now >= c.opened + 3660000 || !d.up || c.attempt != d.attempt { return false }
     if c.fd < 0 {
@@ -113,7 +116,7 @@ priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, tok
         }
         c.fd = Local.screen_connect(c.socket, pid)
         if c.fd < 0 { return true }
-        if !screen_upgrade(mut c.channel, port, c.id, token, now) { return false }
+        if !screen_upgrade(mut c.channel, port, c.id, now) { return false }
     }
     if c.server.child is .Some(child) { if Local.exited(child) != 0 { return false } }
     screen_pump(mut c, mut scratch, now)
@@ -155,7 +158,7 @@ priv fn screen_invited(mut clients: ScreenClients, row: std.json.Value, primary:
 }
 
 priv fn screen_viewers(mut clients: ScreenClients, primary: ScreenDisplay, turns: Vec<ScreenDisplay>, active: Vec<Turn>,
-                       port: u64, token: str, feed: Feed, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+                       port: u64, feed: Feed, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
     if feed.screen_wake { clients.due = 0 }
     if clients.call.handle.is_some() || (now >= clients.due && now >= clients.started + 100) {
         if clients.call.handle.is_none() {
@@ -178,11 +181,11 @@ priv fn screen_viewers(mut clients: ScreenClients, primary: ScreenDisplay, turns
     while i < clients.live.len() {
         let keep = false
         if clients.live[i].attempt.is_empty() {
-            keep = screen_client_tick(mut clients.live[i], primary, port, token, now, mut scratch)
+            keep = screen_client_tick(mut clients.live[i], primary, port, now, mut scratch)
         } else {
             for d in turns {
                 if d.attempt != clients.live[i].attempt || !screen_active(d, active, now) { continue }
-                keep = screen_client_tick(mut clients.live[i], d, port, token, now, mut scratch)
+                keep = screen_client_tick(mut clients.live[i], d, port, now, mut scratch)
                 break
             }
         }
@@ -204,7 +207,7 @@ priv fn screen_update(mut s: ScreenDesk, mut active: Vec<Turn>, config: std.json
         s.report = move report
     }
     if flag(s.report, "available") {
-        screen_viewers(mut s.viewers, s.primary, s.turns, active, port, string(config, "token"), feed, now, mut scratch)
+        screen_viewers(mut s.viewers, s.primary, s.turns, active, port, feed, now, mut scratch)
     } else if changed { screen_disconnect(mut s.viewers) }
     changed
 }

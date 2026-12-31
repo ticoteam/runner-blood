@@ -90,7 +90,7 @@ priv fn branch_forward(folder: str, env: Vec<str>, branch: str, target: str) nee
 // while the files are still those of the old one, which reads as edits that
 // undo the move. Only when every file is exactly the old commit's are they
 // brought up to date, as a checkout would.
-priv fn catch_up_branch(path: str, env: Vec<str>) needs { Local, std.sys.Process } {
+priv fn catch_up_branch(path: str, env: Vec<str>, link: str) needs { Local, std.sys.Process } {
     let branch = work_git(path, env, ["symbolic-ref", "-q", "HEAD"])
     let head = work_git(path, env, ["rev-parse", "--verify", "-q", "HEAD"])
     if !branch.ok || !head.ok { return }
@@ -102,7 +102,13 @@ priv fn catch_up_branch(path: str, env: Vec<str>) needs { Local, std.sys.Process
     for line in past.out.lines() { if line.trim() == last { held = true } }
     if !past.ok || !held || !work_git(path, env, ["diff", "--cached", "--quiet", last.clone(), "--"]).ok ||
         !work_git(path, env, ["diff", "--quiet", "--"]).ok { return }
-    let _ = work_git(path, env, ["read-tree", "-m", "-u", last, now])
+    if work_git(path, env, ["read-tree", "-m", "-u", last.clone(), now.clone()]).ok {
+        let row = std.json.object()
+        row.push("link", .Str(link.clone()))
+        row.push("from", .Str(last.clone()))
+        row.push("to", .Str(now.clone()))
+        flight_event("worktree_caught_up", row.finish())
+    }
 }
 
 // The branch as origin has it now, fetched. An empty answer means that origin

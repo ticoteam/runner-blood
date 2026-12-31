@@ -81,6 +81,7 @@ These two are on `ai-commands`.
 | Removing an account from a computer | Merged |
 | The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
+| Antigravity plans, Gemini keys and Agent Platform | [Registered ACP tests](../tests/real_antigravity.py) exercise method selection, a switch from legacy to unified sign-in, and a revision change. Keeping the thread ID alone loses the conversation on a new plan. The command needs access to its conversation folder and index, while each plan keeps its login private. |
 | Voice sessions, resume and input hints | Implemented in real mode. [Registered call checks](../tests/real_voice.py) cover subscription requirements, long notes, interruptions and accounting. The shared loop already handled speech in fixtures. The real HTTP path capped a query-bearing input poll at 64 KiB, and settlement dropped the filtered token events. |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
@@ -97,7 +98,6 @@ These two are on `ai-commands`.
 | Another computer as the exit for models or the browser | L |
 | The computer's screen, and a virtual display for a turn | L |
 | Burst machines | L |
-| A second Antigravity plan, and Antigravity by a Gemini key or the Agent Platform | M |
 | Claude managed by an organisation | M |
 | Moving an older computer's secrets into the vault | M |
 | Certificates from the macOS keychain, and an embedded root list | M |

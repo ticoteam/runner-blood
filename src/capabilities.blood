@@ -35,8 +35,6 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     let missing: Vec<str> = [
         // No provider starts through another exit here.
         "model_exit_v1", "model_exit_claude_v1", "model_exit_codex_v1", "browser_exit_v1",
-        // Antigravity plans share one file.
-        "antigravity_plan_v1",
         // Prepared checkouts run in fixtures only.
         "burst_preparation_v1", "burst_lease_v1",
         "relay_hints_v1",
@@ -60,6 +58,7 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     }
     if !flag(config, "claim_work") || !flag(field(field(config, "synthetic"), "installed"), "antigravity") {
         missing.push("antigravity_acp_v1")
+        missing.push("antigravity_plan_v1")
     }
     missing
 }
@@ -67,25 +66,26 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
 // Antigravity's turns are offered as soon as its command is here, and no
 // longer once it is gone.
 priv fn offer_antigravity(mut n: Negotiation, here: bool) {
-    let name = "antigravity_acp_v1"
-    if here != n.unavailable.contains(name) { return }
-    let missing: Vec<str> = []
-    for other in n.unavailable {
-        if other != name { missing.push(other.clone()) }
+    for name in ["antigravity_acp_v1", "antigravity_plan_v1"] {
+        if here != n.unavailable.contains(name) { continue }
+        let missing: Vec<str> = []
+        for other in n.unavailable {
+            if other != name { missing.push(other.clone()) }
+        }
+        if !here { missing.push(name.clone()) }
+        n.unavailable = missing
     }
-    if !here { missing.push(name.clone()) }
-    n.unavailable = missing
 }
 
 test "Antigravity is offered from its install to its removal" {
     let n = Negotiation { unavailable: ["antigravity_acp_v1", "other"] }
     offer_antigravity(mut n, false)
-    assert n.unavailable.len() == 2
+    assert n.unavailable.len() == 3 && n.unavailable.contains("antigravity_plan_v1")
     offer_antigravity(mut n, true)
     offer_antigravity(mut n, true)
     assert n.unavailable.len() == 1 && n.unavailable[0] == "other"
     offer_antigravity(mut n, false)
-    assert n.unavailable.len() == 2 && n.unavailable[1] == "antigravity_acp_v1"
+    assert n.unavailable.len() == 3 && n.unavailable[1] == "antigravity_acp_v1" && n.unavailable[2] == "antigravity_plan_v1"
 }
 
 // The Connect protocol and managed turns must both be enabled locally.

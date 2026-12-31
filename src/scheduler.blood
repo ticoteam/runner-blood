@@ -1053,7 +1053,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     } else { let _ = runner.commands.record(config, "runner.heartbeat", fields) }
                 }
                 if ok {
-                    if live && !quiet { vouch(mut reporting) }
+                    if live && !quiet {
+                        vouch(mut reporting)
+                        computer_heartbeat(round.readiness)
+                    }
                     if prepared_burst(field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     if newly_ready(mut claims_clock, field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, false) }
                     jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
@@ -1228,12 +1231,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     retire(mut pool)
                 }
                 settle_detached(db, mut pool, active[i].id, active[i].synced)?
-                let ms = now_us() / 1000 - active[i].claimed_ms
+                let finished_at = now_us() / 1000
+                let ms = finished_at - active[i].claimed_ms
                 let bot = std.json.encode(active[i].bot)
-                let host = std.json.encode(active[i].provider.harness)
+                let harness = active[i].provider.harness.clone()
+                let host = std.json.encode(if live && harness == "claude-code" { "claude" } else { harness.clone() })
                 let outcome = std.json.encode(active[i].outcome)
                 let fields = json("{\"bot\":$bot,\"runtime\":$host,\"outcome\":$outcome,\"total_ms\":$ms}")
-                active[i].timing.mark("done", now_us() / 1000)
+                active[i].timing.mark("done", finished_at)
                 if trace_marks { log_flight_marks(mut active[i], trace_start) }
                 let report = active[i].timing.finish(fields)
                 if live {

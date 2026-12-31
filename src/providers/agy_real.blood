@@ -1,0 +1,125 @@
+namespace runner
+
+// Only the turn's grants select an alternative to a Google account. A plan
+// uses its own login, even when a tool was also given a Google key.
+priv fn agy_method(vars: Map<str, str>, plan: bool) -> str {
+    if plan { return "oauth-personal" }
+    if !(vars.lookup("GEMINI_API_KEY") ?? "").trim().is_empty() { return "gemini-api-key" }
+    for key in ["GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"] {
+        if !(vars.lookup(key) ?? "").trim().is_empty() { return "agent-platform" }
+    }
+    let vertex = (vars.lookup("GOOGLE_GENAI_USE_VERTEXAI") ?? "").trim()
+    if vertex == "1" || std.text.eq_ignore_ascii_case(vertex, "true") { return "agent-platform" }
+    "oauth-personal"
+}
+
+priv fn agy_environment(mut vars: Map<str, str>, home: str, plan: bool) {
+    let dropped: Vec<str> = []
+    for name in vars.keys_view() {
+        if name.starts_with("AGY_ACP_") || (plan && name.starts_with("AGY_")) { dropped.push(name.clone()) }
+    }
+    for name in dropped { let _ = vars.remove(name) }
+    for name in ["BROWSER", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_UNIFIED_LOGIN"] { let _ = vars.remove(name) }
+    if plan { drop_competing(mut vars, "antigravity") }
+    let google = agy_method(vars, plan) == "oauth-personal"
+    let extra = runner.catalog.manifest_environment("antigravity")
+    for name in extra.keys_view() {
+        if name == "SSH_CONNECTION" && (!google || (!plan && !(vars.lookup(name) ?? "").is_empty())) { continue }
+        if name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && !google { continue }
+        vars.insert(name.clone(), extra.lookup(name) ?? "")
+    }
+    vars.insert("GEMINI_HOME", home.clone())
+    vars.insert("PYTHONUNBUFFERED", "1")
+}
+
+priv fn agy_token(value: str) -> bool {
+    let root = json(value)
+    let token = if field(root, "token").is_object() { field(root, "token") } else { root.clone() }
+    !string(token, "access_token").is_empty() || !string(token, "refresh_token").is_empty()
+}
+
+// Keep the bot's conversations and optional rules and skills through a
+// plan switch. Its regular settings and login must stay outside this home.
+priv fn agy_links(folder: str, operator: str) -> bool needs { Local, std.sys.Fs } {
+    if !operator.starts_with("/") || !keep_conversations(folder, "antigravity", operator, "") { return false }
+    for name in ["AGENTS.md", "GEMINI.md", "config/skills.json", "config/skills", "antigravity-cli/skills",
+                 "antigravity-cli/annotations", "antigravity-cli/implicit", "antigravity-cli/knowledge"] {
+        let origin = "$operator/.gemini/$name"
+        if (try std.sys.Fs.lstat(origin)) is .Err(_) { continue }
+        let path = "$folder/$name"
+        let parent = std.path.parent(path) ?? folder
+        let parts = name.split("/")
+        if !skill_dir(parent) || Local.keep_link(parent, parts[parts.len()-1], origin, 0) != 1 { return false }
+    }
+    true
+}
+
+// Only a matching parked thread keeps the private sign-in. Simultaneous
+// turns, plan changes and revisions get distinct files. The keeper retains
+// each folder until the last process using it has gone.
+priv fn agy_install(mut pool: Pool, mut t: Turn, vars: Map<str, str>, plan: std.json.Value) -> bool
+    needs { Local, std.sys.Fs } {
+    let id = string(plan, "id")
+    let value = string(plan, "value")
+    let revision = number(plan, "revision", 0)
+    let file = string(plan, "file")
+    if !plan_identifier(id) || value.len() > 65536 || !agy_token(value) || !string(plan, "env").is_empty() ||
+        !string(plan, "home_env").is_empty() || (!file.is_empty() && file != "antigravity-cli/antigravity-oauth-token") { return false }
+    let expected = turn_plan(t.attempt, "antigravity")
+    if expected.is_object() && string(expected, "id") != id { return false }
+    let user = turn_user(t)
+    let identity = "agy:$id:$revision:${digest_bytes(value)}"
+    let folder = ""
+    if string(plan, "source") != "attempt" && !t.provider.session_id.is_empty() {
+        for child in pool.children {
+            if child.thread != t.provider.session_id || child.session.harness != "antigravity" { continue }
+            for slot in pool.homes {
+                if slot.owner == "real" && slot.plan == identity && slot.bot == user && slot.path == child.plan_home {
+                    folder = slot.path.clone()
+                }
+            }
+        }
+    }
+    if folder.is_empty() {
+        if !real_open_folder(mut pool) { return false }
+        folder = "real-turns/agy-${random_name()}"
+        std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
+        pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: user, runtime: "antigravity", plan: identity })
+        if !skill_dir("$folder/antigravity-cli") { return false }
+        for entry in agy_sign_in(value) {
+            if !plan_file(folder, entry.path, entry.content) { return false }
+        }
+    }
+    if !plain_folder(".", "$folder/antigravity-cli") || !agy_links(folder, vars.lookup("HOME") ?? "") { return false }
+    let login = agy_saved(folder)
+    if !agy_token(login) { return false }
+    for secret in secret_parts(login) { t.real.masks.push(secret.clone()) }
+    if string(plan, "source") == "attempt" { t.real.private_files = true }
+    t.plan_home = folder.clone()
+    t.real.home = "${t.real.root}/$folder"
+    t.real.plan_revision = revision
+    t.real.plan = id
+    true
+}
+
+test "an Antigravity plan outranks the turn's keys and Agent Platform" {
+    let vars: Map<str, str> = []
+    vars.insert("GOOGLE_GENAI_USE_VERTEXAI", "false")
+    assert agy_method(vars, false) == "oauth-personal"
+    for key in ["GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI"] {
+        vars.insert(key.clone(), " True ")
+        assert agy_method(vars, false) == "agent-platform"
+        let _ = vars.remove(key)
+    }
+    vars.insert("GOOGLE_API_KEY", "cloud")
+    vars.insert("GEMINI_API_KEY", "key")
+    vars.insert("AGY_UNIFIED_LOGIN", "0")
+    assert agy_method(vars, false) == "gemini-api-key"
+    agy_environment(mut vars, "/own", false)
+    assert !vars.contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !vars.contains("AGY_UNIFIED_LOGIN")
+    assert agy_method(vars, true) == "oauth-personal"
+    agy_environment(mut vars, "/turn", true)
+    assert !vars.contains("GOOGLE_API_KEY") && !vars.contains("GEMINI_API_KEY")
+    assert vars.lookup("GEMINI_HOME") == .Some("/turn") && vars.lookup("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == .Some("1")
+    assert agy_token(r#"{"token":{"refresh_token":"granted"}}"#) && !agy_token(r#"{"token":{}}"#)
+}

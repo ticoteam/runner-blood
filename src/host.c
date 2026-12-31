@@ -2222,6 +2222,18 @@ static int live_token(char *out, size_t cap) {
     return to > from;
 }
 
+/* A WebSocket upgrade goes over the registered hub's CONNECT_ONLY
+ * transport, so curl's ordinary HTTP header list isn't sent. Resolve
+ * registration references here too, at the moment of upgrade. */
+int32_t dev_channel_authorization(uint8_t *buf, size_t cap) {
+    char token[4200];
+    if (!live.active || !live.token[0] || !live_token(token, sizeof token)) return 0;
+    for (size_t i = 0; token[i]; ++i)
+        if ((unsigned char)token[i] < 32 || (unsigned char)token[i] >= 127) return 0;
+    int n = snprintf((char *)buf, cap, "Authorization: Bearer %s\r\nUser-Agent: Tico-Client/0.2.1\r\n", token);
+    return n > 0 && (size_t)n < cap ? n : 0;
+}
+
 static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer) {
     static const char stream[] = "runners/me/events?";
     int events = pn >= sizeof stream - 1 && !memcmp(path, stream, sizeof stream - 1);

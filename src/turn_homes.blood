@@ -1,7 +1,7 @@
 namespace runner
 
-// Only the synthetic provider gets this directory. It contains a decimal
-// revision, never a vendor login. Bind its lifetime to the actual process.
+// The keeper binds each directory to the lifetime of its process. Only
+// synthetic homes use the decimal revision marker below.
 priv struct TurnHome {
     path: str
     owner: str
@@ -193,7 +193,7 @@ priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { L
 }
 
 priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { Local, std.sys.Fs } {
-    if !pool.turn_homes || !t.channel.endpoint.model.attempt.is_empty() { return true }
+    if t.real.active || !pool.turn_homes || !t.channel.endpoint.model.attempt.is_empty() { return true }
     let runtime = usage_runtime(host)
     if !home_offers(t.attempt) || !switch_home(mut pool, mut t, runtime) { return false }
     let old = t.plan_home.clone()

@@ -354,7 +354,9 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     } else if id == 0 || id != s.pending { return }
     let result = value(m, "result")
     let error = value(m, "error")
-    if !error.is_null() {
+    // Some commands reject the method name but can still open the
+    // computer's own session. A company plan must authenticate explicitly.
+    if !error.is_null() && !(s.stage == "authenticate" && s.acp_own) {
         if s.stage == "session/resume" || s.stage == "session/load" {
             let code = value(error, "code").as_i64() ?? 0
             let evidence = lower(error.encode())
@@ -383,7 +385,8 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             let minor = std.num.parse_u64(version[1]) ?? 0
             s.can_steer = major > 1 || (major == 1 && minor >= 5)
         }
-        rpc(mut s, mut b, "authenticate", r#"{"methodId":"oauth-personal"}"#)
+        let method_id = std.json.encode(s.acp_method)
+        rpc(mut s, mut b, "authenticate", "{\"methodId\":$method_id}")
     } else if stage == "authenticate" {
         let fresh = acp_id(s).is_empty()
         if !fresh && s.resume_method.is_empty() { acp_recover(mut s, mut b) }

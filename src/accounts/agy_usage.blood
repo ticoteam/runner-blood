@@ -80,8 +80,7 @@ priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs
 // A real turn's home still holds the sign-in it used. The read gets a copy.
 priv fn agy_usage_real(mut host: AgyUsage, t: Turn, now: u64) needs { Local, std.sys.Fs } {
     if !t.admitted || t.provider.harness != "antigravity" || t.real.plan.is_empty() || t.real.home.is_empty() { return }
-    let base = "${t.real.home}/antigravity-cli/antigravity-oauth-token"
-    let login = bot_text(base) ?? (bot_text("$base-unified") ?? "")
+    let login = agy_saved(t.real.home)
     if login.is_empty() || !agy_usage_due(mut host.last, t.real.plan, now) { return }
     host.live = true
     host.queue.push(AgyUsageJob { plan: t.real.plan.clone(), attempt: t.id.clone(), revision: t.real.plan_revision, unified: false,

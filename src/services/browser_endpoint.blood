@@ -103,7 +103,7 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     if bytes.len < pos+2 { return 0 }
     let code = bytes[pos]
     let size = bytes[pos+1].to_u64()
-    if size > 127 || (code != 130 && size > 125) { return -1 }
+    if size > 127 || (code != 130 && !(code == 129 && ch.screen) && size > 125) { return -1 }
     let body = pos+2
     if size == 127 {
         if ch.endpoint.model.attempt.is_empty() && !ch.screen { return -1 }
@@ -126,6 +126,7 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     message.push_bytes(bytes[body..body+size])
     ch.input = move rest
     ch.offset = 0
+    if ch.screen && code == 129 { return 1 }
     if code == 130 && !ch.endpoint.model.attempt.is_empty() {
         model_response(mut ch.endpoint, message.view_of())
         if ch.endpoint.model.complete { ch.stage = "ending" }
