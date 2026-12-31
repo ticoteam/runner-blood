@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One functional shard on a fresh Tico Cloud remote-run VM (setup=rust).
-# After bootstrap, pass old|rust|blood and shard 1..6 or clis. Never time workloads.
+# After bootstrap, pass old|rust|blood and shard 1..7 or clis. Never time workloads.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = self-hosted
 test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
@@ -8,7 +8,7 @@ test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
 test "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64
 test -n "${RUNNER_TEMP:-}"
 case "${1:-}" in old|rust|blood) ;; *) exit 2 ;; esac
-[[ "${2:-}" =~ ^([1-6]|clis)$ ]] || exit 2
+[[ "${2:-}" =~ ^([1-7]|clis)$ ]] || exit 2
 cd "$(dirname "$0")/.."
 old=975f3542995bfadd5a729e461fe0a5568e2b037e
 current=995d5ccbcec0dd7545181745e7b6becce4fae029

@@ -2096,9 +2096,12 @@ def computer_key_signs_codex_in(company):
     computer.stop()
     chat.start()
     # The Rust runner does not even ask for the key while such a login is there.
-    eventually(lambda: (company.reference or handed(chat)) and report(chat) == "ready", 60, "the computer was never given its key")
+    eventually(lambda: (company.rust_layout or handed(chat)) and report(chat) == "ready", 60,
+               "the computer did not report its existing login")
     time.sleep(5)
     chat.stop()
+    if company.rust_layout:
+        assert not handed(chat), "the runner requested a key despite the existing ChatGPT login"
     hub.call("DELETE", f"model-subscriptions/{others}?confirm=1")
     chat.start()
     time.sleep(15)
@@ -2143,8 +2146,9 @@ def operator_key_signs_codex_in(company):
     computer.stop()
     hub.change("INSERT INTO model_login_cleared(runner_id,runtime,profile,cleared_at,cleared_by,clear_key) "
                "VALUES(?,'codex','',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'human:ana',1)", computer.id)
-    if company.reference:
-        # The Rust runner does not ask the hub while such a key is there. The app tells it with a sign-out.
+    if company.rust_layout:
+        # Rust tests persistence after a local sign-out. The hub cannot
+        # schedule a logout while offline. Blood also reads the clear flag.
         (secrets / "_signed_out.json").write_text('["codex"]')
         (computer.home / ".codex/auth.json").unlink()
     computer.start()
