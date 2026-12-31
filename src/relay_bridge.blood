@@ -115,16 +115,16 @@ priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool need
     relay_send(mut desk, RelayHolder { id: t.id.clone(), owner: t.id.clone(), ask }, now)
 }
 
-priv fn relay_send(mut desk: RelayDesk, holder: RelayHolder, now: u64) -> bool needs { Local } {
+priv fn relay_send(mut desk: RelayDesk, move holder: RelayHolder, now: u64) -> bool needs { Local } {
     let text = holder.ask.encode()
     if desk.seats.is_empty() {
         // One that has just stopped is started by the tick, with every lease.
-        if now < desk.again { desk.holders.push(holder); return true }
+        if now < desk.again { desk.holders.push(move holder); return true }
         if !relay_start(mut desk, now) { relay_lost(mut desk, now); return false }
     }
     desk.seats[0].used = now
     if Local.frame(desk.seats[0].child, text) < 0 { relay_lost(mut desk, now) }
-    desk.holders.push(holder)
+    desk.holders.push(move holder)
     true
 }
 
