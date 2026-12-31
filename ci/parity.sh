@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run from the pinned Blood checkout, after ci/bootstrap.sh on a fresh
+# Tico Cloud VM. Never start a throughput or latency test from this script.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+test "${RUNNER_ENVIRONMENT:-}" = self-hosted
+test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
+test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+test "${RUNNER_OS:-}" = Linux
+test -n "${RUNNER_TEMP:-}"
+test -z "${TICO_SYNTHETIC:-}"
+cd "$(dirname "$0")/.."
+git rev-parse HEAD
+blood --version
+blood check
+runner="$RUNNER_TEMP/runner"
+blood build --release runner.main -o "$runner"
+
+# Report independent failures together. A timeout, an unavailable system
+# component or a failed test must all keep this check red.
+failed=()
+check() {
+    local name="$1"
+    shift
+    echo "::group::$name"
+    if timeout --kill-after=30s 12m "$@"; then
+        echo "PASS $name"
+    else
+        failed+=("$name")
+        echo "::error::$name failed"
+    fi
+    echo "::endgroup::"
+}
+suite() {
+    local name="$1"
+    shift
+    check "$name" python3 -B "tests/$name.py" "$runner" "$@"
+}
+check unit blood test
+suite full_transport_auth
+suite commands
+suite flight_live --sample
+suite real_screen
+suite real_voice
+suite agy_plan
+suite real_antigravity
+suite real_managed_claude
+suite full_providers_login
+suite bot_folder
+if ! command -v Xvfb || ! command -v x11vnc || ! command -v openbox; then
+    check package-index sudo -n apt-get -qq update
+    check screen-packages sudo -n apt-get install -qy --no-install-recommends xvfb x11vnc openbox
+fi
+suite real_screen_host
+if (( ${#failed[@]} )); then
+    printf 'Failed checks: %s\n' "${failed[*]}"
+    exit 1
+fi
