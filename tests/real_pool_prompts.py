@@ -120,12 +120,22 @@ def codex(home):
 
 
 def claude(home):
-    assert not (home / ".credentials.json").exists()
-    assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "prompt-fixture-claude"
+    source = json.loads(sys.stdin.read())
+    credentials = home / ".credentials.json"
+    if source == dict(task="claude-login"):
+        root = Path(sys.argv[0]).resolve().parent.parent
+        assert home.is_absolute() and root in credentials.resolve().parents
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+        assert "ANTHROPIC_BASE_URL" not in os.environ
+        assert json.loads(credentials.read_text()) == dict(claudeAiOauth=dict(accessToken="prompt-fixture-claude-login"))
+        (root / "prompt-login-home").write_text(str(home))
+    else:
+        assert source == dict(task="claude")
+        assert not credentials.exists()
+        assert os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "prompt-fixture-claude"
     assert "ANTHROPIC_API_KEY" not in os.environ
     assert sys.argv[sys.argv.index("--tools") + 1] == ""
-    assert json.loads(sys.stdin.read()) == dict(task="claude")
-    print(json.dumps(dict(type="result", subtype="success", result=json.dumps(dict(ask="claude")))))
+    print(json.dumps(dict(type="result", subtype="success", result=json.dumps(dict(ask=source["task"])))))
 
 
 commands = {"agy": ("GEMINI_HOME", agy), "codex": ("CODEX_HOME", codex), "claude": ("CLAUDE_CONFIG_DIR", claude)}
@@ -133,7 +143,8 @@ name = Path(sys.argv[0]).name
 if name in commands:
     variable, command = commands[name]
     folder = Path(os.environ.get(variable, ""))
-    if folder.parent.parent.name == "pool-prompts":
+    # Rust gives file-based Claude logins a separate subscription config directory.
+    if folder.parent.parent.name == "pool-prompts" or (name == "claude" and Path.home().parent.parent.name == "pool-prompts"):
         command(folder)
     else:
         plain = Path(sys.argv[0]).resolve().parent.parent / "plain/bin" / name
@@ -150,7 +161,7 @@ def run(legacy):
             exe = hub.root / "bin" / program
             shutil.copy(__file__, exe)
             exe.chmod(0o700)
-        cases = ["claude", "codex", "legacy", "unified", "tool", "permission", "log", "quota", "missing"] if not legacy else ["legacy"]
+        cases = ["claude", "claude-login", "codex", "legacy", "unified", "tool", "permission", "log", "quota", "missing"] if not legacy else ["legacy"]
         queue, answers = list(cases), {}
         original = hub.answer
         route = "runner-inbox-rewrites" if legacy else "runner-pool-prompts"
@@ -175,6 +186,11 @@ def run(legacy):
                     model = "claude-haiku-5-5"
                     del plan["file"]
                     plan.update(runtime=name, kind="claude_token", env="CLAUDE_CODE_OAUTH_TOKEN", value="prompt-fixture-claude")
+                elif name == "claude-login":
+                    model = "claude-haiku-5-5"
+                    login = dict(claudeAiOauth=dict(accessToken="prompt-fixture-claude-login"))
+                    plan.update(runtime="claude", kind="claude_login", file=".credentials.json",
+                                home_env="CLAUDE_CONFIG_DIR", value=json.dumps(login))
                 return 200, dict(job=dict(id=name, model=model, subscription=plan, system="Return JSON",
                                           source=json.dumps(dict(task=name))))
             if path == route + "/complete":
@@ -190,8 +206,10 @@ def run(legacy):
         log = base.runs(hub, lambda: len(answers) == len(cases), seconds=65)
         assert "pool_prompt_v1" in hub.offered and list(answers) == cases
         for case in cases:
-            expected = json.dumps(dict(ask=case)) if case in {"claude", "codex", "legacy", "unified"} else None
+            expected = json.dumps(dict(ask=case)) if case in {"claude", "claude-login", "codex", "legacy", "unified"} else None
             assert answers[case] == expected, (case, answers[case])
+        if not legacy:
+            assert not Path((hub.root / "prompt-login-home").read_text()).exists()
         assert not (hub.state / "pool-prompts").exists()
         base.absent(hub, log, "prompt-fixture-")
 
