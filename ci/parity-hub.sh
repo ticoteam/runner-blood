@@ -98,6 +98,11 @@ for shard in "${@:2}"; do
         rust_binary "$old"
         other=("$RUNNER_TEMP/$old/runner")
     fi
+    if [[ "$1" == blood && "$shard" == 6 ]]; then
+        if ! python3 -B tests/real_background_restart.py "$runner"; then
+            failed+=("completion-replay")
+        fi
+    fi
     echo "Begin $1 shard $shard"
     if ! python3 -B tests/parity_hub.py "$runner" "$1" "$shard" "${other[@]}"; then
         failed+=("$shard")
