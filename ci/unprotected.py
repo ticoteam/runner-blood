@@ -31,7 +31,8 @@ CUTS = [
     ("src/repository_desk.blood", "if Local.users_on() == 2 { own_turn_users() }", "if Local.users_on() == 9 { own_turn_users() }", 1),
     ("src/spare_tree.blood", "folders_in_use(other, other)", "folders_in_use(0, 0)", 1),
     # A task's worktree that goes between turns: whose rights that has, and in the image whether a program works in it.
-    ("src/session_sweep.blood", "Local.act(session_user(tree.bot))", 'Local.act("")', 1),
+    # Not both in the image: there Git looks at no worktree for the runner itself, and it would stay for that reason.
+    ("src/session_sweep.blood", "if kind == 1 { bot.clone() }", 'if kind == 1 { "" }', 1),
     ("src/session_sweep.blood", 'if Local.users_on() == 2 { ask.push("other_user"', 'if Local.users_on() == 9 { ask.push("other_user"', 1),
     # Whose rights the runner reads an agent's bot.yaml with, and takes back what its watcher wrote.
     ("src/watch_desk.blood", "Local.act(bot)", 'Local.act("")', 3),

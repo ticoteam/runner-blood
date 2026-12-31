@@ -336,6 +336,12 @@ priv fn retry_pause(attempt: u64, draw: u64) -> u64 {
     std.num.min<u64>(wait, 5000000) + (draw % 65536) * 200000 / 65535
 }
 
+// Many runners lose the same hub at once. This keeps the next tries of their
+// turns apart, by up to a fifth of a second as the old runner did.
+priv fn retry_spread(at: u64) -> u64 needs { Local } {
+    if live_mode() { stream_entropy(at) * 200000 / 65535 } else { 0 }
+}
+
 // An operator command waits out a short outage of a real hub. Every try carries
 // the same key, so a reply lost on the way cannot repeat the change. A fixture
 // still sees exactly one request.
