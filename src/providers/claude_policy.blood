@@ -1,0 +1,206 @@
+// What an organization, or a project, allows Claude Code on this computer.
+// Claude reads the same files at every start and ends a turn that asks for
+// more, so the runner reads them first and asks only for what is left.
+namespace runner
+
+priv struct ClaudePolicy {
+    mode: str = "bypassPermissions"
+    // The organization's own list decides the MCP servers. Claude then refuses
+    // a list from anybody else, and also the flag that keeps others out.
+    company_mcp: bool = false
+}
+
+priv fn claude_company_folder(mac: bool) -> str {
+    if mac { "/Library/Application Support/ClaudeCode" } else { "/etc/claude-code" }
+}
+
+// Where these settings make Claude keep its own files.
+priv fn claude_own_folder(vars: Map<str, str>) -> str {
+    let own = vars.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    if !own.is_empty() { return own.clone() }
+    let home = vars.lookup("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.claude" }
+}
+
+priv fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let real = std.sys.Fs.resolve(a) ?? ""
+    !real.is_empty() && real == (std.sys.Fs.resolve(b) ?? "")
+}
+
+// A linked worktree uses the local settings of the checkout it was made from.
+// A bare repository has no such checkout, so its worktree keeps its own.
+priv fn claude_main_checkout(checkout: str) -> str needs { Local, std.sys.Fs } {
+    let first = (bot_text("$checkout/.git") ?? "").split("\n")[0].clone()
+    let named = (std.text.strip_prefix(first, "gitdir:") ?? "").trim().clone()
+    if named.is_empty() { return checkout.clone() }
+    let own = below(checkout, named)
+    let shared = (bot_text("$own/commondir") ?? "").trim().clone()
+    if shared.is_empty() { return checkout.clone() }
+    let common = std.sys.Fs.resolve(below(own, shared)) ?? ""
+    if common.ends_with("/.git") { parent_folder(common) } else { checkout.clone() }
+}
+
+// Claude keeps a project's local settings at the root of its checkout. It
+// works in the real folder, so a link is followed before looking upwards.
+priv fn claude_local_folder(cwd: str, home: str) -> str needs { Local, std.sys.Fs } {
+    let here = std.sys.Fs.resolve(cwd) ?? cwd.clone()
+    while !(std.sys.Fs.exists("$here/.git") ?? false) {
+        if here.is_empty() || here == "/" { return cwd.clone() }
+        here = parent_folder(here)
+    }
+    let root = claude_main_checkout(here)
+    if same_folder(home, root) { cwd.clone() } else { root }
+}
+
+// Every settings file that Claude reads with the sources a turn gives it. In
+// the home folder the project's files would be the person's own, which a turn
+// does not read. An empty `cwd` is a folder without a project.
+priv fn claude_rule_files(company: str, vars: Map<str, str>, cwd: str) -> Vec<str> needs { Local, std.sys.Fs } {
+    let files: Vec<str> = ["$company/managed-settings.json"]
+    let parts = "$company/managed-settings.d"
+    if (try std.sys.Fs.list(parts)) is .Ok(entries) {
+        for entry in entries { if entry.name.ends_with(".json") { files.push("$parts/${entry.name}") } }
+    }
+    let own = claude_own_folder(vars)
+    if !own.is_empty() { files.push("$own/remote-settings.json") }
+    if cwd.is_empty() { return files }
+    let home = vars.lookup("HOME") ?? ""
+    if !same_folder(home, cwd) { files.push("$cwd/.claude/settings.json") }
+    let local = claude_local_folder(cwd, home)
+    if !same_folder(home, local) { files.push("$local/.claude/settings.local.json") }
+    files
+}
+
+// Any one of the files can take a mode away, and none can give it back. One
+// that is missing or is not JSON takes nothing away, as for Claude itself.
+priv fn claude_policy(company: str, vars: Map<str, str>, cwd: str) -> ClaudePolicy needs { Local, std.sys.Fs } {
+    let bypass = true
+    let automatic = true
+    for file in claude_rule_files(company, vars, cwd) {
+        let rules = json(bot_text(file) ?? "")
+        let limits = field(rules, "permissions")
+        if string(limits, "disableBypassPermissionsMode") == "disable" { bypass = false }
+        if string(rules, "disableAutoMode") == "disable" || string(limits, "disableAutoMode") == "disable" { automatic = false }
+    }
+    let mode = if bypass { "bypassPermissions" } else if automatic { "auto" } else { "default" }
+    ClaudePolicy { mode, company_mcp: std.sys.Fs.exists("$company/managed-mcp.json") ?? false }
+}
+
+// Before the arguments of any new Claude process. A kept one is replaced when
+// this changes. A page works in an empty folder of its own.
+priv fn claude_limits(mut t: Turn, company: str) needs { Local, std.sys.Fs } {
+    if !t.real.active || t.provider.harness != "claude-code" { return }
+    let cwd = if page_request(t.attempt) { "" } else { t.real.folder.clone() }
+    let policy = claude_policy(company, t.real.vars, cwd)
+    t.provider.claude_mode = policy.mode.clone()
+    t.provider.claude_company_mcp = policy.company_mcp
+}
+
+// What a turn gets where the organization decides the servers: none of its
+// own, and one line in the runner's log that names them.
+priv fn company_servers(session: runner.providers.Session, mut choice: runner.services.LaunchChoice) {
+    if session.harness != "claude-code" || !session.claude_company_mcp || choice.servers.is_empty() { return }
+    let names: Vec<str> = []
+    if json(choice.servers) is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].is_object() { names.push(keys[i].clone()) } }
+    }
+    let list = std.text.join(names, ", ")
+    choice.rejected.push("this computer's managed-mcp.json decides the MCP servers; the turn runs without its own ($list)")
+    choice.servers = ""
+}
+
+test "a turn falls back from bypass where any setting Claude reads turns it off" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let ban = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}"
+        let repo = "$root/repo"
+        let company = "$root/company"
+        let home = "$root/home"
+        for folder in ["$repo/.git/worktrees/linked", "$repo/app", "$repo/.claude", "$root/linked", "$home/.claude",
+                       "$home/plan", "$company/managed-settings.d"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_durable("$root/linked/.git", "gitdir: $repo/.git/worktrees/linked\n", .Stable)?
+        std.sys.Fs.write_durable("$repo/.git/worktrees/linked/commondir", "../..\n", .Stable)?
+        let vars = env_file("HOME=$home")
+        let shared = "$repo/.claude/settings.json"
+        let local = "$repo/.claude/settings.local.json"
+        assert claude_policy(company, vars, repo).mode == "bypassPermissions"
+        // A setting that leaves it on, and a file that is not JSON.
+        std.sys.Fs.write_durable(shared, "{\"permissions\":{\"disableBypassPermissionsMode\":false}}", .Stable)?
+        std.sys.Fs.write_durable(local, "{not json", .Stable)?
+        assert claude_policy(company, vars, repo).mode == "bypassPermissions"
+
+        std.sys.Fs.write_durable(shared, ban, .Stable)?
+        assert claude_policy(company, vars, repo).mode == "auto"
+        assert claude_policy(company, vars, "").mode == "bypassPermissions"
+        for off in ["{\"disableAutoMode\":\"disable\"}", "{\"permissions\":{\"disableAutoMode\":\"disable\"}}"] {
+            std.sys.Fs.write_durable(local, off, .Stable)?
+            assert claude_policy(company, vars, repo).mode == "default"
+        }
+        // Without auto alone, nothing changes.
+        std.sys.Fs.remove(shared)?
+        assert claude_policy(company, vars, repo).mode == "bypassPermissions"
+
+        // Local settings are at the root of the main checkout.
+        std.sys.Fs.write_durable(local, ban, .Stable)?
+        for cwd in ["$repo/app", "$root/linked"] { assert claude_policy(company, vars, cwd).mode == "auto" }
+        std.sys.Fs.remove(local)?
+        assert claude_policy(company, vars, "$root/linked").mode == "bypassPermissions"
+
+        // The person's own settings are not read, in their home or elsewhere.
+        for name in ["settings.json", "settings.local.json"] { std.sys.Fs.write_durable("$home/.claude/$name", ban, .Stable)? }
+        for cwd in [home.clone(), repo.clone()] { assert claude_policy(company, vars, cwd).mode == "bypassPermissions" }
+
+        // The organization's files count everywhere, also those of a plan.
+        let remote = env_file("HOME=$home\nCLAUDE_CONFIG_DIR=$home/plan")
+        std.sys.Fs.write_durable("$home/plan/remote-settings.json", ban, .Stable)?
+        assert claude_policy(company, remote, repo).mode == "auto" && claude_policy(company, vars, repo).mode == "bypassPermissions"
+        // Nor is Claude asked for its models there: a start may run hooks.
+        assert claude_managed(remote, Local.darwin() == 1)
+        for file in ["$home/.claude/remote-settings.json", "$company/managed-settings.json", "$company/managed-settings.d/50-acme.json"] {
+            std.sys.Fs.write_durable(file, ban, .Stable)?
+            for cwd in ["", repo.clone(), home.clone()] { assert claude_policy(company, vars, cwd).mode == "auto" }
+            std.sys.Fs.remove(file)?
+        }
+        std.sys.Fs.write_durable("$company/managed-settings.d/notes.txt", ban, .Stable)?
+        assert claude_policy(company, vars, repo).mode == "bypassPermissions"
+    }
+}
+
+test "a turn passes no servers and no strict flag where the organization names them" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let ban = "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}"
+        let t = real_sample("claude-code")
+        t.real.folder = root.clone()
+        t.real.hub_tools = "/opt/runner"
+        claude_limits(mut t, "$root/company")
+        let args = runner.providers.arguments(t.provider)
+        let choice = turn_servers(t)
+        assert args.contains("--strict-mcp-config") && args.contains("bypassPermissions")
+        assert choice.servers.contains("tico") && choice.rejected.is_empty()
+
+        std.sys.Fs.make_dir_all("$root/company")?
+        std.sys.Fs.write_durable("$root/company/managed-mcp.json", "{\"mcpServers\":{}}", .Stable)?
+        std.sys.Fs.write_durable("$root/company/managed-settings.json", ban, .Stable)?
+        claude_limits(mut t, "$root/company")
+        args = runner.providers.arguments(t.provider)
+        choice = turn_servers(t)
+        t.provider.mcp = choice.servers.clone()
+        assert !args.contains("--strict-mcp-config") && !args.contains("bypassPermissions") && args.contains("auto")
+        assert args.contains("AskUserQuestion") && !real_argv("claude-code", t.provider).contains("--mcp-config")
+        assert choice.rejected.len() == 1 && choice.rejected[0].contains("managed-mcp.json") && choice.rejected[0].contains("(tico)")
+
+        // Another provider on the same computer keeps its servers.
+        let other = real_sample("codex")
+        other.real.folder = root.clone()
+        other.real.hub_tools = "/opt/runner"
+        claude_limits(mut other, "$root/company")
+        assert !other.provider.claude_company_mcp && turn_servers(other).servers.contains("tico")
+    }
+}

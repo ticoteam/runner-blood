@@ -40,6 +40,28 @@ priv fn meeting(a: std.json.Value) -> std.json.Value {
     field(field(msg, "refs"), "live_meeting")
 }
 
+// The hub can also dispatch a single spoken reply without a resident call.
+// Neither may silently switch to the computer's own login or an API key.
+priv fn voice_subscription(a: std.json.Value) -> bool {
+    flag(field(a, "config"), "voice_requires_subscription") || !string(meeting(a), "voice_call").is_empty()
+}
+
+// Check the actual delivery, not just the labels on the job. Like the hub,
+// older subscription deliveries omit billing unless the plan pays by API.
+priv fn voice_plan(t: Turn, plan: std.json.Value, runtime: str) -> bool {
+    if !voice_subscription(t.attempt) { return true }
+    if held_primary(t.attempt) || t.real.gateway || !plan.is_object() || string(plan, "runtime") != runtime ||
+        string(plan, "value").is_empty() || !plan_identifier(string(plan, "id")) { return false }
+    let offered = turn_plan(t.attempt, runtime)
+    if offered.is_object() && (string(offered, "id") != string(plan, "id") || string(offered, "billing") == "api") {
+        return false
+    }
+    let billing = string(plan, "billing")
+    let env = string(plan, "env")
+    if (!billing.is_empty() && billing != "subscription") || (!env.is_empty() && env != "CLAUDE_CODE_OAUTH_TOKEN") { return false }
+    string(meeting(t.attempt), "voice_call").is_empty() || runtime == "codex" || runtime == "claude"
+}
+
 priv fn voice_key(a: std.json.Value, default_key: str) -> str {
     let call = string(meeting(a), "voice_call")
     if call.is_empty() { return default_key.clone() }
@@ -193,6 +215,12 @@ priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.provide
     for raw in received.events {
         let event = json(raw)
         let kind = string(event, "kind")
+        // Speaking filters out ordinary transcript and usage rows, but the
+        // completion must bill every answer and every primer, even after a restart.
+        if kind == "tokens" {
+            metered(mut t, event)
+            continue
+        }
         if kind == "turn_failed" || kind == "turn_completed" {
             t.spent_in += t.provider.state.usage.input
             t.spent_out += t.provider.state.usage.output
@@ -279,8 +307,7 @@ priv fn prime_call(db: runner.storage.Db, mut t: Turn, raw: str)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let primer = raw.clone()
     // The hub may begin its own sentence with this instruction.
-    if t.provider.harness == "codex" && !primer.contains("answer in one or two short spoken sentences") &&
-        !primer.contains("Answer in one or two short spoken sentences") {
+    if t.provider.harness == "codex" && !std.text.ascii_lower_str(primer).contains("answer in one or two short spoken sentences") {
         primer = "For call replies, answer in one or two short spoken sentences.\n$primer"
     }
     if t.provider.harness == "claude-code" { t.provider.warm = true }
@@ -398,7 +425,7 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut s
         t.voice.poll_phase = phase.clone()
         t.poll_ms = now + call_interval(t.voice)
         t.polling.started = now_us()
-        t.polling.handle = Local.submit(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "")
+        t.polling.handle = Local.submit(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "voice-input:${random_name()}")
     }
     let .Some(handle) = t.polling.handle else { return }
     let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))

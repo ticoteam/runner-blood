@@ -318,7 +318,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             notice_rotation(mut pool, mut t)
         }
         // The hub is asked for the worktrees while the changes are looked over.
+        t.timing.mark("model_done", now_us() / 1000)
         let looked_over = scrub_turn(mut pool, mut t, now)
+        if looked_over { t.timing.mark("scrubbed", now_us() / 1000) }
         if t.pushes.is_none() { t.pushes = push_report(mut t, port, now, mut scratch) }
         if !looked_over || t.pushes.is_none() {
             if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -375,6 +377,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         let extra = if parent.is_empty() { "" } else { ",\"parent_message_id\":${std.json.encode(parent)}" }
         let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count$extra$source}"
         t.completion = db.finish(t.id, body)?
+        t.timing.mark("saved", now_us() / 1000)
         worked = true
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -602,6 +605,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let departures: Vec<runner.worktrees.Departed> = []
     let cleanup_spec = field(field(config, "synthetic"), "departed")
     let live = live_mode()
+    let trace_marks = live && host_env("TICO_RUNNER_TIMINGS") == "1"
+    let trace_start = now_us() / 1000
+    let trace_work: u64 = 0
     let browsers = browser_host(config)
     // Last of all, after the browsers were asked to close.
     defer bridge_farewell(mut browsers)
@@ -636,6 +642,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer desk_shut(mut desk)
     // Before the desk, whose folder it is in.
     defer close_shell(pool.tools)
+    defer screen_stop(mut pool.desktop)
     defer close_pool(mut pool)
     defer abandon(mut pool.care.call)
     defer abandon(mut pool.care.setup_call)
@@ -738,12 +745,18 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if live { discover_real(mut reporting, mut discovery, port, at, feed.live, mut scratch) }
             else { discover(mut reporting, mut discovery, port, config, at, mut scratch) }
             stream_tick(mut feed, port, at / 1000, mut scratch)
+            if trace_marks && feed.work_at != trace_work && feed.work_at != 0 {
+                trace_work = feed.work_at
+                log_flight_mark("heard", "-", trace_start, trace_work)
+            }
             if live && claims_open {
                 fetch_hints(mut fetches, mut feed, checkup.base.projects, negotiation.clock.snapshot, string(config, "runner_id"), at / 1000)
             }
             bridge_hint(mut bridge, mut feed)
             jobs_feed(mut jobs, feed, at / 1000)
-            screen_tick(mut screens, bridge, feed, active, at / 1000, mut scratch)
+            if live {
+                if screen_update(mut pool.desktop, mut active, config, reporting.features, feed, port, at / 1000, mut scratch) { beat_at = 0 }
+            } else { screen_tick(mut screens, bridge, feed, active, at / 1000, mut scratch) }
             feed.screen_wake = false
             account_hints(mut accounts, feed)
             harness_hints(mut harnesses, feed)
@@ -987,7 +1000,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
                 negotiation.plain = if live { work_plain(jobs.work) } else { flag(field(config, "synthetic"), "plain_probe") }
                 negotiation.burst = bridge.drain.burst
-                negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
+                let screen = if live { pool.desktop.report.clone() } else { json(runner.services.screen_report(bridge.services)) }
+                negotiation.screen = flag(screen, "available")
                 negotiation.computer_logins = computer_logins(config, list)
                 let running = jobs_running(jobs)
                 latest_profiles = runner.commands.reload_profiles(latest_profiles)
@@ -995,7 +1009,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, list))), report, mut disk, browsers.details)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, list, places))
                 let usage = usage_readiness(mut windows, prepared, config, list)
-                let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
+                let seen = browser_readiness(browsers, usage)
+                if screen.is_object() { seen = command_row(seen, "screen", screen) }
+                let ready = harness_readiness(harnesses, seen)
                 if live { ready = errors_readiness(trouble, probe_readiness(probes, checkup.base.root, ready)) }
                 harness_remember(mut harnesses, ready)
                 harnesses.company.grants = checkup.grants.clone()
@@ -1030,7 +1046,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if round.readied && !quiet {
                     let ms = (now_us() - round.began) / 1000
                     let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")
-                    let _ = runner.commands.record(config, "runner.heartbeat", fields)
+                    if live {
+                        if !ok || ms >= 1000 {
+                            flight_write("runner.heartbeat", command_row(fields, "code", .Str(failure_field(reply, "code"))))
+                        }
+                    } else { let _ = runner.commands.record(config, "runner.heartbeat", fields) }
                 }
                 if ok {
                     if live && !quiet { vouch(mut reporting) }
@@ -1113,6 +1133,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     if !duplicate && !db.seen(id)? {
                         acquired = true
                         let turn = claim_turn(db, attempt, negotiation.replay)?
+                        if feed.work_at > 0 && turn.claimed_ms >= feed.work_at && turn.claimed_ms - feed.work_at < 60000 {
+                            turn.heard_ms = .Some(turn.claimed_ms - feed.work_at)
+                        }
                         turn.channel.model_allowed = flag(field(config, "synthetic"), "model_channel")
                         turn.channel.model_lanes = number(field(config, "synthetic"), "model_lanes", 1)
                         bridge_claim(mut bridge, turn.attempt)
@@ -1123,6 +1146,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         let _ = runner.lifecycle.drain(mut bridge.drain, "register", id, turn.claimed_ms)
                         arm_renewal(port, mut turn, now_us() / 1000)
                         active.push(move turn)
+                        if live { Local.flight_count(active.len()) }
                         let _ = poll_delay(mut claims_clock, true)
                         claim_wake(mut claims_clock, at, false)
                         worked = true
@@ -1150,6 +1174,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if active[i].awaiting_lane && active[i].returning.is_empty() && active[i].outcome.is_empty() &&
                 !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && (assigned || !live) && !lane_occupied(active, i) &&
                 place_turn(mut active, i, mut pool, mut desk, mut fetches, jobs.publish, config, at / 1000) {
+                active[i].timing.mark("placed", now_us() / 1000)
                 bind_lane(db, mut active[i], config)?
                 load_goal_count(goal_counts, mut active[i])
             }
@@ -1167,6 +1192,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if active[i].done {
                 // Only its last push is still under way.
             } else if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
+            if trace_marks { log_flight_marks(mut active[i], trace_start) }
             // The model has its prompt now and has first call on the network.
             if active[i].place.behind && (active[i].admitted || active[i].done) {
                 active[i].place.behind = false
@@ -1208,8 +1234,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let outcome = std.json.encode(active[i].outcome)
                 let fields = json("{\"bot\":$bot,\"runtime\":$host,\"outcome\":$outcome,\"total_ms\":$ms}")
                 active[i].timing.mark("done", now_us() / 1000)
+                if trace_marks { log_flight_marks(mut active[i], trace_start) }
                 let report = active[i].timing.finish(fields)
-                let _ = runner.commands.record(config, "runner.turn", report)
+                if live {
+                    report = command_row(report, "attempt", .Str(active[i].id.clone()))
+                    report = command_row(report, "settled", .Bool(active[i].synced))
+                    if active[i].heard_ms is .Some(gap) { report = command_row(report, "heard_ms", std.json.Value.from_u64(gap)) }
+                    flight_write("runner.turn", report)
+                    Local.flight_count(active.len()-1)
+                } else { let _ = runner.commands.record(config, "runner.turn", report) }
                 if active[i].synced && !active[i].lease.lost && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
                     if !active[i].place.filed { let _ = publish_after(mut jobs.publish, active[i]) }
@@ -1272,7 +1305,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             real_accounts_watch(accounts.real)
-            let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
+            let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() && pool.desktop.viewers.live.is_empty() { 25000 } else { 2000 }
             // A pass may leave a ready source for later. Without this pause
             // that source would keep the loop spinning until then.
             if fruitless >= 8 { std.sys.Clock.sleep(std.time.millis(2)); fruitless = 0 }

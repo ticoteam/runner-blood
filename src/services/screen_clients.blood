@@ -1,0 +1,216 @@
+namespace runner
+
+// The session listing comes only from the registration's own hub. An
+// asynchronous answer is tied to the display identities at request time.
+priv struct ScreenClients {
+    call: Flight = Flight {}
+    due: u64 = 0
+    started: u64 = 0
+    owners: Vec<ScreenOwner> = []
+    live: Vec<ScreenClient> = []
+}
+
+priv struct ScreenClient {
+    id: str
+    display: str
+    attempt: str
+    socket: str
+    control: bool
+    server: ScreenProcess = ScreenProcess {}
+    fd: i32 = -1
+    opened: u64
+    channel: Channel = Channel {}
+}
+
+priv fn screen_disconnect(mut clients: ScreenClients) needs { Local, std.sys.Fs } {
+    abandon(mut clients.call)
+    for c in mut clients.live { screen_close_client(mut c) }
+    clients.live.clear()
+    clients.owners.clear()
+    clients.due = 0
+}
+
+priv fn screen_close_client(mut c: ScreenClient) needs { Local, std.sys.Fs } {
+    abandon(mut c.channel.transfer)
+    if c.fd >= 0 { Local.screen_close(c.fd); c.fd = -1 }
+    if !c.attempt.is_empty() {
+        screen_reap(mut c.server)
+        let _ = try std.sys.Fs.remove(c.socket)
+    }
+}
+
+priv fn screen_upgrade(mut ch: Channel, port: u64, id: str, token: str, now: u64) -> bool needs { Local } {
+    if !live_mode() || !identifier(id) || id.contains(".") || token.is_empty() { return false }
+    for c in std.bytes.of_str(token) { if c < 32 || c > 126 { return false } }
+    let path = "/api/v2/runners/me/screen/$id/ws"
+    let headers = "Authorization: Bearer $token\r\nUser-Agent: Tico-Client/0.2.1\r\n"
+    ch.screen = true
+    open_channel(mut ch, port, path, headers, now)
+}
+
+// Feed either side only as fast as the other can accept. No copies are
+// retained other than a single pending frame in each direction.
+priv fn screen_pump(mut c: ScreenClient, mut scratch: std.bytes.Bytes, now: u64) -> bool needs { Local } {
+    if c.channel.stage == "connect" || c.channel.stage == "upgrade" {
+        return channel_step(mut c.channel, now) >= 0
+    }
+    let .Some(handle) = c.channel.transfer.handle else { return false }
+    for _ in 0..8 {
+        let progress = false
+        if c.channel.sent < c.channel.output.len() {
+            let n = Local.channel_write(handle, c.channel.output.view_of()[c.channel.sent..c.channel.output.len()])
+            if n < 0 { return false }
+            c.channel.sent += n.to_u64()
+            progress = n > 0
+        }
+        if c.channel.sent == c.channel.output.len() {
+            if c.channel.stage == "close" { return false }
+            c.channel.output.clear()
+            c.channel.sent = 0
+            let n = Local.screen_read(c.fd, mut scratch.slice_mut(0, 65536))
+            if n < 0 { return false }
+            if n > 0 {
+                if !mask_bytes(mut c.channel, 130, scratch.view_of()[0..n.to_u64()]) { return false }
+                progress = true
+            }
+        }
+        if c.channel.endpoint.sent < c.channel.endpoint.reply.len() {
+            let n = Local.screen_write(c.fd, c.channel.endpoint.reply.view_of()[c.channel.endpoint.sent..c.channel.endpoint.reply.len()])
+            if n < 0 { return false }
+            c.channel.endpoint.sent += n.to_u64()
+            if n > 0 { progress = true }
+        }
+        if c.channel.endpoint.sent == c.channel.endpoint.reply.len() && c.channel.output.len() < 66000 {
+            c.channel.endpoint.reply.clear()
+            c.channel.endpoint.sent = 0
+            let parsed = pump_server(mut c.channel)
+            if parsed < 0 { return false }
+            if parsed == 0 {
+                let n = Local.channel_read(handle, mut scratch.slice_mut(0, 16384))
+                if n < 0 { return false }
+                if n > 0 {
+                    c.channel.input.push_bytes(scratch.view_of()[0..n.to_u64()])
+                    progress = true
+                }
+            } else { progress = true }
+        }
+        if !progress { break }
+    }
+    true
+}
+
+priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, token: str, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    if now >= c.opened + 3660000 || !d.up || c.attempt != d.attempt { return false }
+    if c.fd < 0 {
+        if now >= c.opened + 5000 { return false }
+        let pid = if c.control { d.control.pid } else { d.watcher.pid }
+        if !c.attempt.is_empty() {
+            if !screen_vnc(mut c.server, d.folder, c.display, c.socket, c.control, now) {
+                return c.server.child.is_some()
+            }
+            pid = c.server.pid
+        }
+        c.fd = Local.screen_connect(c.socket, pid)
+        if c.fd < 0 { return true }
+        if !screen_upgrade(mut c.channel, port, c.id, token, now) { return false }
+    }
+    if c.server.child is .Some(child) { if Local.exited(child) != 0 { return false } }
+    screen_pump(mut c, mut scratch, now)
+}
+
+priv fn screen_active(d: ScreenDisplay, active: Vec<Turn>, now: u64) -> bool {
+    if !d.up { return false }
+    for t in active {
+        if t.id == d.attempt && !t.done && !t.lease.done && !t.lease.stopped && !t.lease.lost && now < t.lease.deadline_ms { return true }
+    }
+    false
+}
+
+priv fn screen_target(row: std.json.Value) -> str {
+    let target = field(row, "display")
+    if target.is_null() || (target is .Str(_) && string(row, "display").is_empty()) { return "main" }
+    if screen_requested(string(row, "display")) is .Some(n) { return ":$n" }
+    ""
+}
+
+priv fn screen_invited(mut clients: ScreenClients, row: std.json.Value, primary: ScreenDisplay, turns: Vec<ScreenDisplay>, now: u64)
+    needs { Local } {
+    let id = string(row, "session_id")
+    if !identifier(id) || id.contains(".") { return }
+    for c in clients.live { if c.id == id { return } }
+    let display = screen_target(row)
+    let control = flag(row, "control")
+    if display == "main" {
+        let socket = if control { "${primary.folder}/control.sock" } else { "${primary.folder}/view.sock" }
+        clients.live.push(ScreenClient { id, display, socket, control, opened: now, attempt: "" })
+        return
+    }
+    for d in turns {
+        if !d.up || display != ":${d.number}" || !screen_held(clients.owners, display, d.attempt) { continue }
+        let socket = "${d.folder}/sess-${random_name()}.sock"
+        clients.live.push(ScreenClient { id, display, socket, control, opened: now, attempt: d.attempt.clone() })
+        return
+    }
+}
+
+priv fn screen_viewers(mut clients: ScreenClients, primary: ScreenDisplay, turns: Vec<ScreenDisplay>, active: Vec<Turn>,
+                       port: u64, token: str, feed: Feed, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    if feed.screen_wake { clients.due = 0 }
+    if clients.call.handle.is_some() || (now >= clients.due && now >= clients.started + 100) {
+        if clients.call.handle.is_none() {
+            clients.started = now
+            clients.owners.clear()
+            for d in turns {
+                if screen_active(d, active, now) {
+                    clients.owners.push(ScreenOwner { display: ":${d.number}", bot: d.bot.clone(), attempt: d.attempt.clone() })
+                }
+            }
+            clients.due = now + screen_delay(feed, now)
+        }
+        if browser_http(mut clients.call, port, "runners/me/screen/sessions", "", "", now, mut scratch) is .Some(answer) {
+            if success(answer) {
+                for row in rows(field(answer.body, "sessions")) { screen_invited(mut clients, row, primary, turns, now) }
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < clients.live.len() {
+        let keep = false
+        if clients.live[i].attempt.is_empty() {
+            keep = screen_client_tick(mut clients.live[i], primary, port, token, now, mut scratch)
+        } else {
+            for d in turns {
+                if d.attempt != clients.live[i].attempt || !screen_active(d, active, now) { continue }
+                keep = screen_client_tick(mut clients.live[i], d, port, token, now, mut scratch)
+                break
+            }
+        }
+        if keep { i += 1; continue }
+        screen_close_client(mut clients.live[i])
+        let _ = clients.live.try_remove(i)
+    }
+}
+
+priv fn screen_update(mut s: ScreenDesk, mut active: Vec<Turn>, config: std.json.Value, features: std.json.Value,
+                      feed: Feed, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    let changed = false
+    if now >= s.monitor {
+        let registration = string(field(config, "synthetic"), "registration")
+        let vnc = screen_supervise(mut s, mut active, registration, now)
+        s.monitor = now + (if flag(s.status, "available") { 50u64 } else { 5000u64 })
+        let report = screen_state(s, features, vnc)
+        changed = report != s.report
+        s.report = move report
+    }
+    if flag(s.report, "available") {
+        screen_viewers(mut s.viewers, s.primary, s.turns, active, port, string(config, "token"), feed, now, mut scratch)
+    } else if changed { screen_disconnect(mut s.viewers) }
+    changed
+}
+
+test "only the hub may choose a target and a missing turn is never the shared screen" {
+    assert screen_target(json("{}")) == "main"
+    assert screen_target(json(r#"{"display":":136"}"#)) == ":136"
+    assert screen_target(json(r#"{"display":"other"}"#)).is_empty()
+}

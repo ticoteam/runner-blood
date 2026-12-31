@@ -86,11 +86,22 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
     let fixture = field(config, "synthetic")
     let id = text(config, "runner_id")
     if !yes(fixture, "flight") || !identifier(id) { return false }
+    let line = flight_line(kind, fields)
+    if line.is_empty() { return false }
+    let limit = field(fixture, "flight_bytes").as_u64() ?? 10485760
+    write_line("state-$id", "$line\n", std.num.clamp<u64>(limit, 64, 10485760))
+}
+
+// Shared allowlist. A full result, provider frame, or command line must never
+// reach a flight file, even if a caller adds another field to a report.
+pub fn flight_line(kind: str, fields: std.json.Value) -> str needs { std.sys.Clock } {
     let out = std.json.object()
+    out.push("v", std.json.Value.from_u64(1))
     out.push("kind", .Str(kind.clone()))
-    out.push("ts", std.json.Value.from_f64(std.time.wall_ns().to_f64() / 1_000_000_000.0))
+    out.push("ts", std.json.Value.from_f64((std.time.wall_ns() / 1_000_000).to_f64() / 1000.0))
     match kind {
         "runner.start" => {
+            if field(fields, "pid").as_u64().is_some() { out.push("pid", field(fields, "pid")) }
             let ver = token(fields, "version")
             let bld = token(fields, "build")
             if !ver.is_empty() { out.push("version", .Str(ver)) }
@@ -99,7 +110,10 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
         "runner.turn" => {
             let row = with_timings(fields)
             for key in ["bot", "runtime", "outcome"] { out.push(key, .Str(token(fields, key))) }
-            for key in ["total_ms", "transcript_bytes", "model_calls"] {
+            let attempt = text(fields, "attempt")
+            if identifier(attempt) { out.push("attempt", .Str(attempt)) }
+            if field(fields, "settled").is_bool() { out.push("settled", field(fields, "settled")) }
+            for key in ["total_ms", "heard_ms", "transcript_bytes", "model_calls"] {
                 if field(row, key).as_u64() is .Some(n) { out.push(key, std.json.Value.from_u64(n)) }
             }
             if field(row, "warm").is_bool() { out.push("warm", field(row, "warm")) }
@@ -107,19 +121,24 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
         },
         "runner.heartbeat" => {
             let ok = yes(fields, "ok")
-            if ok && number(fields, "ms") < 1000 { return false }
+            if ok && number(fields, "ms") < 1000 { return "" }
             out.push("ok", .Bool(ok))
-            for key in ["ms", "tries", "status"] { out.push(key, std.json.Value.from_u64(number(fields, key))) }
-            out.push("code", .Str(token(fields, "code")))
+            for key in ["ms", "tries"] { out.push(key, std.json.Value.from_u64(number(fields, key))) }
+            if !ok {
+                out.push("status", std.json.Value.from_u64(number(fields, "status")))
+                out.push("code", .Str(token(fields, "code")))
+            }
         },
         "runner.git" => {
             let elapsed = number(fields, "ms")
             let fault = token(fields, "fault")
-            if elapsed < 2000 && fault.is_empty() { return false }
+            if elapsed < 2000 && (fault.is_empty() || fault == "stopped") { return "" }
             let (verb, repo) = flight_git(fields)
             out.push("ms", std.json.Value.from_u64(elapsed))
             out.push("verb", .Str(verb))
             out.push("repo", .Str(repo))
+            let code = field(fields, "code")
+            if code.as_i64().is_some() { out.push("code", code) } else { out.push("code", .Null) }
             if !fault.is_empty() { out.push("fault", .Str(fault)) }
         },
         "runner.worktree_merge_aborted" => {
@@ -130,11 +149,9 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
         "runner.process" => {
             for key in ["rss_bytes", "turns", "dropped"] { out.push(key, std.json.Value.from_u64(number(fields, key))) }
         },
-        _ => return false,
+        _ => return "",
     }
-    let limit = field(fixture, "flight_bytes").as_u64() ?? 10485760
-    let line = out.finish().encode()
-    write_line("state-$id", "$line\n", std.num.clamp<u64>(limit, 64, 10485760))
+    out.finish().encode()
 }
 
 priv fn write_records(config: std.json.Value) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {

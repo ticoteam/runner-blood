@@ -9,6 +9,7 @@ priv struct Flight {
     last: i64 = 0
     limit: u64 = 100
     stripped: bool = false
+    had_text: bool = false
 }
 
 priv fn abandon(mut f: Flight) needs { Local } {
@@ -54,6 +55,12 @@ priv fn upload_step(db: runner.storage.Db, port: u64, mut t: Turn, mut load: run
         if handle is .None { upload_failed(mut t, at); return false }
         t.flight.handle = handle
         t.flight.started = at
+        t.flight.had_text = false
+        if !t.timing.offsets.contains("first_delta_posted") {
+            for row in batch.rows {
+                if row.kind == "message" || row.kind == "delta" { t.flight.had_text = true; break }
+            }
+        }
         t.flight.first = batch.rows[0].seq
         t.flight.last = batch.last
     }
@@ -82,6 +89,7 @@ priv fn upload_step(db: runner.storage.Db, port: u64, mut t: Turn, mut load: run
         upload_failed(mut t, at)
         return true
     }
+    if t.flight.had_text { t.timing.mark("first_delta_posted", at / 1000) }
     load.observe(at - t.flight.started)
     if db.try_ack(t.id, ack.to_i64())? { t.accepted = 0 }
     else {

@@ -3,7 +3,7 @@
 namespace runner
 
 priv fn real_command(command: str) -> bool {
-    let known: Vec<str> = ["enroll", "status", "doctor", "adopt", "run", "update", "service", "profile"]
+    let known: Vec<str> = ["enroll", "status", "doctor", "flight", "screen", "adopt", "run", "update", "service", "profile"]
     known.contains(command)
 }
 
@@ -34,7 +34,7 @@ priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Fs, std.sys.Pr
     let logins = success(company) && flag(company.body, "computer_logins_v1")
     let repos = command_request(r.port, "runners/me/repositories", "", "")
     let repositories: std.json.Value = if success(repos) { repos.body.clone() } else { .Null }
-    let (code, body) = runner.commands.doctor(measured_config(r), assigned.body, repositories, logins, BUILD_ID)
+    let (code, body) = runner.commands.doctor(screen_measured(measured_config(r)), assigned.body, repositories, logins, BUILD_ID)
     let report = json(body)
     if !report.is_object() { return give_up("the readiness report could not be built") }
     let secrets = std.path.join(string(r.data, "projects_dir"), "secrets")
@@ -70,6 +70,8 @@ priv fn live_run(r: Registration) -> u8
     }
     make_room(current.data)
     let _ = Local.store_guard()
+    let recording = open_flight()
+    defer { if recording { Local.flight_end() } }
     // The hub is told of the trouble among these lines.
     provide { KeptLines } {
         run_loop(r.port, measured_config(current)) catch {
@@ -105,6 +107,7 @@ priv fn wait_for_room(registration: str) -> u8 needs { Local, std.sys.Clock, std
 priv fn live_dispatch(args: Vec<str>, named: str) -> u8
     needs { Local, Notes, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
     let command = arg(args, 0)
+    if command == "flight" && args.contains("--dir") { return command_reply(runner.commands.flight_summary(args, "", false)) }
     let path = absolute(if named.is_empty() { default_registration() } else { named.clone() })
     if path.is_empty() { return usage_error("there is no default registration without HOME; use --config PATH") }
     if command == "enroll" { return enroll(path, args) }
@@ -113,6 +116,8 @@ priv fn live_dispatch(args: Vec<str>, named: str) -> u8
     }
     let r = read_registration(path)
     if !r.problem.is_empty() { return give_up(r.problem) }
+    if command == "screen" { return screen_command(r, args) }
+    if command == "flight" { return command_reply(runner.commands.flight_summary(args, state_folder(r), false)) }
     if command == "service" { return service_command(r, args) }
     if command == "update" { return update_command(r, args) }
     if command == "profile" { return profile_command(r, args) }

@@ -17,6 +17,7 @@ priv struct ParkedChild {
 }
 
 priv struct Pool {
+    desktop: ScreenDesk = ScreenDesk {}
     care: BotCare = BotCare {}
     words: BotWords = BotWords {}
     tools: TurnTools = TurnTools {}
@@ -310,6 +311,10 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
     parts.push(t.provider.verbosity.clone())
     parts.push(t.provider.claude_display.clone())
+    if t.provider.harness == "claude-code" {
+        parts.push(t.provider.claude_mode.clone())
+        parts.push(std.json.encode(t.provider.claude_company_mcp))
+    }
     let team = !t.real.active && !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
         t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
     if team { parts.push("team_tool") }

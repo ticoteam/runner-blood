@@ -611,12 +611,16 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     static const char *const large[] = {worktrees, "runners/assignments", "runners/heartbeat", "jobs/claim"};
     /* A settled turn is answered with the whole message it posted. */
     int listing = pn >= 9 && !memcmp(path + pn - 9, "/complete", 9);
+    /* An input poll may name a voice phase and carry a long recap. */
+    const char *query = memchr(path, '?', pn);
+    size_t route_len = query ? (size_t)(query - path) : pn;
+    int inputs = route_len >= 7 && !memcmp(path + route_len - 7, "/inputs", 7);
     for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
         listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
      * Only the single browser poll may carry a response of this size. */
     size_t limit = browser_poll ? 36000000 :
-        (discovery || listing || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536);
+        (discovery || listing || inputs ? 2000000 : 65536);
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     if ((browser_poll || browser_report || browser_file(path, pn)) &&
@@ -635,7 +639,7 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
             return NULL;
         }
     }
-    t->widens = live.active && pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7);
+    t->widens = live.active && inputs;
     if (!start(t)) {
         dev_drop(t);
         return NULL;

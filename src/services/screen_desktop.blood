@@ -1,0 +1,302 @@
+namespace runner
+
+// The scheduler owns these handles. Providers receive just the selected
+// display and, for a single-user machine, a disposable browser profile.
+priv struct ScreenProcess {
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    pid: i64 = 0
+    next: u64 = 0
+    born: u64 = 0
+    failures: u64 = 0
+}
+
+priv struct ScreenDisplay {
+    number: u64 = 0
+    folder: str = ""
+    profile: str = ""
+    attempt: str = ""
+    bot: str = ""
+    x: ScreenProcess = ScreenProcess {}
+    wm: ScreenProcess = ScreenProcess {}
+    watcher: ScreenProcess = ScreenProcess {}
+    control: ScreenProcess = ScreenProcess {}
+    up: bool = false
+}
+
+priv struct ScreenDesk {
+    primary: ScreenDisplay = ScreenDisplay {}
+    turns: Vec<ScreenDisplay> = []
+    monitor: u64 = 0
+    check: u64 = 0
+    next: u64 = 0
+    failures: u64 = 0
+    why: str = ""
+    individual: bool = false
+    status: std.json.Value = .Null
+    report: std.json.Value = .Null
+    viewers: ScreenClients = ScreenClients {}
+}
+
+priv fn screen_reap(mut p: ScreenProcess) needs { Local } {
+    if p.child is .Some(child) { let _ = Local.reap(child) }
+    p.child = .None
+    p.pid = 0
+}
+
+priv fn screen_finish(mut d: ScreenDisplay) needs { Local, std.sys.Fs } {
+    screen_reap(mut d.watcher)
+    screen_reap(mut d.control)
+    screen_reap(mut d.wm)
+    screen_reap(mut d.x)
+    if !d.profile.is_empty() { let _ = try std.sys.Fs.remove_tree(d.profile) }
+    if !d.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(d.folder) }
+    d = ScreenDisplay {}
+}
+
+priv fn screen_stop(mut s: ScreenDesk) needs { Local, std.sys.Fs } {
+    screen_disconnect(mut s.viewers)
+    for turn in mut s.turns { screen_finish(mut turn) }
+    s.turns.clear()
+    screen_finish(mut s.primary)
+}
+
+priv fn screen_folder(lead: str) -> str needs { Local, std.sys.Fs } {
+    let path = "/tmp/$lead${random_name()}"
+    if (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_) { path } else { "" }
+}
+
+priv fn screen_wait(failures: u64) -> u64 {
+    let delay: u64 = 1000
+    for _ in 0..std.num.min<u64>(failures, 6) { delay *= 2 }
+    std.num.min<u64>(delay, 60000)
+}
+
+priv fn screen_lives(mut p: ScreenProcess, now: u64) -> bool needs { Local } {
+    let .Some(child) = p.child else { return false }
+    if Local.exited(child) == 0 {
+        let line = std.bytes.Bytes.zeroed(1024)
+        let _ = Local.read(child, mut line.slice_mut(0, 1024))
+        return true
+    }
+    screen_reap(mut p)
+    p.failures = if now > p.born + 60000 { 1 } else { p.failures + 1 }
+    p.next = now + screen_wait(p.failures)
+    false
+}
+
+priv fn screen_program(mut p: ScreenProcess, folder: str, display: str, names: Vec<str>, args: Vec<str>, now: u64)
+    needs { Local, std.sys.Fs } {
+    if now < p.next || p.child.is_some() { return }
+    let order = runner.catalog.search_order(empty_or(host_env("PATH"), "/usr/bin:/bin"), "")
+    let vars = "PATH=${std.text.join(order, ":")}\nHOME=$folder\nDISPLAY=$display"
+    for name in names {
+        let exe = runner.catalog.locate(name, order)
+        if exe.is_empty() { continue }
+        p.child = spawn_at(exe, std.text.join(args, "\n"), folder, vars, "")
+        if p.child is .Some(child) {
+            p.pid = Local.child_pid(child)
+            Local.signal_child(child, 0)
+            p.born = now
+            return
+        }
+    }
+    p.next = now + 60000
+}
+
+// The read-only endpoint rejects input regardless of the client. Expose
+// neither endpoint over TCP, including IPv6.
+priv fn screen_vnc(mut p: ScreenProcess, folder: str, display: str, file: str, control: bool, now: u64) -> bool
+    needs { Local, std.sys.Fs } {
+    if !screen_lives(mut p, now) && now >= p.next {
+        let _ = try std.sys.Fs.remove(file)
+        let args: Vec<str> = ["-display", display.clone(), "-norc", "-nocmds", "-noremote", "-safer", "-nolookup",
+                             "-shared", "-forever", "-nopw", "-quiet"]
+        if !control { args.push("-viewonly") }
+        for word in ["-rfbport", "0", "-rfbportv6", "-1", "-unixsock", file.clone()] { args.push(word.clone()) }
+        screen_program(mut p, folder, display, ["x11vnc"], args, now)
+    }
+    p.child.is_some() && is_present(file)
+}
+
+priv fn screen_begin(mut d: ScreenDisplay, number: u64, now: u64) -> bool needs { Local, std.sys.Fs } {
+    d.folder = screen_folder(if d.attempt.is_empty() { "tico-screen-" } else { "tico-turn-screen-" })
+    if d.folder.is_empty() { return false }
+    d.number = number
+    let display = ":$number"
+    screen_program(mut d.x, d.folder, display, ["Xvfb"],
+        [display.clone(), "-screen", "0", "1440x900x24", "-nolisten", "tcp"], now)
+    d.x.child.is_some()
+}
+
+// Never attach to an unrelated X server. The lock must name our own live
+// child, and the X socket must be present.
+priv fn screen_running(mut d: ScreenDisplay, now: u64) -> bool needs { Local, std.sys.Fs } {
+    if !screen_lives(mut d.x, now) { return false }
+    if Local.display_owner(d.number, d.x.pid) != 1 {
+        let wait: u64 = if d.attempt.is_empty() { 10000 } else { 5000 }
+        return !d.up && now < d.x.born + wait
+    }
+    if !screen_lives(mut d.wm, now) {
+        screen_program(mut d.wm, d.folder, ":${d.number}", ["matchbox-window-manager", "openbox"], [], now)
+    }
+    if !d.up && !d.attempt.is_empty() && Local.users_on() == 0 {
+        d.profile = screen_folder("tico-turn-chrome-")
+    }
+    d.up = true
+    true
+}
+
+priv fn screen_requested(raw: str) -> Option<u64> {
+    let word = raw.trim()
+    if word.len() < 2 || word.len() > 6 || !word.starts_with(":") || !digits(word[1..word.len()]) { return .None }
+    .Some(std.num.parse_u64(word[1..word.len()]) ?? 0)
+}
+
+priv fn screen_select(mut s: ScreenDesk) -> Option<u64> needs { Local } {
+    let requested = host_env("TICO_SCREEN_DISPLAY")
+    if !requested.trim().is_empty() {
+        let .Some(n) = screen_requested(requested) else {
+            s.why = "TICO_SCREEN_DISPLAY is not a display: write a colon and a number, like :101"
+            return .None
+        }
+        let pid = Local.display_owner(n, 0)
+        if pid == 0 { return .Some(n) }
+        let who = if pid > 0 { " (pid $pid)" } else { "" }
+        s.why = "Display :$n is in use by another X server$who. Stop it or set TICO_SCREEN_DISPLAY to a free display."
+        return .None
+    }
+    for n in 99..121 { if Local.display_owner(n, 0) == 0 { return .Some(n) } }
+    s.why = "Displays :99 to :120 are all in use by other X servers. Stop one or set TICO_SCREEN_DISPLAY to a free display."
+    .None
+}
+
+priv fn screen_individual(value: str) -> bool {
+    let off: Vec<str> = ["0", "false", "no", "off"]
+    !off.contains(display_lower(value.trim()))
+}
+
+// Preparation returns to the scheduler between polls. Even a slow Xvfb
+// start leaves every other turn free to run.
+priv fn screen_prepare(mut s: ScreenDesk, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+    if !s.primary.up || !s.individual || t.real.screen_fallback { return true }
+    for d in s.turns { if d.attempt == t.id { return d.up } }
+    let was = Local.act("")
+    defer Local.act_back(was)
+    for n in 121..200 {
+        if n == s.primary.number { continue }
+        let reserved = false
+        for d in s.turns { if d.number == n { reserved = true; break } }
+        if reserved || Local.display_owner(n, 0) != 0 { continue }
+        let d = ScreenDisplay { attempt: t.id.clone(), bot: t.bot.clone() }
+        if screen_begin(mut d, n, now) {
+            s.turns.push(move d)
+            s.monitor = 0
+            return false
+        }
+        screen_finish(mut d)
+        break
+    }
+    t.real.screen_fallback = true
+    true
+}
+
+priv fn screen_variables(s: ScreenDesk, mut t: Turn, mut vars: Map<str, str>) {
+    if !s.primary.up { return }
+    for d in s.turns {
+        if d.attempt != t.id || !d.up { continue }
+        vars.insert("DISPLAY", ":${d.number}")
+        t.real.private_files = true
+        let flags = vars.lookup("CHROMIUM_FLAGS") ?? ""
+        if !d.profile.is_empty() && !flags.contains("--user-data-dir") {
+            vars.insert("CHROMIUM_FLAGS", "$flags --user-data-dir=${d.profile}".trim())
+        }
+        return
+    }
+    vars.insert("DISPLAY", ":${s.primary.number}")
+}
+
+priv fn screen_keep_turn(mut d: ScreenDisplay, mut active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs } {
+    for t in mut active {
+        if t.id != d.attempt { continue }
+        if t.done || t.lease.done || t.lease.stopped || t.lease.lost || now >= t.lease.deadline_ms { return false }
+        if screen_running(mut d, now) { return true }
+        t.real.screen_fallback = true
+        return false
+    }
+    false
+}
+
+priv fn screen_state(s: ScreenDesk, features: std.json.Value, vnc: bool) -> std.json.Value {
+    if string(s.status, "screen") != "on" || !flag(features, "screen_v1") { return .Null }
+    let result = std.json.object()
+    result.push("available", .Bool(vnc))
+    if !vnc {
+        result.push("reason", .Str(empty_or(s.why, empty_or(string(s.status, "reason"), "VNC is not running"))))
+    } else {
+        result.push("width", std.json.Value.from_u64(1440))
+        result.push("height", std.json.Value.from_u64(900))
+        if flag(features, "screen_displays_v1") {
+            let shown: Vec<std.json.Value> = []
+            for d in s.turns {
+                if !d.up { continue }
+                let row = std.json.object()
+                row.push("bot", .Str(d.bot.clone()))
+                row.push("display", .Str(":${d.number}"))
+                shown.push(row.finish())
+            }
+            if !shown.is_empty() { result.push("displays", json(std.json.encode(shown))) }
+        }
+    }
+    result.finish()
+}
+
+priv fn screen_supervise(mut s: ScreenDesk, mut active: Vec<Turn>, registration: str, now: u64) -> bool
+    needs { Local, std.sys.Fs } {
+    if now >= s.check {
+        s.check = now + 5000
+        let data = json(bot_text(registration) ?? "")
+        s.status = runner.commands.screen_status(screen_measured(data), "status", true)
+        s.individual = screen_individual(host_env("TICO_TURN_DISPLAYS"))
+    }
+    if !flag(s.status, "available") {
+        s.why = ""
+        s.failures = 0
+        s.next = 0
+        screen_stop(mut s)
+        return false
+    }
+    if s.primary.folder.is_empty() {
+        if now < s.next { return false }
+        s.next = now + 5000
+        let .Some(n) = screen_select(mut s) else { return false }
+        let _ = screen_begin(mut s.primary, n, now)
+    }
+    if !screen_running(mut s.primary, now) {
+        if now > s.primary.x.born + 60000 { s.failures = 0 }
+        s.failures += 1
+        s.next = now + screen_wait(s.failures)
+        s.why = if s.failures >= 3 { "Xvfb could not start. Check the virtual display and its lock." } else { "" }
+        screen_stop(mut s)
+        return false
+    }
+    if !s.primary.up { return false }
+    s.why = ""
+    let i: u64 = 0
+    while i < s.turns.len() {
+        if screen_keep_turn(mut s.turns[i], mut active, now) { i += 1; continue }
+        screen_finish(mut s.turns[i])
+        let _ = s.turns.try_remove(i)
+    }
+    let display = ":${s.primary.number}"
+    let root = s.primary.folder.clone()
+    let watcher = screen_vnc(mut s.primary.watcher, root, display, "$root/view.sock", false, now)
+    let control = screen_vnc(mut s.primary.control, root, display, "$root/control.sock", true, now)
+    watcher && control
+}
+
+test "only a colon and one to five digits can name a display" {
+    assert screen_requested(" :007 ") == .Some(7) && screen_requested(":0") == .Some(0)
+    for x in [":", "7", ":-9", ":2a", ":123456", "localhost:2"] { assert screen_requested(x).is_none() }
+    for x in ["OFF", " 0", "false", "nO"] { assert !screen_individual(x) }
+    assert screen_individual("") && screen_individual("on")
+}

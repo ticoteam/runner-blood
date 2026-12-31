@@ -100,7 +100,10 @@ priv fn metered(mut t: Turn, event: std.json.Value) {
     if t.spending.is_empty() || t.new_segment {
         let host = t.provider.harness.clone()
         let runtime = usage_runtime(host)
-        let billing = spending_billing(t.attempt, runtime)
+        // A registered voice launch checked the delivered subscription,
+        // including older claims without a billing label.
+        let billing = if t.real.active && voice_subscription(t.attempt) { "subscription" }
+            else { spending_billing(t.attempt, runtime) }
         t.spending.push(Spend { host, runtime, billing, profile: source_profile(t.attempt),
             model: t.provider.model.clone(), effort: t.provider.effort.clone() })
         t.new_segment = false

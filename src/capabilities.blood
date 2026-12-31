@@ -39,7 +39,6 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         "antigravity_plan_v1",
         // Prepared checkouts run in fixtures only.
         "burst_preparation_v1", "burst_lease_v1",
-        "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
         "relay_hints_v1",
     ]
     if !flag(config, "claim_work") {
@@ -49,6 +48,10 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         missing.push("inbox_rewrites_v2")
         // No bot's folder is brought up to date for a push until then.
         missing.push("push_hints_v1")
+        // A resident call and its input hints require a subscription-backed turn.
+        for name in ["voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1"] {
+            missing.push(name.clone())
+        }
         // Accounts are left alone until the registration takes work.
         for name in ["model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
             "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
@@ -190,10 +193,11 @@ test "a real computer offers only what it can do" {
     assert offered("{}") == base
     let working = offered(r#"{"claim_work":true}"#)
     for name in ["model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
-        "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1"] {
+        "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1",
+        "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1"] {
         assert working.contains(name)
     }
-    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && working.contains("compute_jobs_v2") && working.len() == base.len() + 13 && !working.contains("antigravity_acp_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && working.contains("compute_jobs_v2") && working.len() == base.len() + 16 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     // Only once a look has shown that its jobs are kept apart.
     let bare = capabilities(Negotiation { unavailable: unsupported_actions(json(r#"{"claim_work":true}"#)), compute: true }, 0)

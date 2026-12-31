@@ -171,6 +171,13 @@ priv fn veil_batch(mut t: Turn, batch: runner.providers.Batch) -> runner.provide
 priv fn veil_finish(db: runner.storage.Db, mut t: Turn)
     needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     if t.veil.text.is_empty() { return }
+    // Completed speech was drained through voice_batch with its question.
+    // Any remainder belongs to an abandoned question or a private primer.
+    if !t.voice.call.is_empty() {
+        t.veil.text = ""
+        t.veil.head = .Null
+        return
+    }
     let out: Vec<str> = []
     veil_drain(mut t.veil, mut out, !t.provider.codex_login.is_empty())
     record_events(db, mut t, out, now_us())?

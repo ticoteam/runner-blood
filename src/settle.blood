@@ -57,6 +57,7 @@ priv fn name_thread(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut
 priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut buf: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
     let id = t.id.clone()
+    t.timing.mark("flushed", at / 1000)
     if t.settlement.handle.is_none() {
         // Capture is best effort. Its response never changes the saved result.
         if t.capture.enabled {
@@ -85,6 +86,7 @@ priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut 
     t.synced = success(answer)
     t.done = true
     if t.synced {
+        t.timing.mark("complete_posted", at / 1000)
         if t.admitted && t.voice.call.is_empty() && !ephemeral(t.attempt) { remember_context(db, t)? }
         else if release_session(t.attempt) { seed_release(db, t)? }
         db.phase(id, "synced")?

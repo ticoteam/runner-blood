@@ -114,6 +114,8 @@ priv struct Turn {
     ack_at: u64 = 0
     timing: runner.commands.Timing = runner.commands.Timing {}
     claimed_ms: u64 = 0
+    heard_ms: Option<u64> = .None
+    logged_marks: u64 = 0
     history: runner.worktrees.InitialHistory = runner.worktrees.InitialHistory {}
     checkout_ready: bool = false
     prepared: bool = false
@@ -258,10 +260,12 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
         }
         if kind == "message" { t.acted = true }
         // Codex marks its final answer only when the model does, so the latest message that is not progress is the reply.
-        if kind == "message" && !flag(event, "progress") {
+        // Speech is delivered only through voice_turn events. It must not
+        // reappear as an ordinary chat reply when the call closes.
+        if t.voice.call.is_empty() && kind == "message" && !flag(event, "progress") {
             t.text = string(event, "text")
         }
-        if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
+        if t.voice.call.is_empty() && kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "tool" { t.tools_ran = true }
         if kind == "error" { t.text = string(event, "error") }
         if winding_down(t, event) { continue }
@@ -295,6 +299,8 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
 
 priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if incoming.claude_init { t.timing.mark("claude_init", now_us() / 1000) }
+    if incoming.claude_result { t.timing.mark("claude_result", now_us() / 1000) }
     let shown = veil_batch(mut t, incoming)
     let batch = voice_batch(db, mut t, shown)?
     if t.gather.due != 0 && (batch.close || batch.terminate || !batch.frames.is_empty() ||
@@ -450,10 +456,17 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     let replayed = t.replayed_claim
     let id = t.id.clone()
     let cleared = false
-    let previous = if release_parent(db, t, config)? { t.provider.fork_from.clone() }
+    // A call has a private thread of its own even when ordinary chat is
+    // stateless. Only Codex can rejoin one whose primer already completed.
+    let rejoin = runtime == "codex" && !string(meeting(attempt), "voice_call").is_empty() &&
+        field(attempt, "source_continuation").is_null() && string(attempt, "continue_thread").is_empty() &&
+        string(attempt, "fork_thread").is_empty()
+    let previous = if rejoin { db.session(t.bot, t.conversation, runtime)? ?? "" }
+        else if release_parent(db, t, config)? { t.provider.fork_from.clone() }
         else { source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)? }
     if cleared { t.attempt = cleared_claim(attempt) }
-    t.provider.session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
+    t.provider.session_id = if rejoin { previous.clone() }
+        else if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
     let local = fresh_thread(t.real, runtime, "local-$id")
     t.provider.thread_id = empty_or(t.provider.session_id, local)
     if page_request(attempt) && (burst_turn(attempt) || !t.provider.fork_from.is_empty() ||
@@ -494,6 +507,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
 priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let runtime = t.provider.harness.clone()
+    t.timing.mark("harness_started", now_us() / 1000)
     t.port = port
     if !account_authorized(mut t, runtime) { return }
     if !materialize_plan(mut pool, mut t, runtime) {
@@ -522,6 +536,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
         t.fallback_reason = "unavailable"
         return
     }
+    if runtime == "claude-code" || runtime == "claude" { t.timing.bytes = flight_transcript(t) }
     t.timing.mark("skills_ready", now_us() / 1000)
     load_cost(db, mut t)?
     if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {
@@ -538,6 +553,9 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     record_mcp_problems(db, mut t, choice)?
     capture_start(mut t.capture, t.attempt, runtime, stamp)
     if t.timing.warm.is_none() { t.timing.warm = .Some(t.provider.warm) }
+    if !t.provider.warm && (runtime == "claude-code" || runtime == "claude") {
+        t.timing.mark("claude_spawned", now_us() / 1000)
+    }
     t.timing.mark("harness_spawned", now_us() / 1000)
 }
 

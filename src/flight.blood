@@ -1,0 +1,58 @@
+namespace runner
+
+// The scheduler stays in charge of filtering fields. The writer owns the
+// registration directory and a bounded copy of each accepted row.
+priv fn flight_write(kind: str, fields: std.json.Value) needs { Local, std.sys.Clock } {
+    let line = runner.commands.flight_line(kind, fields)
+    if !line.is_empty() { Local.flight_send(line) }
+}
+
+priv fn open_flight() -> bool needs { Local, std.sys.Clock } {
+    if host_env("TICO_FLIGHT_RECORDER") == "0" { return false }
+    let pid = Local.flight_begin()
+    if pid == 0 { return false }
+    let row = std.json.object()
+    row.push("version", .Str(program_version()))
+    row.push("build", .Str(BUILD_ID))
+    row.push("pid", std.json.Value.from_u64(pid))
+    flight_write("runner.start", row.finish())
+    true
+}
+
+priv fn log_flight_mark(mark: str, id: str, start: u64, stamp: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let mono = std.num.max<u64>(stamp, start) - start
+    let now = now_us() / 1000
+    let ago = std.num.max<u64>(stamp, now) - stamp
+    let wall = std.time.wall_ns() / 1000000 - ago.to_i64()
+    std.sys.Stdio.eprintln("Tico runner: timing mark=$mark attempt=$id mono_ms=$mono wall_ms=$wall")
+}
+
+priv fn log_flight_marks(mut t: Turn, start: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if t.logged_marks >= t.timing.offsets.len() { return }
+    let index: u64 = 0
+    for mark in t.timing.offsets.keys_view() {
+        if index >= t.logged_marks {
+            log_flight_mark(mark, t.id, start, t.claimed_ms + (t.timing.offsets.get(mark) ?? 0))
+        }
+        index += 1
+    }
+    t.logged_marks = index
+}
+
+// Called as the turn's own user. Only ask for the exact session's file
+// size, never open a transcript or follow a link in that projects folder.
+priv fn flight_transcript(t: Turn) -> Option<u64> needs { std.sys.Fs } {
+    let session = empty_or(t.provider.session_id, t.provider.thread_id)
+    let home = t.real.vars.lookup("HOME") ?? ""
+    if !t.real.active || !identifier(session) || home.is_empty() { return .None }
+    let base = "$home/.claude/projects"
+    for entry in std.sys.Fs.list(base) ?? [] {
+        let dir = "$base/${entry.name}"
+        let meta = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => continue }
+        if !(meta.kind is .Dir) { continue }
+        if (try std.sys.Fs.lstat("$dir/$session.jsonl")) is .Ok(file) {
+            if file.kind is .File { return .Some(file.len) }
+        }
+    }
+    .None
+}

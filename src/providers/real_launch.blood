@@ -7,6 +7,7 @@ namespace runner
 // recorded claim, a fingerprint or a log line.
 
 priv struct RealTurn {
+    screen_fallback: bool = false
     active: bool = false
     token: str = ""
     credential: std.json.Value = .Null
@@ -283,6 +284,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     if t.real.stage == "compose" {
         if !declared_known(mut pool.words, mut t, now) { return false }
         if claude_key_waits(pool.claude_login, t.real) { return false }
+        if !screen_prepare(mut pool.desktop, mut t, now) { return false }
         t.real.stage = "ready"
         real_compose(mut pool, mut t)
         return true
@@ -491,6 +493,10 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         real_fail(mut t.real, "The attempt's provider credential is unavailable", false)
         return
     }
+    if !voice_plan(t, plan, runtime) {
+        real_fail(mut t.real, "Voice requires a company subscription for its model", false)
+        return
+    }
     if plan.is_object() {
         let why = real_sign_in(mut pool, mut t, mut vars, plan, runtime, true)
         if !why.is_empty() {
@@ -542,6 +548,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     vars.insert("PATH", std.text.join(tico_search(tools, search), ":"))
     real_hub_names(mut vars, t)
     vars.insert("TICO_TURN_NOTES", "${t.real.root}/$TURN_NOTES")
+    screen_variables(pool.desktop, mut t, mut vars)
     browsers_in(mut vars, host_env("TICO_SANDBOX_RUNTIME"))
     if !tools.root.is_empty() { vars.insert("HUB_DIR", tools.root.clone()) }
     t.real.vars = move vars
@@ -737,6 +744,7 @@ priv fn real_session(mut t: Turn) needs { Local, std.sys.Fs } {
     if !t.provider.skills.is_empty() && !t.provider.skills.starts_with("/") {
         t.provider.skills = "${t.real.root}/${t.provider.skills}"
     }
+    claude_limits(mut t, claude_company_folder(Local.darwin() == 1))
 }
 
 // Whether the settings Codex will read name any tool server. What they are is
@@ -866,7 +874,9 @@ priv fn turn_servers(t: Turn) -> runner.services.LaunchChoice {
     let ignored: Map<str, str> = []
     let grants = grant_variables(mut ignored, rows(field(t.real.granted, "credentials")), "", "")
     let found = real_servers(t.real, t.provider.harness)
-    runner.services.LaunchChoice { servers: found.config.clone(), problems: found.problems.clone(), rejected: grants.notices.clone() }
+    let choice = runner.services.LaunchChoice { servers: found.config.clone(), problems: found.problems.clone(), rejected: grants.notices.clone() }
+    company_servers(t.provider, mut choice)
+    choice
 }
 
 test "a claim is recorded without its token or any plan value" {

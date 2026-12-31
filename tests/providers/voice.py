@@ -236,6 +236,8 @@ call("claude-code", restart=True, exits=True)
 
 def meeting(attempt, job, name):
     attempt.update(bot="fixture", config={"harness": "codex"}, job_id=job, run_header="synthetic-header")
+    # This conversation keeps no chat, but Codex must retain its call primer.
+    attempt["config"]["stateless"] = True
     attempt["message"].update(sender_id="keeper", refs={"live_meeting": {
         "voice_call": name, "notes_stamp": hashlib.sha256(b"synthetic-notes").hexdigest(),
     }})

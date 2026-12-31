@@ -292,6 +292,7 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     fetch_words(mut fetches, active[at].place.main, attempt, mut ask, now)
     // The child that copies the bot's folder has to read it. The turn has not.
     if active[at].place.kind == "copy" && Local.users_on() == 2 { Local.users_enter("${Local.users_gate(main)}") }
+    active[at].timing.mark("prepared", now)
     let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), until)
     Local.users_enter(active[at].place.groups)
     if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
@@ -368,6 +369,12 @@ priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, m
     fetch_noted(mut fetches, t.place.main, t.bot, said, t.place.asked, number(t.attempt, "generation", 0))
     report_noted(mut care, t.bot, said)
     t.place.behind = flag(said, "skipped")
+    if said.is_object() {
+        if field(said, "skipped").is_bool() {
+            t.timing.mark(if t.place.behind { "fetch_skipped" } else { "fetched_first" }, now)
+        }
+        t.timing.mark("refreshed", now)
+    }
     if said.is_object() {
         if flag(said, "unpushed") { care.unpushed.insert(t.bot.clone(), true) } else { let _ = care.unpushed.remove(t.bot) }
     }

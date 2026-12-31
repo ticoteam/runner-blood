@@ -6,6 +6,7 @@ namespace runner
 // make sequential requests, each through a new grant and a new Channel state.
 // Requests that overlap each have a socket and a Channel of their own.
 priv struct Channel {
+    screen: bool = false
     model_allowed: bool = false
     model_lanes: u64 = 1
     endpoint: BrowserEndpoint = BrowserEndpoint {}
@@ -19,17 +20,21 @@ priv struct Channel {
 }
 
 priv fn begin_channel(mut ch: Channel, port: u64, grant: std.json.Value, now: u64) -> bool needs { Local } {
+    // The services ledger already checked the ID and consumed this ticket.
+    let id = string(grant, "tunnel_id")
+    let ticket = string(grant, "ticket")
+    let path = "/api/v2/runners/me/browser-exit/tunnels/$id/ws?ticket=$ticket"
+    open_channel(mut ch, port, path, "", now)
+}
+
+priv fn open_channel(mut ch: Channel, port: u64, path: str, headers: str, now: u64) -> bool needs { Local } {
     let nonce = std.bytes.Bytes.zeroed(16)
     if Local.channel_random(mut nonce.slice_mut(0, 16)) != 0 { return false }
     let key = std.enc.base64_str(nonce.view_of(), .Standard)
     let challenge = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     ch.accept = std.enc.base64_str(std.crypto.sha1(challenge), .Standard)
-    // The services ledger already checked the ID and consumed this ticket.
-    let id = string(grant, "tunnel_id")
-    let ticket = string(grant, "ticket")
-    let path = "/api/v2/runners/me/browser-exit/tunnels/$id/ws?ticket=$ticket"
     let host = hub_host(port)
-    let request = "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let request = "GET $path HTTP/1.1\r\nHost: $host\r\n${headers}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
     ch.output.push_bytes(request)
     ch.transfer.handle = Local.channel(port)
     ch.transfer.started = now
@@ -53,10 +58,10 @@ priv fn upgraded(text: str, expected: str) -> bool {
     let connection = false
     let upgrade = false
     for i in 1..lines.len() {
-        let pair = lines[i].split(":")
-        if pair.len() != 2 { return false }
-        let name = header_lower(pair[0])
-        let value = pair[1].trim()
+        let colon = lines[i].find(":") ?? 0
+        if colon == 0 { return false }
+        let name = header_lower(lines[i][0..colon])
+        let value = lines[i][colon+1..lines[i].len()].trim()
         if name == "sec-websocket-accept" {
             if accepted || value != expected { return false }
             accepted = true
@@ -101,7 +106,7 @@ priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
             let head = std.text.from_utf8_slice(data[0..i-3]) catch { _ => return -1 }
             if !upgraded(head, ch.accept) { return -1 }
             ch.offset = i+1
-            ch.stage = "status"
+            ch.stage = if ch.screen { "pump" } else { "status" }
             return 1
         }
         return 0
@@ -140,7 +145,7 @@ priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
 
 priv fn channel_step(mut ch: Channel, now: u64) -> i32 needs { Local } {
     let .Some(handle) = ch.transfer.handle else { return -1 }
-    if now >= ch.transfer.started + 5000 { return -1 }
+    if now >= ch.transfer.started + (if ch.screen { 15000u64 } else { 5000u64 }) { return -1 }
     if ch.stage == "connect" {
         let ready = Local.channel_ready(handle)
         if ready < 1 { return ready }

@@ -1,0 +1,32 @@
+namespace runner
+
+// Facts about the machine, never read from a registration's fixture keys.
+priv fn screen_measured(config: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
+    let facts = field(config, "synthetic")
+    facts = command_row(facts, "os", .Str(if Local.darwin() == 1 { "darwin" } else { "linux" }))
+    facts = command_row(facts, "cloud", .Bool(cloud_machine()))
+    facts = command_row(facts, "screen_env", .Str(host_env("TICO_SCREEN")))
+    let tools = std.json.object()
+    let search = runner.catalog.search_order(host_env("PATH"), "")
+    for name in ["Xvfb", "x11vnc", "matchbox-window-manager", "openbox"] {
+        tools.push(name, .Bool(!runner.catalog.locate(name, search).is_empty()))
+    }
+    facts = command_row(facts, "screen_tools", tools.finish())
+    command_row(config, "synthetic", facts)
+}
+
+// Changing the local switch works even if the hub is offline. The
+// environment may override the saved switch without changing its value.
+priv fn screen_command(r: Registration, args: Vec<str>) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let action = arg(args, 1)
+    if args.len() != 2 || (action != "status" && action != "on" && action != "off") {
+        return usage_error("expected screen on, off or status")
+    }
+    let data = r.data.clone()
+    if action != "status" {
+        data = command_row(data, "screen", .Bool(action == "on"))
+        if !replace_private(r.path, pretty(data)) { return give_up("cannot save screen setting") }
+    }
+    let report = runner.commands.screen_status(screen_measured(data), action, true)
+    if output(pretty(report)) { 0 } else { 1 }
+}
