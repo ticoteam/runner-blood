@@ -431,6 +431,12 @@ def room(suite):
             usual, answers = bench.answer, {"runners/me/worktrees": dict(worktrees=listing),
                                             "config": dict(readiness_disk_cleanup_details=True)}
             bench.answer = lambda path, body, token: (200, answers[path]) if path in answers else usual(path, body, token)
+            # The room for running turns is there from an earlier run. A new one would hide that it was removed.
+            bench.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            reserve = bench.state / "reserve"
+            reserve.write_bytes(bytes(16 << 20))
+            age(reserve, 3 * DAY)
+            kept = reserve.stat()
             disk.fill(leave=30 << 20)
             with (opened / "app.txt").open() as file:
                 users = [subprocess.Popen(["/usr/bin/sleep", "600"], stdin=file, cwd="/"),
@@ -456,7 +462,8 @@ def room(suite):
             for path in stays:
                 assert os.path.lexists(path), f"{path.relative_to(disk.path)} was removed"
             assert all(contents(path) == held for path, held in before.items()), "something that had to stay was changed"
-            assert (bench.state / "reserve").stat().st_size == 16 << 20, "the room kept for running turns is gone"
+            now = reserve.stat()
+            assert (now.st_ino, now.st_mtime_ns, now.st_size) == (kept.st_ino, kept.st_mtime_ns, 16 << 20), "the room kept for running turns was touched"
             assert git(stashed, "stash", "list"), "a stash is gone"
             assert not (work / "emp-away.data").exists() and disk.filler.exists()
 

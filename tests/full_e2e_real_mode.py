@@ -627,7 +627,9 @@ def check_turn(root, hub, models, state, wait):
     assert len(quiet) == ASKS and all(row["password"] == GIT_TOKEN for row in quiet), quiet
     times = sorted(row["seconds"] for row in quiet)
     assert times[ASKS // 2] < 2 and times[-1] < 10, times
-    assert hub.git_asks == [dict(bot="demo", purpose="git")], "one answer serves every question"
+    # Check health asks once for itself, without a purpose, whenever it is due.
+    asked = [ask for ask in hub.git_asks if ask != dict(bot="demo")]
+    assert asked == [dict(bot="demo", purpose="git")] and len(hub.git_asks) <= 2, f"one answer serves every question: {hub.git_asks}"
 
     assert hub.completions["t1"]["outcome"] == "completed", hub.completions
     wire = json.dumps([hub.events, hub.completions])
