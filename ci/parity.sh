@@ -2,6 +2,7 @@
 # Run from the pinned Blood checkout, after ci/bootstrap.sh on a fresh
 # Tico Cloud VM. Never start a throughput or latency test from this script.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --extended ]]; then exit 2; fi
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = self-hosted
 test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
@@ -36,6 +37,32 @@ suite() {
     shift
     check "$name" python3 -B "tests/$name.py" "$runner" "$@"
 }
+finish() {
+    if (( ${#failed[@]} )); then
+        printf 'Failed checks: %s\n' "${failed[*]}"
+        exit 1
+    fi
+}
+if [[ "${1:-}" == --extended ]]; then
+    # Run on a separate VM from the focused checks. The complete scheduler
+    # driver also exercises cancellation, restart and delayed providers.
+    for name in full_real_scheduler full_git_creds_disk folder_fetch full_update_trial \
+        full_browser_cdp full_gateway_relay computer_health harness_live crash_report; do
+        suite "$name"
+    done
+    # A release identifies itself in a crash report. Never stamp the source
+    # used by the development checks, or publish this throwaway build.
+    tree=$(mktemp -d "$RUNNER_TEMP/release-test.XXXXXXXX")
+    git archive HEAD | tar -x -C "$tree"
+    (
+        cd "$tree"
+        RELEASE_VERSION=9.8.7 bash ci/bootstrap.sh --stamp-only
+        blood build --release runner.main -o "$RUNNER_TEMP/released"
+    )
+    check release-crash env BUILT_VERSION=9.8.7 python3 -B tests/crash_report.py "$RUNNER_TEMP/released"
+    finish
+    exit 0
+fi
 check lint blood lint
 check unit blood test
 check turn-pipe-build cc -std=gnu11 -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -73,7 +100,4 @@ if ! command -v Xvfb || ! command -v x11vnc || ! command -v openbox; then
     check screen-packages sudo -n apt-get install -qy --no-install-recommends xvfb x11vnc openbox
 fi
 suite real_screen_host
-if (( ${#failed[@]} )); then
-    printf 'Failed checks: %s\n' "${failed[*]}"
-    exit 1
-fi
+finish
