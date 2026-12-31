@@ -194,17 +194,17 @@ check("pi", [
 ], [[active, {"kind": "turn_failed", "error": "429 Rate limit exceeded", "limit": True}, idle]])
 
 gateway_errors = {
-    "cap_reached": (429, "Gateway cap reached: this gateway key has used its monthly spend limit"),
+    "cap_reached": (429, "Agent Tools cap reached: this Agent Tools key has used its monthly spend limit"),
     "out_of_credit": (429, "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added"),
-    "rate_limited": (429, "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait"),
-    "revoked_key": (401, "Tico AI Gateway: key not recognised"),
-    "unknown_key": (401, "Tico AI Gateway: key not recognised"),
-    "no_route": (502, "Tico AI Gateway: no Tico route for this request"),
-    "upstream_unavailable": (503, "Tico AI Gateway is unavailable, try again"),
-    "unknown_model": (400, "Tico AI Gateway: this model isn't offered. Choose another in the agent's Model controls"),
-    "upstream_refused": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
-    "unsupported_field": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
-    "bad_request": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
+    "rate_limited": (429, "Tico models: rate limited; retrying after the requested wait"),
+    "revoked_key": (401, "Tico models: Agent Tools key not recognised"),
+    "unknown_key": (401, "Tico models: Agent Tools key not recognised"),
+    "no_route": (502, "Tico models: no Tico route for this request"),
+    "upstream_unavailable": (503, "Tico models are unavailable, try again"),
+    "unknown_model": (400, "Tico models: this model isn't offered. Choose another in the agent's Model controls"),
+    "upstream_refused": (400, "Tico models refused the request as sent: unsupported choice"),
+    "unsupported_field": (400, "Tico models refused the request as sent: unsupported choice"),
+    "bad_request": (400, "Tico models refused the request as sent: unsupported choice"),
 }
 for code, (status, explanation) in gateway_errors.items():
     refusal = {"code": code, "message": "unsupported choice"}
@@ -404,7 +404,7 @@ check("pi", [
     inbound(type="message_end", message={"role": "assistant", "content": "part", "stopReason": "error",
                                         "provider": "tico", "errorMessage": "timeout"}),
     inbound(type="turn_end", message={"role": "assistant", "content": "part"}), inbound(type="agent_settled"), end,
-], [[active, *[{"kind": "message", "text": "part\n\n(The Tico AI Gateway cut this reply off: timeout)", "final": final}
+], [[active, *[{"kind": "message", "text": "part\n\n(Tico models cut this reply off: timeout)", "final": final}
                for final in (False, True)], done, idle]])
 
 note = ("Antigravity asked a question during the run that no one could answer, so it was cancelled: "

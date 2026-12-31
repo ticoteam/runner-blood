@@ -144,18 +144,18 @@ priv fn pi_gateway(mut s: Session, text: str) -> str {
     }
     let code = gateway_code(text, explicit)
     match code {
-        "cap_reached" => "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)",
+        "cap_reached" => "Agent Tools cap reached: this Agent Tools key has used its monthly spend limit (cap_reached)",
         "out_of_credit" => "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added (out_of_credit)",
-        "unknown_key" | "revoked_key" => "Tico AI Gateway: key not recognised (api key invalid: $code)",
-        "rate_limited" => "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait (rate_limited)",
-        "upstream_unavailable" => "Tico AI Gateway is unavailable, try again (upstream_unavailable)",
-        "unknown_model" => "Tico AI Gateway: this model isn't offered. Choose another in the agent's Model controls (unknown_model)",
-        "no_route" => "Tico AI Gateway: no Tico route for this request (no_route)",
+        "unknown_key" | "revoked_key" => "Tico models: Agent Tools key not recognised (api key invalid: $code)",
+        "rate_limited" => "Tico models: rate limited; retrying after the requested wait (rate_limited)",
+        "upstream_unavailable" => "Tico models are unavailable, try again (upstream_unavailable)",
+        "unknown_model" => "Tico models: this model isn't offered. Choose another in the agent's Model controls (unknown_model)",
+        "no_route" => "Tico models: no Tico route for this request (no_route)",
         "upstream_refused" | "bad_request" | "unsupported_field" => {
             let reason = fallback(gateway_reason(field(source, "message")), "the request can't be sent as it is")
-            "Tico AI Gateway refused the request as sent: $reason ($code)"
+            "Tico models refused the request as sent: $reason ($code)"
         },
-        _ => fallback(gateway_reason(fallback(field(source, "message"), text)), "Tico AI Gateway request failed"),
+        _ => fallback(gateway_reason(fallback(field(source, "message"), text)), "Tico models request failed"),
     }
 }
 
@@ -316,7 +316,7 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
                             partial = true
                             s.state.cut_off = true
                             text = text.trim_end()
-                            text.push("\n\n(The Tico AI Gateway cut this reply off: $reason)")
+                            text.push("\n\n(Tico models cut this reply off: $reason)")
                         } else { s.state.problem = reason }
                     } else { s.state.problem = error }
                 }

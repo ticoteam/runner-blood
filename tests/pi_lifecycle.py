@@ -234,7 +234,7 @@ def refused_gateway():
         for aid, text in (
             ("a1", "Tico models are paused: this company is out of credit. "
                    "Your bots use their other models until credit is added (out_of_credit)"),
-            ("a2", "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)"),
+            ("a2", "Agent Tools cap reached: this Agent Tools key has used its monthly spend limit (cap_reached)"),
         ):
             result = hub.completions[aid]
             assert result["outcome"] == "failed" and result["text"] == text
