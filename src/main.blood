@@ -52,7 +52,7 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
     if output("Usage: tico-runner [--config PATH] $form\nExperimental development runner. A folder marked .synthetic keeps every command inside its fixture.") { 0 } else { 1 }
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.live.Sys } {
     let command = arg(args, 0)
     if command == "help" { return help(arg(args, 1), arg(args, 2)) }
     if command != "gh" && (args.contains("--help") || args.contains("-h")) { return help(command, arg(args, 1)) }
@@ -210,7 +210,7 @@ priv fn turn_command(args: Vec<str>) -> u8
 
 // The .synthetic mark in the working folder decides which rules apply. With it,
 // or for a fixture command, nothing outside the private fixture is used.
-priv fn route(args: Vec<str>, named: str) -> u8 needs { Local, Notes, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn route(args: Vec<str>, named: str) -> u8 needs { Local, Notes, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.live.Sys } {
     let command = arg(args, 0)
     if command == "gh" {
         // Every word after gh belongs to gh, --help included.

@@ -33,7 +33,7 @@ priv fn mirror_jobs(mut desk: CredentialDesk, active: Vec<Turn>, now: u64) needs
         let status = if live { real_run_step(mut desk.mirrors[i].run, now) } else { "closed" }
         if status == "waiting" { i += 1; continue }
         let .Some(job) = desk.mirrors.try_remove(i) else { break }
-        let reply = if status == "done" && job.run.code == 0 { json(real_run_text(job.run)) } else { .Null }
+        let reply: std.json.Value = if status == "done" && job.run.code == 0 { json(real_run_text(job.run)) } else { .Null }
         real_run_stop(mut job.run)
         let line = if reply.is_object() { reply.encode() } else { runner.commands.refusal("mirror refresh unavailable") }
         let _ = runner.isolation.Probe.desk_answer(job.id, line)
@@ -62,11 +62,12 @@ priv fn mirror_for_turn(ask: std.json.Value) -> BaseMirror
     w.seconds = 15
     let m = mirror_for_base(w, token)?
     if m.empty { return m }
-    defer { if !m.bundle.is_empty() { let _ = try std.sys.Fs.remove(m.bundle) } }
+    let bundle = m.bundle.clone()
+    defer { if !bundle.is_empty() { let _ = try std.sys.Fs.remove(bundle) } }
     let adopted = is_present(path) && (!base_marker(path).is_object() || flag(base_marker(path), "adopted"))
     mirror_apply(mut w, m, path, adopted)?
     m.supplied = true
-    m
+    move m
 }
 
 // The child gets the read grant on stdin, never on its command line. A

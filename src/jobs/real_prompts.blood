@@ -358,7 +358,7 @@ priv fn prompt_codex(mut k: Keep, folder: str, program: str, model: str, vars: M
 
 // Empty for anything that went wrong. The hub shows its own words then, and
 // what went wrong could hold a part of the source.
-priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str needs { Local, std.sys.Fs } {
+priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str needs { Local, std.sys.Fs, runner.storage.SQLite } {
     let plan = field(job, "subscription")
     let runtime = string(plan, "runtime")
     let model = string(job, "model")
@@ -408,7 +408,7 @@ priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str nee
     if rewrite_content(answer, 4096) { answer } else { "" }
 }
 
-priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs } {
+priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs, runner.storage.SQLite } {
     let began = keep_now()
     let route = "runner-pool-prompts"
     for i in 0..PROMPTS_MOST {
@@ -435,7 +435,7 @@ priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs } {
 
 // The child side. It is not in the help, because only the run loop starts it,
 // in the private state folder.
-priv fn pool_prompts(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+priv fn pool_prompts(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio, runner.storage.SQLite } {
     if args.len() != 2 || !named.starts_with("/") { return usage_error("expected pool-prompts and a tools folder") }
     let home = absolute(".")
     if home.ends_with("/.") { home = home[0..home.len()-2].clone() }

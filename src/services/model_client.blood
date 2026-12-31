@@ -14,26 +14,26 @@ priv struct ModelClient {
     config: Vec<str> = []
 }
 
-priv fn model_listener_close(mut client: ModelClient) {
-    if client.door is .Some(door) { provide { runner.live.Sys } { runner.live.Sys.close(door) } }
+priv fn model_listener_close(mut client: ModelClient) needs { runner.live.Sys } {
+    if client.door is .Some(door) { runner.live.Sys.close(door) }
     client = ModelClient {}
 }
 
-priv fn model_peer_close(mut ep: BrowserEndpoint) {
-    if ep.peer is .Some(socket) { provide { runner.live.Sys } { runner.live.Sys.close(socket) } }
+priv fn model_peer_close(mut ep: BrowserEndpoint) needs { runner.live.Sys } {
+    if ep.peer is .Some(socket) { runner.live.Sys.close(socket) }
     ep.peer = .None
 }
 
-priv fn endpoint_read(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>, mut buf: std.bytes.Bytes, cap: u64) -> i64 needs { Local } {
+priv fn endpoint_read(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>, mut buf: std.bytes.Bytes, cap: u64) -> i64 needs { Local, runner.live.Sys } {
     if ep.peer is .Some(socket) {
-        return provide { runner.live.Sys } { runner.live.Sys.read(socket, mut buf.slice_mut(0, cap)) }
+        return runner.live.Sys.read(socket, mut buf.slice_mut(0, cap))
     }
     Local.browser_read(child, ep.lane, mut buf.slice_mut(0, cap)).to_i64()
 }
 
-priv fn endpoint_write(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> i64 needs { Local } {
+priv fn endpoint_write(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> i64 needs { Local, runner.live.Sys } {
     let part = ep.reply.view_of()[ep.sent..ep.reply.len()]
-    if ep.peer is .Some(socket) { return provide { runner.live.Sys } { runner.live.Sys.write(socket, part) } }
+    if ep.peer is .Some(socket) { return runner.live.Sys.write(socket, part) }
     Local.browser_write(child, ep.lane, part).to_i64()
 }
 
@@ -74,8 +74,8 @@ priv fn model_clients_accept(mut t: Turn) needs { runner.live.Sys } {
 }
 
 priv fn model_client_tick(mut t: Turn, mut bridge: Bridge, port: u64, child: std.ffi.MutPtr<u8>,
-                          now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
-    provide { runner.live.Sys } { model_clients_accept(mut t) }
+                          now: u64, mut scratch: std.bytes.Bytes) needs { Local, runner.live.Sys } {
+    model_clients_accept(mut t)
     let i: u64 = 0
     while i < t.lanes.len() {
         drive_endpoint(mut t.lanes[i], mut bridge, port, t.bot, child, now, mut scratch)
@@ -126,7 +126,7 @@ priv fn model_codex_config(base: str, folder: str) -> Vec<str> {
 }
 
 priv fn model_turn_prepare(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan: std.json.Value, runtime: str) -> bool
-    needs { Local, std.sys.Fs } {
+    needs { Local, std.sys.Fs, runner.live.Sys } {
     let generation = number(plan, "exit_generation", 0)
     let id = string(plan, "id")
     let bot = t.bot.clone()
@@ -141,7 +141,7 @@ priv fn model_turn_prepare(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>,
     let cwd = real_folder(t)
     if cwd.is_empty() { return false }
     model_listener_close(mut t.model_client)
-    let client = provide { runner.live.Sys } { model_listener(runtime, generation) }
+    let client = model_listener(runtime, generation)
     if client.door.is_none() { return false }
     let base = "http://${client.authority}"
     drop_competing(mut vars, runtime)

@@ -72,7 +72,7 @@ priv fn browser_head(mut ep: BrowserEndpoint, text: str) -> u64 {
     200
 }
 
-priv fn child_request(mut ep: BrowserEndpoint, mut world: runner.services.World, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
+priv fn child_request(mut ep: BrowserEndpoint, mut world: runner.services.World, child: std.ffi.MutPtr<u8>) -> u64 needs { Local, runner.live.Sys } {
     let cap: u64 = if ep.model.total > 0 { 65536 } else { 4096 }
     let buf = std.bytes.Bytes.zeroed(cap)
     let got = endpoint_read(ep, child, mut buf, cap)
@@ -204,7 +204,7 @@ priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> b
     true
 }
 
-priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Local } {
+priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Local, runner.live.Sys } {
     abandon(mut ch.transfer)
     if ch.endpoint.peer.is_some() { model_peer_close(mut ch.endpoint) }
     else { Local.browser_done(child, ch.endpoint.lane) }
@@ -212,7 +212,7 @@ priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Loca
 }
 
 priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str, child: std.ffi.MutPtr<u8>,
-                       now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+                       now: u64, mut scratch: std.bytes.Bytes) needs { Local, runner.live.Sys } {
     if ch.stage == "finished" { return }
     let model = !ch.endpoint.model.attempt.is_empty()
     // Tools can run for any time between model requests. Start the clock at

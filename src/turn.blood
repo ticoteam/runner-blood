@@ -572,7 +572,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
 // While the turn's folder is made ready, ask for what does not depend on it.
 // Choosing a plan can change what the hub has active, so it waits until the
 // turn is sure to have a folder.
-priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.live.Sys } {
     if !t.real.active || t.place.stage != "asking" || t.continuation_lost || t.uncertain_start { return }
     let _ = skills_ready(mut t.skills, port, t.id, t.bot)
     let _ = goal_known(port, mut t)
@@ -613,7 +613,7 @@ test "an unopened initial grant retries then returns without acknowledging the t
 
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
-    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio, runner.live.Sys } fails { runner.storage.Error } {
     let id = t.id.clone()
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()

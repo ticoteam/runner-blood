@@ -11,12 +11,10 @@ priv struct ExitHead {
     connect: bool = false
 }
 
-priv fn exit_host(name: str) -> bool {
+priv fn exit_host(name: str) -> bool needs { runner.live.Sys } {
     if name.is_empty() || name.len() > 253 { return false }
     if name.contains(":") {
-        let parsed = false
-        provide { runner.live.Sys } { parsed = runner.live.Sys.address(name, 0) >= 0 }
-        return parsed
+        return runner.live.Sys.address(name, 0) >= 0
     }
     let bytes: [u8] = name
     for b in bytes {
@@ -26,7 +24,7 @@ priv fn exit_host(name: str) -> bool {
     true
 }
 
-priv fn exit_authority(authority: str, connect: bool) -> ExitHead {
+priv fn exit_authority(authority: str, connect: bool) -> ExitHead needs { runner.live.Sys } {
     let bad = ExitHead { words: if connect { "not host:port" } else { "not a host" } }
     let (name, digits_in) = cut_at(authority, ":")
     let explicit = authority.contains(":")
@@ -48,7 +46,7 @@ priv fn exit_authority(authority: str, connect: bool) -> ExitHead {
     ExitHead { status: 0, host: header_lower(name), port, connect }
 }
 
-priv fn exit_head(text: str) -> ExitHead {
+priv fn exit_head(text: str) -> ExitHead needs { runner.live.Sys } {
     let lines = text.split("\r\n")
     if lines.is_empty() { return ExitHead {} }
     let first = lines[0].split(" ")
@@ -94,13 +92,15 @@ priv fn exit_closed(name: str, reason: str) -> str {
 }
 
 test "the browser exit accepts only web ports and drops proxy headers" {
-    let t = exit_head("CONNECT TEST.invalid:443 HTTP/1.1")
-    assert t.status == 0 && t.host == "test.invalid" && t.port == 443 && t.connect
-    assert exit_head("CONNECT nowhere.invalid:81 HTTP/1.1").status == 403
-    assert exit_head("GET http://example.invalid:443/ HTTP/1.1").status == 403
-    assert exit_head("GET http://bad@example.invalid/ HTTP/1.1").status == 400
-    assert exit_head("GET / HTTP/1.1").status == 200
-    let h = exit_head("POST http://EXAMPLE.invalid/a?q HTTP/1.1\r\nHost: example.invalid\r\nProxy-Authorization: test\r\nCONNECTION: keep-alive")
-    assert h.status == 0 && !h.connect && h.host == "example.invalid" && h.port == 80
-    assert h.request == "POST /a?q HTTP/1.1\r\nHost: example.invalid\r\nConnection: close\r\n\r\n"
+    provide { runner.live.Sys } {
+        let t = exit_head("CONNECT TEST.invalid:443 HTTP/1.1")
+        assert t.status == 0 && t.host == "test.invalid" && t.port == 443 && t.connect
+        assert exit_head("CONNECT nowhere.invalid:81 HTTP/1.1").status == 403
+        assert exit_head("GET http://example.invalid:443/ HTTP/1.1").status == 403
+        assert exit_head("GET http://bad@example.invalid/ HTTP/1.1").status == 400
+        assert exit_head("GET / HTTP/1.1").status == 200
+        let h = exit_head("POST http://EXAMPLE.invalid/a?q HTTP/1.1\r\nHost: example.invalid\r\nProxy-Authorization: test\r\nCONNECTION: keep-alive")
+        assert h.status == 0 && !h.connect && h.host == "example.invalid" && h.port == 80
+        assert h.request == "POST /a?q HTTP/1.1\r\nHost: example.invalid\r\nConnection: close\r\n\r\n"
+    }
 }

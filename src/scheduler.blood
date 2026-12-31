@@ -110,7 +110,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
 }
 
 priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, mut harnesses: HarnessHost, mut desk: CredentialDesk, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
-    needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio, runner.live.Sys } fails { runner.storage.Error } {
     // A refused upload can end a turn between two passes.
     if t.done { return true }
     let at = now_us()
@@ -392,7 +392,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     worked
 }
 
-priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
+priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs, runner.live.Sys } {
     // Signal every group before waiting for the first one.
     for t in active {
         if t.child is .Some(c) { Local.signal_child(c, 2) }
@@ -543,7 +543,7 @@ test "only bounded positive integer milliseconds override the queue default" {
 }
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
-    needs { Local, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } fails { runner.storage.Error } {
+    needs { Local, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit, runner.live.Sys } fails { runner.storage.Error } {
     let long_wait = flag(field(config, "synthetic"), "extended_writer_wait")
     let db = runner.storage.open_with_wait("runner.sqlite", long_wait)?
     defer runner.storage.Db.close(move db)

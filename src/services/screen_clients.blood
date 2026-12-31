@@ -52,7 +52,7 @@ priv fn screen_upgrade(mut ch: Channel, port: u64, id: str, now: u64) -> bool ne
 }
 
 priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
-    needs { Local, std.sys.Fs } {
+    needs { Local, std.sys.Fs, runner.live.Sys } {
     if now >= c.opened + 3660000 || !d.up || c.attempt != d.attempt { return false }
     if c.fd < 0 {
         if now >= c.opened + 5000 { return false }
@@ -68,7 +68,7 @@ priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, now
         if !screen_upgrade(mut c.channel, port, c.id, now) { return false }
     }
     if c.server.child is .Some(child) { if Local.exited(child) != 0 { return false } }
-    provide { runner.live.Sys } { stream_pump(mut c.channel, c.fd, .None, mut scratch, now) }
+    stream_pump(mut c.channel, c.fd, .None, mut scratch, now)
 }
 
 priv fn screen_active(d: ScreenDisplay, active: Vec<Turn>, now: u64) -> bool {
@@ -107,7 +107,7 @@ priv fn screen_invited(mut clients: ScreenClients, row: std.json.Value, primary:
 }
 
 priv fn screen_viewers(mut clients: ScreenClients, primary: ScreenDisplay, turns: Vec<ScreenDisplay>, active: Vec<Turn>,
-                       port: u64, feed: Feed, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+                       port: u64, feed: Feed, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs, runner.live.Sys } {
     if feed.screen_wake { clients.due = 0 }
     if clients.call.handle.is_some() || (now >= clients.due && now >= clients.started + 100) {
         if clients.call.handle.is_none() {
@@ -145,7 +145,7 @@ priv fn screen_viewers(mut clients: ScreenClients, primary: ScreenDisplay, turns
 }
 
 priv fn screen_update(mut s: ScreenDesk, mut active: Vec<Turn>, config: std.json.Value, features: std.json.Value,
-                      feed: Feed, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+                      feed: Feed, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs, runner.live.Sys } {
     let changed = false
     if now >= s.monitor {
         let registration = string(field(config, "synthetic"), "registration")

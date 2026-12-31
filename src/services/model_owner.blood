@@ -32,11 +32,9 @@ priv fn model_site_close(mut site: ModelSite) needs { Local, runner.live.Sys } {
     runner.live.model_close(mut site.http)
 }
 
-priv fn model_owner_shutdown(mut s: ModelOwner) needs { Local } {
+priv fn model_owner_shutdown(mut s: ModelOwner) needs { Local, runner.live.Sys } {
     abandon(mut s.link.transfer)
-    provide { runner.live.Sys } {
-        for site in mut s.active { model_site_close(mut site) }
-    }
+    for site in mut s.active { model_site_close(mut site) }
     s = ModelOwner {}
 }
 
@@ -205,7 +203,7 @@ priv fn model_serve(mut site: ModelSite, port: u64, now: u64, used: u64, mut scr
     true
 }
 
-priv fn model_owner_tick(mut s: ModelOwner, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+priv fn model_owner_tick(mut s: ModelOwner, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, runner.live.Sys } {
     if !s.enabled || !live_mode() { return }
     if now >= s.again && !model_owner_link(mut s, port, now, mut scratch) {
         if now >= s.link.transfer.started + 30000 { s.delay = 1000 }
@@ -216,18 +214,16 @@ priv fn model_owner_tick(mut s: ModelOwner, port: u64, now: u64, mut scratch: st
     }
     let used: u64 = 0
     for site in s.active { used += site.reserved }
-    provide { runner.live.Sys } {
-        let i: u64 = 0
-        while i < s.active.len() {
-            used -= s.active[i].reserved
-            if model_serve(mut s.active[i], port, now, used, mut scratch) {
-                used += s.active[i].reserved
-                i += 1
-                continue
-            }
-            model_site_close(mut s.active[i])
-            let _ = s.active.try_remove(i)
+    let i: u64 = 0
+    while i < s.active.len() {
+        used -= s.active[i].reserved
+        if model_serve(mut s.active[i], port, now, used, mut scratch) {
+            used += s.active[i].reserved
+            i += 1
+            continue
         }
+        model_site_close(mut s.active[i])
+        let _ = s.active.try_remove(i)
     }
 }
 

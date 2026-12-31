@@ -20,9 +20,9 @@ priv fn prompt_log(path: str, before: i64) -> i64 needs { SQLite } fails { Error
     number(result[0][0])?
 }
 
-pub fn prompt_step(path: str, before: i64) -> i64 needs { std.sys.Fs } {
+pub fn prompt_step(path: str, before: i64) -> i64 needs { std.sys.Fs, SQLite } {
     if !(std.sys.Fs.exists(path) ?? true) { return -1 }
     let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return -2 }
     if info.kind != .File || info.nlink != 1 || (std.sys.Fs.resolve(path) ?? "") != path { return -2 }
-    provide { SQLite } { prompt_log(path, before) ?? -2 }
+    prompt_log(path, before) ?? -2
 }

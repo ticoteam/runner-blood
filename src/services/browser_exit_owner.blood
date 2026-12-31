@@ -33,13 +33,11 @@ priv fn exit_release(mut site: ExitSite) needs { Local, runner.live.Sys } {
     site.stream = .None
 }
 
-priv fn exit_shutdown(mut s: ExitShare) needs { Local } {
+priv fn exit_shutdown(mut s: ExitShare) needs { Local, runner.live.Sys } {
     abandon(mut s.link.transfer)
     abandon(mut s.four)
     abandon(mut s.six)
-    provide { runner.live.Sys } {
-        for site in mut s.active { exit_release(mut site) }
-    }
+    for site in mut s.active { exit_release(mut site) }
     s = ExitShare {}
 }
 
@@ -82,7 +80,7 @@ priv fn exit_probe(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes
     }
 }
 
-priv fn exit_join(mut s: ExitShare, row: std.json.Value, port: u64, now: u64) needs { Local } {
+priv fn exit_join(mut s: ExitShare, row: std.json.Value, port: u64, now: u64) needs { Local, runner.live.Sys } {
     if string(row, "op") == "hello" {
         let count: u64 = 0
         for address in texts(field(row, "seen")) {
@@ -146,7 +144,7 @@ priv fn exit_serve(mut site: ExitSite, now: u64, mut scratch: std.bytes.Bytes) -
     masked(mut site.relay, 129, "{\"ok\":true}")
 }
 
-priv fn exit_link(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+priv fn exit_link(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, runner.live.Sys } {
     if s.link.transfer.handle.is_none() {
         if s.checking { return true }
         let room = std.bytes.Bytes.zeroed(4300)
@@ -188,7 +186,7 @@ priv fn exit_link(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.
     true
 }
 
-priv fn exit_share(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+priv fn exit_share(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, runner.live.Sys } {
     if !s.enabled || !live_mode() { return }
     if now >= s.again {
         exit_probe(mut s, port, now, mut scratch)
@@ -201,12 +199,10 @@ priv fn exit_share(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes
             s.inspect = 0
         }
     }
-    provide { runner.live.Sys } {
-        let i: u64 = 0
-        while i < s.active.len() {
-            if exit_serve(mut s.active[i], now, mut scratch) { i += 1; continue }
-            exit_release(mut s.active[i])
-            let _ = s.active.try_remove(i)
-        }
+    let i: u64 = 0
+    while i < s.active.len() {
+        if exit_serve(mut s.active[i], now, mut scratch) { i += 1; continue }
+        exit_release(mut s.active[i])
+        let _ = s.active.try_remove(i)
     }
 }

@@ -160,12 +160,12 @@ priv fn real_fail(mut real: RealTurn, why: str, unavailable: bool) {
 
 // True once this harness can start or has a reason it cannot. False means a
 // request or a probe is still running and the turn should be looked at again.
-priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bool needs { Local, std.sys.Fs } {
+priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bool needs { Local, std.sys.Fs, runner.live.Sys } {
     real_prepared_until(mut pool, mut t, harness, "", now)
 }
 
 // The same, but it goes no further than the named stage.
-priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str, now: u64) -> bool needs { Local, std.sys.Fs } {
+priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str, now: u64) -> bool needs { Local, std.sys.Fs, runner.live.Sys } {
     let gateway = gateway_turn(t)
     if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
@@ -186,7 +186,7 @@ priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str
     false
 }
 
-priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, runner.live.Sys } {
     let runtime = usage_runtime(t.real.harness)
     if now < t.real.again { return false }
     if t.real.stage == "open" {
@@ -504,7 +504,7 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
     true
 }
 
-priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
+priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs, runner.live.Sys } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
     if !bot_login(mut vars, t.real.registration, t.real.harness) {

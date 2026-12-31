@@ -44,26 +44,22 @@ priv fn exit_drop(mut desk: ExitRoutes, index: u64) needs { Local, runner.live.S
     }
 }
 
-priv fn exit_stop(mut desk: ExitRoutes) needs { Local } {
+priv fn exit_stop(mut desk: ExitRoutes) needs { Local, runner.live.Sys } {
     exit_shutdown(mut desk.sharing)
-    provide { runner.live.Sys } {
-        while !desk.routes.is_empty() { exit_drop(mut desk, desk.routes.len()-1) }
-    }
+    while !desk.routes.is_empty() { exit_drop(mut desk, desk.routes.len()-1) }
 }
 
-priv fn exit_keep(mut desk: ExitRoutes, listed: std.json.Value, asked: u64) needs { Local } {
+priv fn exit_keep(mut desk: ExitRoutes, listed: std.json.Value, asked: u64) needs { Local, runner.live.Sys } {
     let .List(items) = listed else { return }
     let keep: Set<str> = []
-    for item in items {
-        let .Str(bot) = item else { return }
+    for i in 0..items.len() {
+        let .Str(bot) = items[i] else { return }
         let _ = keep.insert(bot.clone())
     }
-    provide { runner.live.Sys } {
-        let i = desk.routes.len()
-        while i > 0 {
-            i -= 1
-            if desk.routes[i].used < asked && !keep.contains(desk.routes[i].bot) { exit_drop(mut desk, i) }
-        }
+    let i = desk.routes.len()
+    while i > 0 {
+        i -= 1
+        if desk.routes[i].used < asked && !keep.contains(desk.routes[i].bot) { exit_drop(mut desk, i) }
     }
 }
 
@@ -97,9 +93,8 @@ priv fn exit_attach(mut desk: ExitRoutes, t: Turn, now: u64) -> Option<str> need
     .Some(desk.routes[at].address.clone())
 }
 
-priv fn exit_variables(mut desk: ExitRoutes, t: Turn, root: str, mut vars: Map<str, str>) -> bool needs { Local } {
-    let offered: Option<str> = .None
-    provide { runner.live.Sys } { offered = exit_attach(mut desk, t, Local.elapsed_us() / 1000) }
+priv fn exit_variables(mut desk: ExitRoutes, t: Turn, root: str, mut vars: Map<str, str>) -> bool needs { Local, runner.live.Sys } {
+    let offered = exit_attach(mut desk, t, Local.elapsed_us() / 1000)
     let .Some(proxy) = offered else { return false }
     if proxy.is_empty() { return true }
     let previous = vars.lookup("CHROMIUM_FLAGS") ?? ""
@@ -156,23 +151,21 @@ priv fn exit_advance(mut route: ExitRoute, active: Vec<Turn>, port: u64, now: u6
 }
 
 priv fn proxy_tick(mut desk: ExitRoutes, mut bridge: BrowserBridge, active: Vec<Turn>, port: u64, now: u64,
-                   mut scratch: std.bytes.Bytes) needs { Local } {
+                   mut scratch: std.bytes.Bytes) needs { Local, runner.live.Sys } {
     exit_share(mut desk.sharing, port, now, mut scratch)
     bridge.exits.clear()
-    provide { runner.live.Sys } {
-        let i: u64 = 0
-        while i < desk.routes.len() {
-            exit_advance(mut desk.routes[i], active, port, now, mut scratch)
-            if desk.routes[i].retired && desk.routes[i].calls.is_empty() {
-                exit_drop(mut desk, i)
-                continue
-            }
-            if Local.users_on() != 0 {
-                let uid = Local.users_number(BROWSER_USER).to_u64()
-                if uid > 0 && uid != 65534 { let _ = desk.routes[i].shared.insert(uid) }
-            }
-            bridge.exits.insert(desk.routes[i].bot.clone(), desk.routes[i].address.clone())
-            i += 1
+    let i: u64 = 0
+    while i < desk.routes.len() {
+        exit_advance(mut desk.routes[i], active, port, now, mut scratch)
+        if desk.routes[i].retired && desk.routes[i].calls.is_empty() {
+            exit_drop(mut desk, i)
+            continue
         }
+        if Local.users_on() != 0 {
+            let uid = Local.users_number(BROWSER_USER).to_u64()
+            if uid > 0 && uid != 65534 { let _ = desk.routes[i].shared.insert(uid) }
+        }
+        bridge.exits.insert(desk.routes[i].bot.clone(), desk.routes[i].address.clone())
+        i += 1
     }
 }
