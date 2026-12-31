@@ -51,57 +51,6 @@ priv fn screen_upgrade(mut ch: Channel, port: u64, id: str, now: u64) -> bool ne
     open_channel(mut ch, port, path, headers, now)
 }
 
-// Feed either side only as fast as the other can accept. No copies are
-// retained other than a single pending frame in each direction.
-priv fn screen_pump(mut c: ScreenClient, mut scratch: std.bytes.Bytes, now: u64) -> bool needs { Local } {
-    if c.channel.stage == "connect" || c.channel.stage == "upgrade" {
-        return channel_step(mut c.channel, now) >= 0
-    }
-    let .Some(handle) = c.channel.transfer.handle else { return false }
-    for _ in 0..8 {
-        let progress = false
-        if c.channel.sent < c.channel.output.len() {
-            let n = Local.channel_write(handle, c.channel.output.view_of()[c.channel.sent..c.channel.output.len()])
-            if n < 0 { return false }
-            c.channel.sent += n.to_u64()
-            progress = n > 0
-        }
-        if c.channel.sent == c.channel.output.len() {
-            if c.channel.stage == "close" { return false }
-            c.channel.output.clear()
-            c.channel.sent = 0
-            let n = Local.screen_read(c.fd, mut scratch.slice_mut(0, 65536))
-            if n < 0 { return false }
-            if n > 0 {
-                if !mask_bytes(mut c.channel, 130, scratch.view_of()[0..n.to_u64()]) { return false }
-                progress = true
-            }
-        }
-        if c.channel.endpoint.sent < c.channel.endpoint.reply.len() {
-            let n = Local.screen_write(c.fd, c.channel.endpoint.reply.view_of()[c.channel.endpoint.sent..c.channel.endpoint.reply.len()])
-            if n < 0 { return false }
-            c.channel.endpoint.sent += n.to_u64()
-            if n > 0 { progress = true }
-        }
-        if c.channel.endpoint.sent == c.channel.endpoint.reply.len() && c.channel.output.len() < 66000 {
-            c.channel.endpoint.reply.clear()
-            c.channel.endpoint.sent = 0
-            let parsed = pump_server(mut c.channel)
-            if parsed < 0 { return false }
-            if parsed == 0 {
-                let n = Local.channel_read(handle, mut scratch.slice_mut(0, 16384))
-                if n < 0 { return false }
-                if n > 0 {
-                    c.channel.input.push_bytes(scratch.view_of()[0..n.to_u64()])
-                    progress = true
-                }
-            } else { progress = true }
-        }
-        if !progress { break }
-    }
-    true
-}
-
 priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
     if now >= c.opened + 3660000 || !d.up || c.attempt != d.attempt { return false }
@@ -119,7 +68,7 @@ priv fn screen_client_tick(mut c: ScreenClient, d: ScreenDisplay, port: u64, now
         if !screen_upgrade(mut c.channel, port, c.id, now) { return false }
     }
     if c.server.child is .Some(child) { if Local.exited(child) != 0 { return false } }
-    screen_pump(mut c, mut scratch, now)
+    provide { runner.live.Sys } { stream_pump(mut c.channel, c.fd, .None, mut scratch, now) }
 }
 
 priv fn screen_active(d: ScreenDisplay, active: Vec<Turn>, now: u64) -> bool {

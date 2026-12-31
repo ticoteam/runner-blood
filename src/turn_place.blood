@@ -6,6 +6,7 @@
 namespace runner
 
 priv struct TurnPlace {
+    burst: str = ""
     // Nothing yet, waiting to try again, asking a child, or ready.
     stage: str = ""
     run: RealRun = RealRun {}
@@ -67,6 +68,10 @@ priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bo
     vars.insert("LC_ALL", "C")
     if program.is_empty() || !real_run_open(mut run, program, ["folder"], "/", vars, flight_request(ask.encode()), until) { return "" }
     desk.guests.insert(guest.clone(), bot.clone())
+    if string(ask, "what") == "burst-prepare" || string(ask, "what") == "burst-recover" {
+        let repo = string(ask, "burst_repository")
+        desk.burst.insert(guest.clone(), if string(ask, "what") == "burst-recover" { "recover:$repo" } else { repo })
+    }
     guest
 }
 
@@ -75,6 +80,7 @@ priv fn folder_said(mut run: RealRun, mut desk: CredentialDesk, mut guest: str, 
     let state = real_run_step(mut run, now)
     if state == "waiting" { return .None }
     let _ = desk.guests.remove(guest)
+    let _ = desk.burst.remove(guest)
     guest = ""
     let said = if state == "done" && run.code == 0 { json(real_run_text(run)) } else { std.json.Value.Null }
     flight_read(said)
@@ -84,7 +90,10 @@ priv fn folder_said(mut run: RealRun, mut desk: CredentialDesk, mut guest: str, 
 
 priv fn folder_stop(mut run: RealRun, mut desk: CredentialDesk, mut guest: str) needs { Local } {
     real_run_stop(mut run)
-    if !guest.is_empty() { let _ = desk.guests.remove(guest) }
+    if !guest.is_empty() {
+        let _ = desk.guests.remove(guest)
+        let _ = desk.burst.remove(guest)
+    }
     guest = ""
 }
 
@@ -211,7 +220,11 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     let bot = active[at].bot.clone()
     // The turn's own user may not look there yet.
     let was = Local.act(bot)
-    let main = if projects.starts_with("/") { bot_folder(projects, bot, cfg) } else { "" }
+    let main = if projects.starts_with("/") { registered_folder(projects, bot, cfg, field(config, "repos")) } else { "" }
+    if main.is_empty() && projects.starts_with("/") {
+        Local.act_back(was)
+        return place_fail(mut active[at], "The registered repository cannot be used by this bot")
+    }
     let found = !main.is_empty() && is_present(main)
     let here = found && is_present("$main/.git")
     let made = is_present("$projects/sessions/bot-$bot/${place_task(attempt)}/.git")
@@ -221,6 +234,17 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         if !issue.is_empty() { return place_fail(mut active[at], issue) }
     }
     active[at].place.main = main.clone()
+    if burst_turn(attempt) {
+        if !here { return burst_mismatch(mut active[at]) }
+        if main_used(active, at, main) || folder_busy(active, at, main) { return false }
+        let ask = burst_request("burst-start", main, string(attempt, "burst_repository"))
+        let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask, now + 90000)
+        if guest.is_empty() { return burst_mismatch(mut active[at]) }
+        active[at].place.guest = guest
+        active[at].place.kind = "main"
+        active[at].place.stage = "asking"
+        return false
+    }
     let ask = std.json.object()
     if flag(attempt, "personal") {
         // Nothing of the bot is here, so there is nothing to copy either.
@@ -366,6 +390,11 @@ priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
 priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, mut fetches: FetchDesk, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
     t.place.making = false
+    if burst_turn(t.attempt) {
+        if !flag(said, "ready") || string(said, "head").is_empty() { return burst_mismatch(mut t) }
+        t.place.head = string(said, "head")
+        return place_ready(mut t, t.place.main.clone())
+    }
     folder_notes(said)
     fetch_noted(mut fetches, t.place.main, t.bot, said, t.place.asked, number(t.attempt, "generation", 0))
     report_noted(mut care, t.bot, said)
@@ -664,7 +693,7 @@ priv fn place_publish(port: u64, mut active: Vec<Turn>, at: u64, mut pool: Pool,
     if stage.is_empty() {
         let kind = active[at].place.kind.clone()
         let folder = active[at].place.folder.clone()
-        if !active[at].real.active || !active[at].admitted || !active[at].synced || active[at].lease.lost ||
+        if burst_turn(active[at].attempt) || !active[at].real.active || !active[at].admitted || !active[at].synced || active[at].lease.lost ||
             active[at].outcome != "completed" || (kind != "main" && kind != "task") || folder.is_empty() ||
             (active[at].place.held && !flag(cfg, "memory_pass")) || !is_present("$folder/.git") {
             active[at].place.publish = "done"

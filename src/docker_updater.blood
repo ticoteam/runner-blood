@@ -1,0 +1,284 @@
+// Contract adapted from Tico runner-rs/src/follow.rs and docker/updater.py at
+// 975f354299, Apache-2.0. A runner in a container cannot replace itself. It asks
+// the updater beside it, which alone may talk to Docker, for the hub's release.
+namespace runner
+
+priv const DOCKER_HOLD: str = "docker-update-hold.json"
+priv const UPDATER_EVERY: u64 = 30000
+priv const UPDATER_SECONDS: u64 = 10
+priv const DOCKER_NO_SPACE: str = "Not enough disk space to update. Free space on this computer (Docker: `docker image prune -a`); the update retries when space frees."
+
+priv struct DockerUpdater {
+    on: bool = false
+    url: str = ""
+    token_file: str = ""
+    compose: bool = false
+    pinned: bool = false
+    // The release of the image that this process runs in.
+    release: str = ""
+    // An update was seen changing containers and nobody said how it ended.
+    holding: bool = false
+    held: str = ""
+    unsaved: bool = false
+    looked: bool = false
+    next: u64 = 0
+    // The release that the request under way asks for, or "" for a status read.
+    asked: str = ""
+}
+
+// The image says which release it is. One that does not has the number that
+// this program was built with.
+priv fn docker_release(named: str, built: str) -> str {
+    let text = named.trim().clone()
+    while text.starts_with("v") { text = text[1..text.len()].clone() }
+    if release_version(text) && runner.lifecycle.behind("", text) { return text }
+    let own = built_release(built)
+    if own == "dev" { "" } else { own }
+}
+
+priv fn open_docker_updater(config: std.json.Value) -> DockerUpdater needs { Local } {
+    let url = host_env("TICO_UPDATER_URL")
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    DockerUpdater { on: true, url, token_file: empty_or(host_env("TICO_UPDATER_TOKEN_FILE"), "/control/updater-token"),
+        compose: host_env("TICO_RUNNER_COMPOSE") == "1",
+        pinned: flag(config, "pinned") || host_env("TICO_RUNNER_PINNED") == "1",
+        release: docker_release(host_env("TICO_VERSION"), BUILT_AS) }
+}
+
+priv struct DockerSaved {
+    found: bool = false
+    to: str = ""
+    why: str = ""
+}
+
+// Only a file that is certainly not there is no hold.
+priv fn docker_saved() -> DockerSaved needs { std.sys.Fs } {
+    if !is_present(DOCKER_HOLD) {
+        if std.sys.Fs.exists(DOCKER_HOLD) ?? true { return DockerSaved { found: true, why: "its folder cannot be read" } }
+        return DockerSaved {}
+    }
+    let raw = std.sys.Fs.read_text(DOCKER_HOLD) catch { _ => return DockerSaved { found: true, why: "it cannot be opened" } }
+    let to = string(json(raw), "to")
+    if to.is_empty() { return DockerSaved { found: true, why: "it does not name an update" } }
+    DockerSaved { found: true, to }
+}
+
+priv fn docker_save(to: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_durable(DOCKER_HOLD, "{\"to\":${std.json.encode(to)}}", .Stable)) is .Ok(_)
+}
+
+// Why new work must wait although nothing here is running, or .None. Docker may
+// still stop this container once the updater said `restarting` or `uncertain`.
+// So the hold is kept in memory and on disk until the updater names the outcome
+// of that same update. Its silence, a lost status or a new start do not end it.
+priv fn docker_hold(mut u: DockerUpdater, code: u64, status: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    u.unsaved = false
+    let saved = docker_saved()
+    if u.holding && !u.held.is_empty() && saved.to != u.held {
+        if docker_save(u.held) { saved = DockerSaved { found: true, to: u.held.clone() } } else { u.unsaved = true }
+    }
+    let .Some(why) = docker_hold_reason(mut u, saved, code, status) else { return .None }
+    if !u.unsaved { return .Some(why) }
+    let full = "$why (could not save this hold, so a restart would lose it)"
+    .Some(full.trim().clone())
+}
+
+priv fn docker_hold_reason(mut u: DockerUpdater, saved: DockerSaved, code: u64, status: std.json.Value) -> Option<str>
+    needs { std.sys.Fs } {
+    let answered = code >= 200 && code < 300
+    let state = if answered { string(status, "state") } else { "" }
+    let to = if answered { string(status, "to") } else { "" }
+    if !u.url.is_empty() && (state == "restarting" || state == "uncertain") {
+        u.holding = true
+        u.held = to.clone()
+        if to.is_empty() || saved.to != to { u.unsaved = !docker_save(to) }
+        return .Some(string(status, "message"))
+    }
+    if !u.holding && !saved.found { return .None }
+    if !u.holding && !saved.why.is_empty() {
+        return .Some("holding work: the saved Docker update hold cannot be read (${saved.why}); end it by hand once Docker shows one runner container (docs/real-mode.md)")
+    }
+    let held = if u.holding { u.held.clone() } else { saved.to.clone() }
+    let what = "holding work: the updater was changing containers for ${empty_or(held, "an unknown release")}"
+    if u.url.is_empty() { return .Some("$what and no updater is set up") }
+    if !held.is_empty() && to == held && (state == "rolled_back" || state == "failed" || state == "healthy") {
+        if is_present(DOCKER_HOLD) && !((try std.sys.Fs.remove(DOCKER_HOLD)) is .Ok(_)) {
+            return .Some("holding work: the update to $held settled, but its saved hold could not be removed")
+        }
+        u.holding = false
+        u.held = ""
+        u.unsaved = false
+        return .None
+    }
+    if answered { return .Some("$what and has not said how that ended (it says ${empty_or(state, "nothing")}); if it lost its status, end the hold by hand (docs/real-mode.md)") }
+    if code == 0 { return .Some("$what and does not answer") }
+    .Some("$what and answered $code")
+}
+
+priv fn docker_hint(compose: bool, want: str) -> str {
+    if compose { return "no updater is set up; run docker compose pull && docker compose up -d on this box" }
+    "no updater is set up; move this runner onto the compose file that has one: on this box run curl -fsSL https://github.com/ticoteam/tico/releases/download/v$want/install.sh -o install.sh && sh install.sh --runner --url <your Tico address> --code <new code from Settings > Computers > Add computer> --label <name>"
+}
+
+priv fn docker_problem(code: u64) -> str {
+    if code == 0 { "the updater did not answer" } else { "the updater answered $code" }
+}
+
+// The updater's last failure by the fields of our own, for one rule on space.
+priv fn docker_failure(status: std.json.Value) -> std.json.Value {
+    let free = number(status, "disk_free", std.u64.MAX)
+    let disk = if free == std.u64.MAX { "" } else { ",\"disk_free\":$free" }
+    json("{\"to\":${std.json.encode(string(status, "to"))},\"error\":${std.json.encode(string(status, "message"))},\"at\":${field(status, "at").encode()}$disk}")
+}
+
+// Work stops being taken, and the updater has the next word.
+priv fn docker_under_way(mut d: ReleaseDesk, error: str) {
+    d.phase = "updating"
+    d.closed = true
+    d.state = "updating"
+    d.error = error.clone()
+}
+
+// Where the runner stands after one answer. Code zero is no answer at all. An
+// updater that is away cannot update anything, so this runner goes on working.
+priv fn docker_decide(mut d: ReleaseDesk, code: u64, status: std.json.Value, free: u64, now: u64) needs { std.sys.Fs } {
+    if docker_hold(mut d.docker, code, status) is .Some(why) { docker_under_way(mut d, why); return }
+    if !runner.lifecycle.behind(d.docker.release, d.want) { release_give_up(mut d, "idle", ""); return }
+    if d.docker.pinned { release_give_up(mut d, "pinned", "pinned to this release; the server runs ${d.want}"); return }
+    if d.docker.url.is_empty() { release_give_up(mut d, "blocked", docker_hint(d.docker.compose, d.want)); return }
+    if code < 200 || code >= 300 { release_give_up(mut d, "failed", docker_problem(code)); return }
+    let to = string(status, "to")
+    while to.starts_with("v") { to = to[1..to.len()].clone() }
+    let state = if to == d.want { string(status, "state") } else { "" }
+    match state {
+        "rolled_back" | "failed" => {
+            let failure = docker_failure(status)
+            if !release_room(mut d.disk, failure, free) {
+                let error = string(failure, "error")
+                release_give_up(mut d, state, if release_full(error) { DOCKER_NO_SPACE.clone() } else { error })
+                return
+            }
+        },
+        "pulling" | "restarting" => { docker_under_way(mut d, ""); return },
+        // The new image is up and does not say so. Another pull would not help.
+        "healthy" => {
+            release_give_up(mut d, "failed", "updated to ${d.want}, but this runner still reports ${empty_or(d.docker.release, "no release")}")
+            return
+        },
+        _ => {},
+    }
+    // Due. A wait that has begun goes on, also for a newer release.
+    if d.phase != "waiting" {
+        d.phase = "waiting"
+        d.since = now
+        d.closed = false
+    }
+    d.target = d.want.clone()
+    d.state = "waiting"
+    d.error = ""
+}
+
+// 409 means that the updater is at it already.
+priv fn docker_launched(mut d: ReleaseDesk, code: u64) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (code >= 200 && code < 300) || code == 409 {
+        std.sys.Stdio.eprintln("Tico runner: updating to ${d.target}")
+        docker_under_way(mut d, "")
+        return
+    }
+    let error = "could not start the update: ${docker_problem(code)}"
+    std.sys.Stdio.eprintln("Tico runner: $error")
+    release_give_up(mut d, "failed", error)
+    record_update(".", "failed", d.target, error)
+}
+
+// Ends the status read that may be under way: its answer would be older.
+priv fn docker_ask(mut d: ReleaseDesk, version: str, now: u64) -> bool needs { Local, std.sys.Fs } {
+    real_run_stop(mut d.run)
+    d.run = RealRun {}
+    d.docker.asked = version.clone()
+    let token = (std.sys.Fs.read_text(d.docker.token_file) ?? "").trim().clone()
+    let route = if version.is_empty() { "status" } else { "update" }
+    let body = if version.is_empty() { "" } else { "{\"version\":${std.json.encode(version)}}" }
+    fetch_open(mut d.run, RealFetch { url: "${d.docker.url}/$route", token, body, connect_s: UPDATER_SECONDS, total_s: UPDATER_SECONDS }, "/", now)
+}
+
+priv fn docker_answered(mut d: ReleaseDesk, code: u64, body: str, now: u64)
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.docker.asked.is_empty() { docker_decide(mut d, code, json(body), runner.isolation.Probe.space("/", 1), now) }
+    else { docker_launched(mut d, code) }
+    d.docker.asked = ""
+    d.docker.next = now + UPDATER_EVERY
+}
+
+// True when the hub should hear of a change at once. While this runner stops
+// (`open` is false) it still notes a hold, for the start that follows.
+priv fn docker_tick(mut d: ReleaseDesk, version: str, features: std.json.Value, idle: bool, open: bool, now: u64) -> bool
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let before = "${d.state} ${d.want} ${d.error}"
+    if !d.docker.looked {
+        // No work is taken before the updater has said how that update ended.
+        d.docker.looked = true
+        if docker_saved().found { docker_under_way(mut d, "holding work: waiting for the updater to say how its last update ended") }
+    }
+    if version != d.want {
+        d.want = version.clone()
+        d.docker.next = now
+    }
+    if d.run.child.is_some() {
+        if fetch_step(mut d.run, now) is .Some(reply) { docker_answered(mut d, reply.status, reply.body, now) }
+    } else if now >= d.docker.next {
+        if d.docker.url.is_empty() || !docker_ask(mut d, "", now) { docker_answered(mut d, 0, "", now) }
+    }
+    // A wait here has no limit: only a checkout gives its claims back.
+    if open && d.phase == "waiting" && d.target == d.want {
+        let next = release_wait(d, idle, features, now)
+        if next == "close" { d.closed = true }
+        else if next == "go" {
+            let target = d.target.clone()
+            docker_under_way(mut d, "")
+            if !docker_ask(mut d, target, now) { docker_answered(mut d, 0, "", now) }
+        }
+    }
+    before != "${d.state} ${d.want} ${d.error}"
+}
+
+test "an image names its release and a build without one has none" {
+    assert docker_release("v0.7.2", "tico-runner 0.7.1") == "0.7.2" && docker_release(" 0.7.2 ", "tico-runner 0.7.1 (Blood development)") == "0.7.2"
+    for named in ["", "latest", "main", "0.7"] {
+        assert docker_release(named, "tico-runner 0.7.1") == "0.7.1" && docker_release(named, "tico-runner 0.7.1 (Blood development)").is_empty()
+    }
+}
+
+test "an updater decides whether a contained runner waits, works or holds" {
+    provide { std.sys.SystemFs } {
+        let d = ReleaseDesk { want: "0.7.2", docker: DockerUpdater { on: true, url: "http://updater:8080", release: "0.7.1" } }
+        docker_decide(mut d, 0, .Null, 100, 1000)
+        assert d.state == "failed" && d.error == "the updater did not answer" && !d.closed && d.phase.is_empty()
+        docker_decide(mut d, 401, .Null, 100, 1000)
+        assert d.error == "the updater answered 401" && !d.closed
+        docker_decide(mut d, 200, json(r#"{"state":"idle","to":""}"#), 100, 1000)
+        assert d.state == "waiting" && d.phase == "waiting" && d.target == "0.7.2" && d.since == 1000 && !d.closed
+        // The wait keeps its start, and the outcome of another update is no news.
+        docker_decide(mut d, 200, json(r#"{"state":"failed","to":"v0.7.1","message":"old"}"#), 100, 5000)
+        assert d.phase == "waiting" && d.since == 1000
+        docker_decide(mut d, 200, json(r#"{"state":"pulling","to":"v0.7.2"}"#), 100, 5000)
+        assert d.state == "updating" && d.closed && d.error.is_empty()
+        docker_decide(mut d, 200, json(r#"{"state":"healthy","to":"v0.7.2"}"#), 100, 5000)
+        assert d.state == "failed" && d.error == "updated to 0.7.2, but this runner still reports 0.7.1" && !d.closed
+        let full = json(r#"{"state":"rolled_back","to":"v0.7.2","message":"no space left on device","disk_free":100}"#)
+        docker_decide(mut d, 200, full, 100, 5000)
+        assert d.state == "rolled_back" && d.error == DOCKER_NO_SPACE && !d.closed
+        docker_decide(mut d, 200, full, 101, 6000)
+        assert d.state == "waiting" && d.since == 6000
+        d.docker.pinned = true
+        docker_decide(mut d, 200, full, 101, 6000)
+        assert d.state == "pinned" && d.error == "pinned to this release; the server runs 0.7.2"
+        d.docker.pinned = false
+        d.docker.url = ""
+        docker_decide(mut d, 0, .Null, 101, 6000)
+        assert d.state == "blocked" && d.error.contains("v0.7.2/install.sh") && docker_hint(true, "0.7.2").contains("docker compose pull")
+        d.docker.release = "0.7.2"
+        docker_decide(mut d, 0, .Null, 101, 6000)
+        assert d.state == "idle" && d.error.is_empty()
+    }
+}

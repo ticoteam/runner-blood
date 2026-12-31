@@ -40,6 +40,7 @@ priv fn turn_checkout(attempt: std.json.Value) -> str {
 // All external input comes through the same synthetic hub as the scheduler.
 // Runner updates are decisions and receipts only. No installer is addressable.
 priv struct Bridge {
+    live: bool = false
     port: u64 = 0
     handoff: bool = false
     recover_merge: bool = false
@@ -117,7 +118,7 @@ priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
     for item in entries {
         let bot = string(item, "bot")
         if !seen.insert(bot.clone()) { let _ = duplicates.insert(bot.clone()) }
-        if !flag(item, "burst_guest") && field(item, "burst_preparation").is_null() { continue }
+        if b.live || (!flag(item, "burst_guest") && field(item, "burst_preparation").is_null()) { continue }
         let name = string(item, "fixture_repository")
         if !name.is_empty() { let _ = protected.insert(name.clone()) }
         if !identifier(bot) || guests.len() >= 32 { continue }
@@ -204,7 +205,7 @@ priv fn bridge_conflict(b: Bridge, attempt: std.json.Value) -> bool {
     let bot = string(attempt, "bot")
     if burst_turn(attempt) {
         let repo = string(attempt, "burst_repository")
-        return !repo.is_empty() && b.guests.lookup(bot) == .Some(repo.clone()) && burst_busy(b, repo)
+        return !repo.is_empty() && (b.live || b.guests.lookup(bot) == .Some(repo.clone())) && burst_busy(b, repo)
     }
     let name = string(attempt, "fixture_repository")
     if name.is_empty() || turn_checkout(attempt).is_empty() || b.repositories.lookup(bot) != .Some(name.clone()) {
@@ -263,6 +264,10 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
     if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
     let name = string(attempt, "fixture_repository")
+    if b.live && burst_turn(attempt) {
+        b.burst_holders.insert(id, string(attempt, "burst_repository"))
+        return true
+    }
     let room = personal_room(attempt)
     if !room.is_empty() {
         if !b.recovered || burst_turn(attempt) || b.guests.lookup(bot).is_some() ||
@@ -323,12 +328,17 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
 }
 
 priv fn bridge_settle(mut b: Bridge, mut t: Turn) -> str needs { std.sys.Fs, std.sys.Process } {
-    if b.mismatches.contains(t.id) {
+    if t.place.burst == "mismatch" || b.mismatches.contains(t.id) {
         t.text = "The prepared Burst checkout is no longer available"
         t.outcome = "interrupted"
         return ",\"burst_checkout\":\"mismatch\""
     }
     if !t.admitted || !burst_turn(t.attempt) { return "" }
+    if t.real.active {
+        if t.place.burst == "delivered" { return "" }
+        t.outcome = "interrupted"
+        return r#","burst_checkout":"unpublished""#
+    }
     let name = string(t.attempt, "burst_repository")
     let owned = b.burst_holders.lookup(t.id) == .Some(name.clone()) && b.guests.lookup(t.bot) == .Some(name.clone())
     if owned {

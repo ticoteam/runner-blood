@@ -1,0 +1,178 @@
+namespace runner
+
+// A listener belongs to the bot rather than the turn. A browser may remain
+// open across turns. The hub decides again for every connection whether
+// the bot's exit can serve that destination.
+priv struct ExitRoutes {
+    sharing: ExitShare = ExitShare {}
+    routes: Vec<ExitRoute> = []
+}
+priv struct ExitRoute {
+    bot: str
+    name: str
+    address: str
+    listener: std.ffi.MutPtr<u8>
+    used: u64
+    shared: Set<u64> = []
+    leased: Map<str, u64> = []
+    last: str = ""
+    retired: bool = false
+    calls: Vec<ExitCall> = []
+}
+priv struct ExitCall {
+    socket: std.ffi.MutPtr<u8>
+    owner: u64
+    until: u64
+    request: ExitHead = ExitHead {}
+    wire: Channel = Channel { proxy: true, stage: "head" }
+}
+
+priv fn exit_preferred(bot: str) -> u64 {
+    let digest = std.crypto.sha256(bot)
+    21000 + (digest[0].to_u64() * 256 + digest[1].to_u64()) % 8000
+}
+
+priv fn exit_end(mut call: ExitCall) needs { Local, runner.live.Sys } {
+    abandon(mut call.wire.transfer)
+    runner.live.Sys.close(call.socket)
+}
+
+priv fn exit_drop(mut desk: ExitRoutes, index: u64) needs { Local, runner.live.Sys } {
+    if desk.routes.try_remove(index) is .Some(route) {
+        runner.live.Sys.close(route.listener)
+        for call in mut route.calls { exit_end(mut call) }
+    }
+}
+
+priv fn exit_stop(mut desk: ExitRoutes) needs { Local } {
+    exit_shutdown(mut desk.sharing)
+    provide { runner.live.Sys } {
+        while !desk.routes.is_empty() { exit_drop(mut desk, desk.routes.len()-1) }
+    }
+}
+
+priv fn exit_keep(mut desk: ExitRoutes, listed: std.json.Value, asked: u64) needs { Local } {
+    let .List(items) = listed else { return }
+    let keep: Set<str> = []
+    for item in items {
+        let .Str(bot) = item else { return }
+        let _ = keep.insert(bot.clone())
+    }
+    provide { runner.live.Sys } {
+        let i = desk.routes.len()
+        while i > 0 {
+            i -= 1
+            if desk.routes[i].used < asked && !keep.contains(desk.routes[i].bot) { exit_drop(mut desk, i) }
+        }
+    }
+}
+
+priv fn exit_attach(mut desk: ExitRoutes, t: Turn, now: u64) -> Option<str> needs { Local, runner.live.Sys } {
+    let .Ok(choice) = (try t.attempt.get("browser_exit")) else { return .Some("") }
+    let at = desk.routes.len()
+    for i in 0..desk.routes.len() { if desk.routes[i].bot == t.bot { at = i; break } }
+    if !choice.is_object() {
+        if at < desk.routes.len() { exit_drop(mut desk, at) }
+        return .Some("")
+    }
+    if !live_mode() || !identifier(t.bot) { return .None }
+    let name = empty_or(string(choice, "name"), "its exit computer")
+    let uid = Local.users_acting().to_u64()
+    if Local.users_on() != 0 && (uid == 0 || uid == 65534) { return .None }
+    if at == desk.routes.len() {
+        let opening = runner.live.Sys.listen(exit_preferred(t.bot))
+        if opening.is_none() { opening = runner.live.Sys.listen(0) }
+        let .Some(listener) = opening else { return .None }
+        let port = runner.live.Sys.port(listener)
+        if port == 0 { runner.live.Sys.close(listener); return .None }
+        desk.routes.push(ExitRoute { bot: t.bot.clone(), name: name.clone(), used: now, listener, address: "http://127.0.0.1:$port" })
+    }
+    if desk.routes[at].retired { return .None }
+    desk.routes[at].used = now
+    desk.routes[at].name = name.clone()
+    if Local.users_on() != 0 {
+        if Local.users_on() == 2 && !own_turn(t) { let _ = desk.routes[at].shared.insert(uid) }
+        else { desk.routes[at].leased.insert(t.id.clone(), uid) }
+    }
+    .Some(desk.routes[at].address.clone())
+}
+
+priv fn exit_variables(mut desk: ExitRoutes, t: Turn, root: str, mut vars: Map<str, str>) -> bool needs { Local } {
+    let offered: Option<str> = .None
+    provide { runner.live.Sys } { offered = exit_attach(mut desk, t, Local.elapsed_us() / 1000) }
+    let .Some(proxy) = offered else { return false }
+    if proxy.is_empty() { return true }
+    let previous = vars.lookup("CHROMIUM_FLAGS") ?? ""
+    let flags = "--proxy-server=$proxy --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+    vars.insert("CHROMIUM_FLAGS", "$previous $flags".trim().clone())
+    vars.insert("TICO_BROWSER_PROXY", proxy)
+    if !root.is_empty() {
+        let path = vars.lookup("PATH") ?? ""
+        vars.insert("PATH", "$root/scripts/browser-exit:$path")
+    }
+    true
+}
+
+priv fn exit_admits(route: ExitRoute, owner: u64, active: Vec<Turn>, now: u64) -> bool needs { Local } {
+    if Local.users_on() == 0 || route.shared.contains(owner) { return true }
+    for t in active {
+        if t.bot == route.bot && route.leased.lookup(t.id) == .Some(owner) && !t.done && !t.lease.stopped &&
+            !t.lease.lost && !t.lease.done && now < t.lease.deadline_ms { return true }
+    }
+    false
+}
+
+priv fn exit_advance(mut route: ExitRoute, active: Vec<Turn>, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.live.Sys } {
+    let expired: Vec<str> = []
+    for id in route.leased.keys_view() {
+        let found = false
+        for t in active { if id == t.id { found = true; break } }
+        if !found { expired.push(id.clone()) }
+    }
+    for id in expired { let _ = route.leased.remove(id) }
+    if !route.retired {
+        for _ in 0..16 {
+            if route.calls.len() >= 256 { break }
+            let .Some(socket) = runner.live.Sys.accept(route.listener) else { break }
+            let peer = if Local.users_on() == 0 { 0i64 } else { runner.live.Sys.peer(socket) }
+            if peer < 0 || !exit_admits(route, peer.to_u64(), active, now) {
+                runner.live.Sys.close(socket)
+                continue
+            }
+            route.calls.push(ExitCall { socket, owner: peer.to_u64(), until: now + 10000 })
+        }
+    }
+    let i: u64 = 0
+    while i < route.calls.len() {
+        if exit_admits(route, route.calls[i].owner, active, now) &&
+            exit_call(mut route.calls[i], route.bot, mut route.name, mut route.last, mut route.retired, port, now, mut scratch) {
+            i += 1
+            continue
+        }
+        exit_end(mut route.calls[i])
+        let _ = route.calls.try_remove(i)
+    }
+}
+
+priv fn proxy_tick(mut desk: ExitRoutes, mut bridge: BrowserBridge, active: Vec<Turn>, port: u64, now: u64,
+                   mut scratch: std.bytes.Bytes) needs { Local } {
+    exit_share(mut desk.sharing, port, now, mut scratch)
+    bridge.exits.clear()
+    provide { runner.live.Sys } {
+        let i: u64 = 0
+        while i < desk.routes.len() {
+            exit_advance(mut desk.routes[i], active, port, now, mut scratch)
+            if desk.routes[i].retired && desk.routes[i].calls.is_empty() {
+                exit_drop(mut desk, i)
+                continue
+            }
+            if Local.users_on() != 0 {
+                let uid = Local.users_number(BROWSER_USER).to_u64()
+                if uid > 0 && uid != 65534 { let _ = desk.routes[i].shared.insert(uid) }
+            }
+            bridge.exits.insert(desk.routes[i].bot.clone(), desk.routes[i].address.clone())
+            i += 1
+        }
+    }
+}

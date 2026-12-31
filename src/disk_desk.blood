@@ -11,6 +11,7 @@ priv const ROOM_LIMIT: u64 = 1200000
 priv const ROOM_PATIENCE: u64 = 60000
 
 priv struct RoomDesk {
+    repos: std.json.Value = .Null
     on: bool = false
     url: str = ""
     token: str = ""
@@ -32,7 +33,7 @@ priv struct RoomDesk {
 
 priv fn open_room_desk(config: std.json.Value, base: RealTurn, chores: Chores, cloud: bool) -> RoomDesk {
     if !chores.caches || !base.projects.starts_with("/") { return RoomDesk {} }
-    RoomDesk { on: true, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"),
+    RoomDesk { on: true, repos: base.repos.clone(), url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"),
         workspace: base.projects.clone(), state: base.root.clone(), tools: base.tools.clone(), cloud }
 }
 
@@ -153,7 +154,14 @@ priv fn room_words(d: RoomDesk, active: Vec<Turn>, pool: Pool, files: RealPublis
     ask.push("runner", .Str(d.runner.clone()))
     ask.push("workspace", .Str(d.workspace.clone()))
     ask.push("state", .Str(d.state.clone()))
-    ask.push("own", json(std.json.encode(program_folders(d.state))))
+    let protected = program_folders(d.state)
+    if d.repos is .Object { keys, values } {
+        for key in keys {
+            let path = string(d.repos, key)
+            if path.starts_with("/") { protected.push(path) }
+        }
+    }
+    ask.push("own", json(std.json.encode(protected)))
     ask.push("tools", .Str(d.tools.clone()))
     ask.push("home", .Str(host_env("HOME")))
     ask.push("cloud", .Bool(d.cloud))

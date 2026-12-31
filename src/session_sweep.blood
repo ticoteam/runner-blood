@@ -33,6 +33,7 @@ priv struct SessionTree {
 }
 
 priv struct SessionDesk {
+    repos: std.json.Value = .Null
     on: bool = false
     projects: str = ""
     mine: str = ""
@@ -59,7 +60,7 @@ priv struct SessionDesk {
 
 priv fn open_sessions(config: std.json.Value, projects: str, live: bool, now: u64) -> SessionDesk {
     if !live || !flag(config, "claim_work") || !projects.starts_with("/") { return SessionDesk {} }
-    SessionDesk { on: true, projects: projects.clone(), mine: string(config, "runner_id"),
+    SessionDesk { on: true, repos: field(config, "repos"), projects: projects.clone(), mine: string(config, "runner_id"),
         measure_at: now + SESSIONS_FIRST, next: now + SESSIONS_FIRST }
 }
 
@@ -156,7 +157,7 @@ priv fn trees_below(projects: str, only: str) -> Vec<SessionTree> needs { Local,
 
 // Each bot that works here, with its folder. Nothing while that is not known,
 // because then every bot would look as if it had moved away.
-priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Option<Map<str, str>> needs { Local, std.sys.Fs } {
+priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str, repos: std.json.Value) -> Option<Map<str, str>> needs { Local, std.sys.Fs } {
     let list = if snapshot.is_array() { snapshot.clone() } else { field(snapshot, "assignments") }
     if !list.is_array() { return .None }
     let here: Map<str, str> = []
@@ -164,7 +165,9 @@ priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Op
         let owner = string(row, "runner_id")
         let bot = string(row, "bot")
         if bot.is_empty() || (!owner.is_empty() && owner != mine) { continue }
-        here.insert(bot.clone(), bot_folder(bot_projects(projects, bot), bot, field(row, "config")))
+        let folder = registered_folder(bot_projects(projects, bot), bot, field(row, "config"), repos)
+        if folder.is_empty() { return .None }
+        here.insert(bot.clone(), folder)
     }
     .Some(here)
 }
@@ -367,7 +370,7 @@ priv fn sessions_tick(mut d: SessionDesk, mut pool: Pool, active: Vec<Turn>, fil
     if d.asking {
         sessions_ask(mut d, port, now, mut scratch)
         if d.asking || d.trees.is_empty() { return changed }
-        let .Some(here) = session_owners(snapshot, d.projects, d.mine) else { return changed }
+        let .Some(here) = session_owners(snapshot, d.projects, d.mine, d.repos) else { return changed }
         let mains: Vec<str> = []
         for bot in here.keys_view() { mains.push(std.sys.Fs.resolve(here.lookup(bot) ?? "") ?? "") }
         // Only a repository beside the bots' own folders is one that this
@@ -430,8 +433,8 @@ test "finished ones go first, then a crowded bot's longest idle, then those of a
 
 test "no bot counts as moved away before the hub has said who works here" {
     provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
-        assert session_owners(.Null, "/p", "r").is_none() && session_owners(json("{}"), "/p", "r").is_none()
-        let .Some(here) = session_owners(json(r#"{"assignments":[{"bot":"a","runner_id":"r"},{"bot":"b","runner_id":"other"},{"bot":"c"}]}"#), "/p", "r") else { assert false; return }
+        assert session_owners(.Null, "/p", "r", .Null).is_none() && session_owners(json("{}"), "/p", "r", .Null).is_none()
+        let .Some(here) = session_owners(json(r#"{"assignments":[{"bot":"a","runner_id":"r"},{"bot":"b","runner_id":"other"},{"bot":"c"}]}"#), "/p", "r", .Null) else { assert false; return }
         assert here.contains("a") && !here.contains("b") && here.contains("c")
     }
 }

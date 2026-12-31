@@ -54,6 +54,7 @@ struct live {
     int want_read, want_write; /* the last call on that side would have blocked */
     int state;              /* 0 connecting, 1 open, -1 failed */
     int why;                /* 1 address refused, 2 unreachable, 3 TLS */
+    int browser_exit;       /* 1 while IPv4 is unknown, 2 when known */
     int self;               /* upstream: only loopback may be dialled */
     pid_t pid;
     int reaped;
@@ -380,10 +381,13 @@ int64_t dev_live_peer(struct live *h) {
 
 /* ---- upstream ----------------------------------------------------------- */
 
+#include "exit_guard.h"
+
 static curl_socket_t open_checked(void *ctx, curlsocktype purpose, struct curl_sockaddr *to) {
     struct live *h = ctx;
     struct address a;
-    if (purpose != CURLSOCKTYPE_IPCXN || !plain(&to->addr, &a) || !permitted(&a, h->self, h->deny)) {
+    if (purpose != CURLSOCKTYPE_IPCXN || !plain(&to->addr, &a) ||
+        !(h->browser_exit ? exit_allowed(&a, h->deny, h->browser_exit == 2) : permitted(&a, h->self, h->deny))) {
         h->why = 1;
         return CURL_SOCKET_BAD;
     }
@@ -490,6 +494,24 @@ fail:
     if (h->multi) curl_multi_cleanup(h->multi);
     untrack(h);
     return NULL;
+}
+
+/* The browser itself negotiates TLS inside this byte stream. libcurl
+ * connects to a checked address, never sends HTTP or follows a redirect. */
+void *dev_exit_site(const char *host, size_t n, uint64_t port, const char *deny, size_t dn, int32_t known) {
+    char name[254], url[300];
+    if ((port != 80 && port != 443) || !terminated(host, n, name, sizeof name)) return NULL;
+    if (strchr(name, ':')) {
+        struct in6_addr ip;
+        if (inet_pton(AF_INET6, name, &ip) != 1) return NULL;
+        snprintf(url, sizeof url, "http://[%s]:%u", name, (unsigned)port);
+    } else {
+        if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") != n) return NULL;
+        snprintf(url, sizeof url, "http://%s:%u", name, (unsigned)port);
+    }
+    struct live *h = dev_live_upstream(url, strlen(url), "", 0, deny, dn, 0);
+    if (h) h->browser_exit = known ? 2 : 1;
+    return h;
 }
 
 int32_t dev_live_ready(struct live *h) {

@@ -333,7 +333,7 @@ struct transfer {
     CURLM *lane, *multi;
     struct curl_slist *headers;
     struct sink reply;
-    int scheduled, finished, exclusive;
+    int scheduled, finished, exclusive, auxiliary;
     /* This request may open one more connection, and it counts as using one. */
     int widens, counted;
     uint64_t due, result;
@@ -672,7 +672,7 @@ static uint64_t perform(struct transfer *t) {
     if (active) return UINT64_MAX;
     int left = 0;
     CURLMsg *result = curl_multi_info_read(t->multi, &left);
-    if (result && result->msg == CURLMSG_DONE) note_hub(result->data.result);
+    if (!t->auxiliary && result && result->msg == CURLMSG_DONE) note_hub(result->data.result);
     if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
     t->finished = 1;
     return 1;
@@ -821,6 +821,25 @@ uint64_t dev_asks_open(void) {
     uint64_t count = 0;
     for (struct ask *a = asks; a; a = a->next) count += a->result == UINT64_MAX;
     return count;
+}
+
+/* The sharing computer asks its own hub what address the relay sees.
+ * Ask each family separately and never reuse a socket of the other family. */
+void *dev_exit_seen(uint64_t port, int32_t family) {
+    static const char route[] = "runners/me/browser-exit/seen";
+    if (!live.active || (family != 4 && family != 6)) return NULL;
+    struct transfer *t = dev_submit(port, route, sizeof route - 1, "", 0, "", 0);
+    if (!t) return NULL;
+    t->auxiliary = 1;
+    t->exclusive = 1;
+    set_apart(t);
+    if (curl_easy_setopt(t->easy, CURLOPT_IPRESOLVE, family == 4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_V6) ||
+        curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) ||
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 10000L)) {
+        dev_drop(t);
+        return NULL;
+    }
+    return t;
 }
 
 /* CONNECT_ONLY uses the same numeric loopback address, TLS verification,

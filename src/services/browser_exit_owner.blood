@@ -1,0 +1,212 @@
+namespace runner
+
+// The owner-side link exists only after a positive heartbeat from this
+// runner's own hub. A grant opens one WebSocket and one checked TCP stream.
+// Neither the link nor the site accepts an inbound network connection.
+priv struct ExitShare {
+    enabled: bool = false
+    link: Channel = Channel {}
+    active: Vec<ExitSite> = []
+    again: u64 = 0
+    delay: u64 = 1000
+    observed: Vec<str> = []
+    inspect: u64 = 0
+    checking: bool = false
+    four: Flight = Flight {}
+    six: Flight = Flight {}
+    known: bool = false
+    learning: bool = false
+}
+
+priv struct ExitSite {
+    id: str
+    relay: Channel = Channel { sharing: true, proxy: true }
+    stream: Option<std.ffi.MutPtr<u8>> = .None
+    began: u64
+    problem: str = ""
+    accepted: bool = false
+}
+
+priv fn exit_release(mut site: ExitSite) needs { Local, runner.live.Sys } {
+    abandon(mut site.relay.transfer)
+    if site.stream is .Some(stream) { runner.live.Sys.close(stream) }
+    site.stream = .None
+}
+
+priv fn exit_shutdown(mut s: ExitShare) needs { Local } {
+    abandon(mut s.link.transfer)
+    abandon(mut s.four)
+    abandon(mut s.six)
+    provide { runner.live.Sys } {
+        for site in mut s.active { exit_release(mut site) }
+    }
+    s = ExitShare {}
+}
+
+priv fn exit_remember(mut seen: Vec<str>, address: str) needs { Local } {
+    if Local.exit_address(address) == 0 { return }
+    let fresh: Vec<str> = [address.clone()]
+    for ip in seen {
+        if fresh.len() >= 8 { break }
+        if ip != address { fresh.push(ip.clone()) }
+    }
+    seen = move fresh
+}
+
+priv fn exit_observe(mut ask: Flight, mut seen: Vec<str>, mut learning: bool, mut scratch: std.bytes.Bytes) needs { Local } {
+    let .Some(handle) = ask.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return }
+    abandon(mut ask)
+    let answer = decode_reply(packed, scratch)
+    if !success(answer) { return }
+    let address = string(answer.body, "seen")
+    exit_remember(mut seen, address)
+    if Local.exit_address(address) == 4 { learning = true }
+}
+
+priv fn exit_probe(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if !s.checking {
+        if now < s.inspect { return }
+        s.checking = true
+        s.learning = false
+        s.four.handle = Local.exit_seen(port, 4)
+        s.six.handle = Local.exit_seen(port, 6)
+    }
+    exit_observe(mut s.four, mut s.observed, mut s.learning, mut scratch)
+    exit_observe(mut s.six, mut s.observed, mut s.learning, mut scratch)
+    if s.four.handle.is_none() && s.six.handle.is_none() {
+        s.known = s.learning
+        s.checking = false
+        s.inspect = now + 300000
+    }
+}
+
+priv fn exit_join(mut s: ExitShare, row: std.json.Value, port: u64, now: u64) needs { Local } {
+    if string(row, "op") == "hello" {
+        let count: u64 = 0
+        for address in texts(field(row, "seen")) {
+            exit_remember(mut s.observed, address)
+            count += 1
+            if count == 4 { break }
+        }
+        return
+    }
+    if string(row, "op") != "open" || s.active.len() >= 272 { return }
+    if (try row.get("kind")) is .Ok(kind) { if kind != .Str("browser") { return } }
+    let id = string(row, "id")
+    if !runner.services.model_grant_valid(command_row(row, "tunnel_id", .Str(id.clone()))) { return }
+    for old in s.active { if old.id == id { return } }
+    let ticket = string(row, "ticket")
+    let host = string(row, "host")
+    let number_in = number(row, "port", 0)
+    let path = "/api/v2/runners/me/browser-exit/tunnels/$id/exit?ticket=$ticket"
+    let site = ExitSite { id: id.clone(), began: now }
+    if !open_channel(mut site.relay, port, path, "User-Agent: Tico-Client/0.2.1\r\n", now) { return }
+    if s.active.len() >= 256 { site.problem = "this computer is busy" }
+    else if number_in != 80 && number_in != 443 { site.problem = "only ports 80 and 443 go through a browser exit" }
+    else if !exit_host(host) { site.problem = "not a hostname" }
+    else {
+        site.stream = Local.exit_site(host, number_in, std.text.join(s.observed, "\n"), if s.known { 1 } else { 0 })
+        if site.stream.is_none() { site.problem = "could not reach the site" }
+    }
+    s.active.push(move site)
+}
+
+priv fn exit_serve(mut site: ExitSite, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, runner.live.Sys } {
+    if site.accepted { return stream_pump(mut site.relay, -1, site.stream, mut scratch, now) }
+    if site.relay.stage == "close" {
+        let .Some(handle) = site.relay.transfer.handle else { return false }
+        if now >= site.began + 30000 { return false }
+        let out = site.relay.output.view_of()
+        let n = Local.channel_write(handle, out[site.relay.sent..out.len])
+        if n < 0 { return false }
+        site.relay.sent += n.to_u64()
+        return site.relay.sent < out.len
+    }
+    let ready = false
+    if site.problem.is_empty() && site.stream is .Some(stream) {
+        let state = runner.live.Sys.ready(stream)
+        ready = state == 1
+        if state < 0 {
+            site.problem = if runner.live.Sys.why(stream) == 1 { "address refused" } else { "could not reach the site" }
+        } else if !ready && now >= site.began + 10000 { site.problem = "the site did not answer" }
+    }
+    if site.relay.stage != "pump" {
+        if channel_step(mut site.relay, now) < 0 { return false }
+        if site.relay.stage != "pump" { return true }
+    }
+    if !site.problem.is_empty() {
+        let error = std.json.encode(site.problem)
+        site.relay.stage = "close"
+        return masked(mut site.relay, 129, "{\"ok\":false,\"error\":$error}") && masked(mut site.relay, 136, "")
+    }
+    if !ready { return true }
+    site.accepted = true
+    masked(mut site.relay, 129, "{\"ok\":true}")
+}
+
+priv fn exit_link(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if s.link.transfer.handle.is_none() {
+        if s.checking { return true }
+        let room = std.bytes.Bytes.zeroed(4300)
+        let size = Local.channel_authorization(mut room.slice_mut(0, 4300))
+        if size <= 0 { return false }
+        let headers = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+        if headers.is_empty() { return false }
+        s.link = Channel { sharing: true }
+        return open_channel(mut s.link, port, "/api/v2/runners/me/browser-exit/ws", headers, now)
+    }
+    if s.link.stage == "connect" || s.link.stage == "upgrade" { return channel_step(mut s.link, now) >= 0 }
+    let .Some(handle) = s.link.transfer.handle else { return false }
+    for _ in 0..16 {
+        if s.link.sent < s.link.output.len() {
+            let bytes = s.link.output.view_of()
+            let n = Local.channel_write(handle, bytes[s.link.sent..bytes.len])
+            if n < 0 { return false }
+            s.link.sent += n.to_u64()
+            if s.link.sent < s.link.output.len() { return true }
+        }
+        if s.link.stage == "close" { return false }
+        s.link.output.clear()
+        s.link.sent = 0
+        let parsed = pump_server(mut s.link)
+        if parsed < 0 || s.link.endpoint.reply.len() != 0 { return false }
+        if parsed > 0 {
+            if !s.link.message.is_empty() {
+                let row = json(s.link.message)
+                s.link.message = ""
+                exit_join(mut s, row, port, now)
+            }
+            continue
+        }
+        let n = Local.channel_read(handle, mut scratch.slice_mut(0, 4096))
+        if n < 0 { return false }
+        if n == 0 { return true }
+        s.link.input.push_bytes(scratch.view_of()[0..n.to_u64()])
+    }
+    true
+}
+
+priv fn exit_share(mut s: ExitShare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if !s.enabled || !live_mode() { return }
+    if now >= s.again {
+        exit_probe(mut s, port, now, mut scratch)
+        if !exit_link(mut s, port, now, mut scratch) {
+            if now >= s.link.transfer.started + 30000 { s.delay = 1000 }
+            abandon(mut s.link.transfer)
+            s.link = Channel {}
+            s.again = now + s.delay
+            s.delay = std.num.min<u64>(s.delay * 2, 60000)
+            s.inspect = 0
+        }
+    }
+    provide { runner.live.Sys } {
+        let i: u64 = 0
+        while i < s.active.len() {
+            if exit_serve(mut s.active[i], now, mut scratch) { i += 1; continue }
+            exit_release(mut s.active[i])
+            let _ = s.active.try_remove(i)
+        }
+    }
+}

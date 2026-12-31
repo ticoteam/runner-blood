@@ -1,12 +1,16 @@
 namespace runner
 
-// Development WebSocket peer. The only destination is the current numeric
-// loopback hub. A grant can carry either the handshake probe or the
-// inherited endpoint of a synthetic browser or model child. A model child can
-// make sequential requests, each through a new grant and a new Channel state.
-// Requests that overlap each have a socket and a Channel of their own.
+// One WebSocket to the registered hub (or the fixture's loopback hub).
+// Each granted browser or model request has a channel of its own.
+// Screen sessions use the same transport with runner authentication.
 priv struct Channel {
     screen: bool = false
+    sharing: bool = false
+    binary: bool = false
+    message: str = ""
+    proxy: bool = false
+    tunnel: bool = false
+    refusal: str = ""
     model_allowed: bool = false
     model_lanes: u64 = 1
     endpoint: BrowserEndpoint = BrowserEndpoint {}
@@ -24,7 +28,8 @@ priv fn begin_channel(mut ch: Channel, port: u64, grant: std.json.Value, now: u6
     let id = string(grant, "tunnel_id")
     let ticket = string(grant, "ticket")
     let path = "/api/v2/runners/me/browser-exit/tunnels/$id/ws?ticket=$ticket"
-    open_channel(mut ch, port, path, "", now)
+    let headers = if live_mode() { "User-Agent: Tico-Client/0.2.1\r\n" } else { "" }
+    open_channel(mut ch, port, path, headers, now)
 }
 
 priv fn open_channel(mut ch: Channel, port: u64, path: str, headers: str, now: u64) -> bool needs { Local } {
@@ -78,7 +83,7 @@ priv fn masked(mut ch: Channel, code: u8, payload: str) -> bool needs { Local } 
 
 priv fn mask_bytes(mut ch: Channel, code: u8, payload: [u8]) -> bool needs { Local } {
     let mask = std.bytes.Bytes.zeroed(4)
-    if payload.len > 65536 || (code != 130 && payload.len > 125) || Local.channel_random(mut mask.slice_mut(0, 4)) != 0 { return false }
+    if payload.len > 65536 || (code != 130 && code != 129 && payload.len > 125) || Local.channel_random(mut mask.slice_mut(0, 4)) != 0 { return false }
     let key = mask.view_of()
     ch.output.push_byte(code)
     if payload.len == 65536 {
@@ -106,7 +111,7 @@ priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
             let head = std.text.from_utf8_slice(data[0..i-3]) catch { _ => return -1 }
             if !upgraded(head, ch.accept) { return -1 }
             ch.offset = i+1
-            ch.stage = if ch.screen { "pump" } else { "status" }
+            ch.stage = if ch.screen || ch.sharing { "pump" } else { "status" }
             return 1
         }
         return 0
@@ -126,11 +131,15 @@ priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
     if opcode == 138 { return 1 }
     if ch.stage == "status" {
         if opcode != 129 || !flag(json(payload), "ok") {
+            if ch.proxy {
+                ch.refusal = string(json(payload), "error")
+                if opcode == 136 && size > 2 { ch.refusal = std.text.from_utf8_slice(data[start+4..end]) ?? "" }
+            }
             if !ch.endpoint.model.attempt.is_empty() { ch.endpoint.model.reason = model_reason(string(json(payload), "error")) }
             return -1
         }
         if ch.endpoint.enabled {
-            if ch.endpoint.port == 443 { ch.endpoint.reply.push_bytes("HTTP/1.1 200 Connection Established\r\n\r\n") }
+            if ch.tunnel || (!ch.proxy && ch.endpoint.port == 443) { ch.endpoint.reply.push_bytes("HTTP/1.1 200 Connection Established\r\n\r\n") }
             ch.stage = "pump"
             return 1
         }
@@ -145,7 +154,7 @@ priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
 
 priv fn channel_step(mut ch: Channel, now: u64) -> i32 needs { Local } {
     let .Some(handle) = ch.transfer.handle else { return -1 }
-    if now >= ch.transfer.started + (if ch.screen { 15000u64 } else { 5000u64 }) { return -1 }
+    if now >= ch.transfer.started + (if ch.proxy || ch.endpoint.peer.is_some() { 25000u64 } else if ch.screen || ch.sharing { 15000u64 } else { 5000u64 }) { return -1 }
     if ch.stage == "connect" {
         let ready = Local.channel_ready(handle)
         if ready < 1 { return ready }
@@ -175,4 +184,58 @@ test "a WebSocket upgrade requires one matching accept header and no extensions"
     assert !upgraded(header, "wrong")
     assert !upgraded("$header\r\nSec-WebSocket-Accept: expected", "expected")
     assert !upgraded("$header\r\nSec-WebSocket-Extensions: unknown", "expected")
+}
+
+// Feed either side only as fast as the other can accept. No copies are
+// retained other than a single pending frame in each direction.
+priv fn stream_pump(mut ch: Channel, fd: i32, stream: Option<std.ffi.MutPtr<u8>>, mut scratch: std.bytes.Bytes, now: u64) -> bool needs { Local, runner.live.Sys } {
+    if ch.stage == "connect" || ch.stage == "upgrade" {
+        return channel_step(mut ch, now) >= 0
+    }
+    let .Some(handle) = ch.transfer.handle else { return false }
+    for _ in 0..8 {
+        let progress = false
+        if ch.sent < ch.output.len() {
+            let n = Local.channel_write(handle, ch.output.view_of()[ch.sent..ch.output.len()])
+            if n < 0 { return false }
+            ch.sent += n.to_u64()
+            progress = n > 0
+        }
+        if ch.sent == ch.output.len() {
+            if ch.stage == "close" { return false }
+            ch.output.clear()
+            ch.sent = 0
+            let n = if stream is .Some(peer) { runner.live.Sys.read(peer, mut scratch.slice_mut(0, 65536)) }
+                    else { Local.screen_read(fd, mut scratch.slice_mut(0, 65536)).to_i64() }
+            if n < 0 { return false }
+            if n > 0 {
+                if !mask_bytes(mut ch, 130, scratch.view_of()[0..n.to_u64()]) { return false }
+                progress = true
+            }
+        }
+        if ch.endpoint.sent < ch.endpoint.reply.len() {
+            let bytes = ch.endpoint.reply.view_of()[ch.endpoint.sent..ch.endpoint.reply.len()]
+            let n = if stream is .Some(peer) { runner.live.Sys.write(peer, bytes) }
+                    else { Local.screen_write(fd, bytes).to_i64() }
+            if n < 0 { return false }
+            ch.endpoint.sent += n.to_u64()
+            if n > 0 { progress = true }
+        }
+        if ch.endpoint.sent == ch.endpoint.reply.len() && ch.output.len() < 66000 {
+            ch.endpoint.reply.clear()
+            ch.endpoint.sent = 0
+            let parsed = pump_server(mut ch)
+            if parsed < 0 { return false }
+            if parsed == 0 {
+                let n = Local.channel_read(handle, mut scratch.slice_mut(0, 16384))
+                if n < 0 { return false }
+                if n > 0 {
+                    ch.input.push_bytes(scratch.view_of()[0..n.to_u64()])
+                    progress = true
+                }
+            } else { progress = true }
+        }
+        if !progress { break }
+    }
+    true
 }

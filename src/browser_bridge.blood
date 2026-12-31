@@ -12,6 +12,7 @@ priv const BRIDGE_SPARE: u64 = 2000
 
 // A command in hand. Typed text and login values live in `steps` until sent.
 priv struct BridgeWork {
+    own_bot: str = ""
     id: str
     profile: str
     verb: str = ""
@@ -36,6 +37,7 @@ priv struct BridgeWork {
 }
 
 priv struct BridgeSeat {
+    proxy: str = ""
     profile: str
     child: std.ffi.MutPtr<u8>
     input: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -53,6 +55,7 @@ priv struct BridgeLeaver {
 }
 
 priv struct BrowserBridge {
+    exits: Map<str, str> = []
     on: bool = false
     program: str = ""
     root: str = ""
@@ -117,6 +120,7 @@ priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
     let args = field(row, "args")
     let task = BridgeWork { id: string(row, "id"), profile: string(row, "profile"), verb: string(row, "verb"),
         deadline: browser_deadline(row, now) }
+    if string(row, "place") == "own" { task.own_bot = string(row, "bot") }
     if !runner.services.browser_profile(task.profile) {
         task.report = browser_error("bad_request", "Invalid browser profile.")
         return task
@@ -358,6 +362,10 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
         return
     }
     let lost = browser_error("session_lost", "Open the website again.")
+    let proxy = b.exits.lookup(b.queue[i].own_bot) ?? ""
+    if bridge_seat(b, profile) is .Some(index) {
+        if b.seats[index].proxy != proxy { bridge_leave(mut b, profile, now) }
+    }
     if bridge_seat(b, profile) is .None {
         if b.queue[i].waiting { b.queue[i].report = lost; return }
         if b.queue[i].verb == "close" { b.queue[i].report = bridge_report(.Null); return }
@@ -367,6 +375,10 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
             return
         }
         let start = with_words(live_step("launch", profile), "root", b.root)
+        if !proxy.is_empty() {
+            start = with_words(start, "proxy", proxy)
+            if bridge_seat(b, profile) is .Some(index) { b.seats[index].proxy = proxy.clone() }
+        }
         let steps: Vec<str> = [command_row(start, "headless", .Bool(!b.window)).encode()]
         for step in b.queue[i].steps { steps.push(step.clone()) }
         b.queue[i].steps = steps

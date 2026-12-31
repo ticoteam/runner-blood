@@ -21,6 +21,7 @@ priv struct RepositoryAsk {
 }
 
 priv struct RepositoryFacts {
+    repos: std.json.Value = .Null
     known: Map<str, RepositoryFact> = []
     queue: Vec<RepositoryAsk> = []
     runs: Vec<RepositoryAsk> = []
@@ -52,7 +53,7 @@ priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         if !identifier(bot) || (!only.is_empty() && bot != only) { continue }
-        let folder = bot_folder(bot_projects(projects, bot), bot, field(entry, "config"))
+        let folder = registered_folder(bot_projects(projects, bot), bot, field(entry, "config"), f.repos)
         let mark = if install_problem(folder).is_empty() && bot_present(folder) { repository_mark(folder) } else { "" }
         if mark.is_empty() {
             let _ = f.known.remove(folder)

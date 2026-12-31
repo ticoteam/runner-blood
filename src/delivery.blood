@@ -26,12 +26,29 @@ priv fn refuse(db: runner.storage.Db, port: u64, id: str, result: str, answer: R
 // Startup owns the rows present before the first claim. Recovered work has
 // no child, active lease or start admission. Only the durable outgoing side
 // of the turn is resumed. One stalled peer must not block other receipts.
-priv fn recovered_turns(db: runner.storage.Db, config: std.json.Value) -> Vec<Turn>
-    needs { runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
+priv fn recovered_turns(db: runner.storage.Db, config: std.json.Value, live: bool) -> Vec<Turn>
+    needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
     let backlog: Vec<Turn> = []
     for row in db.unfinished()? {
         if !identifier(row.id) { fail runner.storage.Error.Invalid }
-        let burst = row.start_confirmed() && row.completion.is_none() && runner.worktrees.burst_unpublished(row.payload)
+        let check = row.start_confirmed() && row.completion.is_none()
+        if live && check && burst_turn(json(row.payload)) {
+            let a = json(row.payload)
+            let bot = string(a, "bot")
+            let t = Turn { id: row.id.clone(), bot: bot.clone(), conversation: "", attempt: a.clone(),
+                lease: runner.lifecycle.lease(0, 0), provider: runner.providers.Session { harness: "" },
+                need_ack: !db.pending_acks(row.id)?.is_empty() }
+            let projects = expand_home(string(config, "projects_dir"), host_env("HOME"))
+            if identifier(bot) && !bot.starts_with(".") && projects.starts_with("/") {
+                let cfg = command_row(json("{}"), "folder", field(a, "burst_folder"))
+                t.place.main = registered_folder(bot_projects(projects, bot), bot, cfg, field(config, "repos"))
+            }
+            t.place.burst = "recover"
+            if upload_retry_us(config) is .Some(delay) { t.queue.retry_delay_us = delay }
+            backlog.push(move t)
+            continue
+        }
+        let burst = check && !live && runner.worktrees.burst_unpublished(row.payload)
         if db.recovery(row.id, "Runner restarted during execution", burst)? is .Some(saved) {
             let t = Turn {
                 id: row.id.clone(), bot: "", conversation: "", lease: runner.lifecycle.lease(0, 0),
@@ -71,12 +88,24 @@ test "new work waits for every turn of a killed runner to be told once" {
     assert recovery_tried(backlog)
 }
 
-priv fn replay_output(db: runner.storage.Db, port: u64, mut pool: Pool, mut backlog: Vec<Turn>, mut scratch: std.bytes.Bytes)
+priv fn replay_output(db: runner.storage.Db, port: u64, mut pool: Pool, mut desk: CredentialDesk, mut backlog: Vec<Turn>, mut scratch: std.bytes.Bytes)
     needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let load = runner.pace.Load {}
     let i = 0u64
+    let checking = false
     while i < backlog.len() {
         let at = now_us()
+        if backlog[i].place.burst == "recover" {
+            if checking { i += 1; continue }
+            checking = true
+            let .Some(delivered) = burst_recover(mut backlog[i], mut desk, pool.tools.socket, at / 1000) else { i += 1; continue }
+            let .Some(saved) = db.recovery(backlog[i].id, "Runner restarted during execution", !delivered)? else {
+                let _ = backlog.try_remove(i)
+                continue
+            }
+            backlog[i].place.burst = ""
+            backlog[i].completion = saved
+        }
         confirm_inputs(db, port, mut backlog[i], at / 1000, mut scratch)?
         if backlog[i].need_ack { i += 1; continue }
         if backlog[i].queue.pending.is_empty() && backlog[i].accepted == 0 && backlog[i].settlement.handle.is_none() {

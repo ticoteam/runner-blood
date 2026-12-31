@@ -109,11 +109,12 @@ priv struct ReleaseDesk {
     retry: u64 = 0
     delays: u64 = 0
     disk: ReleaseSpace = ReleaseSpace {}
+    // In a container the updater beside it does the work. See docker_updater.blood.
+    docker: DockerUpdater = DockerUpdater {}
 }
 
-priv fn release_blocked(kind: str, supervised: bool, refusal: str) -> (str, str) {
+priv fn release_blocked(supervised: bool, refusal: str) -> (str, str) {
     if !refusal.is_empty() { return ("pinned", refusal.clone()) }
-    if kind == "docker" { return ("blocked", "this runner is part of a container image: replace the container to update it") }
     if !supervised { return ("blocked", NO_SUPERVISOR) }
     ("", "")
 }
@@ -127,6 +128,11 @@ priv fn installed_path(own: str) -> str {
 
 priv fn open_release_desk(config: std.json.Value, live: bool, supervised: bool) -> ReleaseDesk needs { Local, std.sys.Fs } {
     let d = ReleaseDesk {}
+    if live && runner_kind() == "docker" {
+        d.enabled = true
+        d.docker = open_docker_updater(config)
+        return d
+    }
     let env = host_env("TICO_RUNNER_RELEASES")
     // A development build has no place of its own to update from.
     let named = !env.is_empty() || !string(config, "releases").is_empty()
@@ -134,7 +140,7 @@ priv fn open_release_desk(config: std.json.Value, live: bool, supervised: bool) 
     d.registration = string(field(config, "synthetic"), "registration")
     if !live || d.program.is_empty() || (built_release(BUILT_AS) == "dev" && !named) { return d }
     let refusal = update_refusal(config, host_env("TICO_RUNNER_SELF_UPDATE"), host_env("TICO_RUNNER_PINNED"))
-    let (stands, reason) = release_blocked(runner_kind(), supervised, refusal)
+    let (stands, reason) = release_blocked(supervised, refusal)
     d.enabled = true
     d.stands = stands
     d.reason = reason
@@ -359,14 +365,12 @@ priv fn release_report(d: ReleaseDesk, answered: bool, mut f: runner.lifecycle.F
     f.running = d.closed
 }
 
-test "a pinned, unsupervised or contained runner says why it stays" {
-    let (pinned, why) = release_blocked("docker", false, "This runner is pinned to its version")
+test "a pinned or unsupervised runner says why it stays" {
+    let (pinned, why) = release_blocked(false, "This runner is pinned to its version")
     assert pinned == "pinned" && why.contains("pinned")
-    let (docker, image) = release_blocked("docker", true, "")
-    assert docker == "blocked" && image.contains("container")
-    let (alone, hint) = release_blocked("linux", false, "")
+    let (alone, hint) = release_blocked(false, "")
     assert alone == "blocked" && hint == NO_SUPERVISOR && hint.len() <= 300
-    let (free, none) = release_blocked("mac", true, "")
+    let (free, none) = release_blocked(true, "")
     assert free.is_empty() && none.is_empty()
     assert installed_path("/a/tico-runner.staged-12ab") == "/a/tico-runner" && installed_path("/a/tico-runner") == "/a/tico-runner"
 }

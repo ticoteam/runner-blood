@@ -1,0 +1,80 @@
+namespace runner
+
+// A Burst machine hands a bot's checkout back to Base through GitHub.
+// Nothing here runs on the scheduling thread.
+priv fn burst_origin(url: str, name: str) -> bool {
+    if !github_name(name) { return false }
+    let origin = std.text.ascii_lower_str(url.trim())
+    let slug = std.text.ascii_lower_str(name)
+    for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
+        for suffix in ["", "/", ".git", ".git/"] {
+            if origin == "$prefix$slug$suffix" { return true }
+        }
+    }
+    false
+}
+
+priv fn burst_clean(folder: str, name: str, env: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    if !github_name(name) || !bot_present(folder) || !is_folder("$folder/.git") { return false }
+    let url = work_git_for(folder, env, ["config", "--get-all", "remote.origin.url"], 15)
+    if !url.ok || !burst_origin(url.out, name) { return false }
+    let state = work_git_for(folder, env, ["status", "--porcelain"], 15)
+    state.ok && state.out.trim().is_empty()
+}
+
+priv fn burst_available(folder: str, name: str) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    let env = folder_alone()
+    // The backup ref may hold work that has never been reviewed.
+    burst_clean(folder, name, env) &&
+        folder_count(folder, env, ["HEAD", "--not", "--exclude=origin/wip/*", "--remotes=origin"]) == .Some(0)
+}
+
+// Recovery has lost the old turn's redactor. It can check what got through,
+// but must never publish any of the commits left behind by that turn.
+priv fn burst_delivered(folder: str, name: str, publish: bool) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let env = folder_alone()
+    if !burst_clean(folder, name, env) { return false }
+    let branch = work_git_for(folder, env, ["symbolic-ref", "refs/remotes/origin/HEAD"], 15)
+    let upstream = folder_tracked(folder, env)
+    if !branch.ok || !upstream.starts_with("refs/remotes/origin/") || upstream.starts_with("refs/remotes/origin/wip/") ||
+        branch.out.trim() != upstream { return false }
+    let target = work_git_for(folder, env, ["config", "--get-all", "remote.origin.pushurl"], 15)
+    if target.ok && !burst_origin(target.out, name) { return false }
+    let access = folder_access("https://github.com/$name.git")
+    if !access.problem.is_empty() { return false }
+    if publish && !folder_push(folder, access).error.is_empty() { return false }
+    work_git_for(folder, access.env, ["fetch", "origin", "HEAD"], 30).ok &&
+        work_git_for(folder, env, ["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"], 15).ok
+}
+
+priv fn burst_folder(ask: std.json.Value) -> std.json.Value
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let main = string(ask, "main")
+    let repo = string(ask, "burst_repository")
+    let what = string(ask, "what")
+    let nope = json(r#"{"ready":false}"#)
+    if !github_name(repo) { return nope }
+    if what == "burst-prepare" && !is_present("$main/.git") {
+        let url = "https://github.com/$repo.git"
+        let access = folder_access(url)
+        if access.own || !access.problem.is_empty() || !folder_clone(main, url, 180).is_empty() { return nope }
+    }
+    let out = std.json.object()
+    if what == "burst-prepare" || what == "burst-start" {
+        if !burst_available(main, repo) { return nope }
+        out.push("head", .Str(folder_head(main, folder_alone())))
+        out.push("folder", .Str(main.clone()))
+    } else if !burst_delivered(main, repo, what == "burst-publish") { return nope }
+    out.push("ready", .Bool(true))
+    out.finish()
+}
+
+test "a Burst origin names the exact GitHub repository" {
+    for url in ["git@github.com:owner/Repo.git", "ssh://git@github.com/Owner/repo", "https://github.com/owner/repo.git/"] {
+        assert burst_origin(url, "owner/repo")
+    }
+    for url in ["https://other.test/owner/repo", "https://github.com/owner/repo/other", "owner/repo", "file:///owner/repo"] {
+        assert !burst_origin(url, "owner/repo")
+    }
+}

@@ -82,6 +82,7 @@ These two are on `ai-commands`.
 | The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
 | Antigravity plans, Gemini keys and Agent Platform | [Registered ACP tests](../tests/real_antigravity.py) exercise method selection, a switch from legacy to unified sign-in, and a revision change. Keeping the thread ID alone loses the conversation on a new plan. The command needs access to its conversation folder and index, while each plan keeps its login private. |
+| Burst workers | [Registered Burst checks](../tests/real_burst.py) use a private local Git remote. Preparation and launch each check the checkout. A successful push alone cannot establish handoff to Base. The commit must be on the remote default branch before completion. A restart can verify it but cannot push unreviewed commits. |
 | Voice sessions, resume and input hints | Implemented in real mode. [Registered call checks](../tests/real_voice.py) cover subscription requirements, long notes, interruptions and accounting. The shared loop already handled speech in fixtures. The real HTTP path capped a query-bearing input poll at 64 KiB, and settlement dropped the filtered token events. |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
@@ -89,7 +90,7 @@ These two are on `ai-commands`.
 
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
-| An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
+| An image with this runner, for the updater beside it | The runner asks an updater, but no image of it is published | Docker computers | M | `follow.rs`; `docker_updater.blood` |
 
 ## Rare
 
@@ -97,7 +98,6 @@ These two are on `ai-commands`.
 | --- | --- |
 | Another computer as the exit for models or the browser | L |
 | The computer's screen, and a virtual display for a turn | L |
-| Burst machines | L |
 | Claude managed by an organisation | M |
 | Moving an older computer's secrets into the vault | M |
 | Certificates from the macOS keychain, and an embedded root list | M |
@@ -115,4 +115,4 @@ One difference is a choice. The Rust runner asked for relay hints each minute, w
 
 These old modules were read quickly, and no difference was found in them: `drive`, `continuity`, `capture`, `redact`, `run_diagnostics`, `reap`, `turn_sweep`, `wire`, `manifest`, `cli_contract`, `hosts/pi`, `hub_paths`, `events`, `client`, `lease`, `upload_pace`, `model_subscriptions`, `tool_relay`, and the start and outline of the browser. A difference there would show in the real hub suite only for what that suite does. Whether Claude gives its reset credits to this runner's user agent, `tico-runner`, was not proven either way.
 
-These settings of the Rust runner are ignored: `TICO_RUNNER_COMPOSE`, `TICO_RUNNER_ENTRY`, `TICO_UPDATER_URL`, `TICO_UPDATER_TOKEN_FILE`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD` and `TICO_GITHUB_BOT`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
+These settings of the Rust runner are ignored: `TICO_RUNNER_ENTRY`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD` and `TICO_GITHUB_BOT`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.

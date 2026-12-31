@@ -1,0 +1,106 @@
+namespace runner
+
+// Browsers send a CONNECT line for HTTPS, an absolute URL for plain HTTP,
+// and an origin-form request for the local proxy's own status page.
+priv struct ExitHead {
+    status: u64 = 400
+    words: str = "not an HTTP request"
+    host: str = ""
+    port: u64 = 0
+    request: str = ""
+    connect: bool = false
+}
+
+priv fn exit_host(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    if name.contains(":") {
+        let parsed = false
+        provide { runner.live.Sys } { parsed = runner.live.Sys.address(name, 0) >= 0 }
+        return parsed
+    }
+    let bytes: [u8] = name
+    for b in bytes {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '.' && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn exit_authority(authority: str, connect: bool) -> ExitHead {
+    let bad = ExitHead { words: if connect { "not host:port" } else { "not a host" } }
+    let (name, digits_in) = cut_at(authority, ":")
+    let explicit = authority.contains(":")
+    if authority.starts_with("[") {
+        let end = authority.find("]") ?? 0
+        if end < 2 { return bad }
+        name = authority[1..end].clone()
+        let after = authority[end+1..authority.len()].clone()
+        if !after.is_empty() && !after.starts_with(":") { return bad }
+        explicit = !after.is_empty()
+        if explicit { digits_in = after[1..after.len()].clone() }
+    }
+    if !exit_host(name) || (connect && !explicit) || (explicit && !digits(digits_in)) { return bad }
+    let port = if explicit { std.num.parse_u64(digits_in) ?? 65536 } else { 80u64 }
+    if port > 65535 { return bad }
+    if port != 80 && !(port == 443 && connect) {
+        return ExitHead { status: 403, words: "only ports 80 and 443 go through a browser exit" }
+    }
+    ExitHead { status: 0, host: header_lower(name), port, connect }
+}
+
+priv fn exit_head(text: str) -> ExitHead {
+    let lines = text.split("\r\n")
+    if lines.is_empty() { return ExitHead {} }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return ExitHead {} }
+    let target = first[1].clone()
+    if first[0] == "CONNECT" { return exit_authority(target, true) }
+    if target.starts_with("/") { return ExitHead { status: 200 } }
+    if !target.starts_with("http://") { return ExitHead { words: "send https through CONNECT" } }
+    let (authority, rest) = cut_at(target[7..target.len()], "/")
+    let result = exit_authority(authority, false)
+    if result.status != 0 { return result }
+    let head = "${first[0]} /$rest ${first[2]}\r\n"
+    for i in 1..lines.len() {
+        let (key, _) = cut_at(lines[i], ":")
+        let skip: Vec<str> = ["proxy-connection", "proxy-authorization", "connection", "keep-alive"]
+        if !lines[i].is_empty() && !skip.contains(header_lower(key.trim())) { head = "$head${lines[i]}\r\n" }
+    }
+    result.request = "${head}Connection: close\r\n\r\n"
+    result
+}
+
+priv fn exit_reply(status: u64, words: str) -> str {
+    let reason = match status { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", _ => "Bad Gateway" }
+    let title = std.bytes.Bytes.new()
+    let bytes: [u8] = words
+    for c in bytes {
+        if c >= 32 && c <= 126 { title.push_byte(c) }
+        if title.len() == 200 { break }
+    }
+    let message = title.to_str() ?? ""
+    let size = words.len() + 1
+    "HTTP/1.1 $status $reason\r\nContent-Type: text/plain; charset=utf-8\r\nX-Tico-Browser-Exit: $message\r\nContent-Length: $size\r\nConnection: close\r\n\r\n$words\n"
+}
+
+priv fn exit_closed(name: str, reason: str) -> str {
+    match reason {
+        "exit_no_answer" => "$name did not answer",
+        "exit_over_cap" => "$name reached its daily limit",
+        "exit_not_shared" | "sharing turned off" => "$name does not share its internet with this bot",
+        "" => "$name closed the connection",
+        _ => "$name: $reason",
+    }
+}
+
+test "the browser exit accepts only web ports and drops proxy headers" {
+    let t = exit_head("CONNECT TEST.invalid:443 HTTP/1.1")
+    assert t.status == 0 && t.host == "test.invalid" && t.port == 443 && t.connect
+    assert exit_head("CONNECT nowhere.invalid:81 HTTP/1.1").status == 403
+    assert exit_head("GET http://example.invalid:443/ HTTP/1.1").status == 403
+    assert exit_head("GET http://bad@example.invalid/ HTTP/1.1").status == 400
+    assert exit_head("GET / HTTP/1.1").status == 200
+    let h = exit_head("POST http://EXAMPLE.invalid/a?q HTTP/1.1\r\nHost: example.invalid\r\nProxy-Authorization: test\r\nCONNECTION: keep-alive")
+    assert h.status == 0 && !h.connect && h.host == "example.invalid" && h.port == 80
+    assert h.request == "POST /a?q HTTP/1.1\r\nHost: example.invalid\r\nConnection: close\r\n\r\n"
+}

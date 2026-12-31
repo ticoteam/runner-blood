@@ -42,7 +42,7 @@ priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Clock, std.sys
     let folder = std.path.join(r.folder, ".doctor-${random_name()}")
     std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return give_up("cannot prepare a private folder for doctor") }
     defer { let _ = try std.sys.Fs.remove_tree(folder) }
-    let config = screen_measured(measured_config(r))
+    let config = command_row(screen_measured(measured_config(r)), "repos", registration_repos(r.data))
     let checks = open_checkup(config, true)
     checks.base.root = folder.clone()
     defer checkup_stop(mut checks)
@@ -72,6 +72,7 @@ priv fn live_run(r: Registration) -> u8
     needs { Local, Notes, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
     if trial_run(r) is .Some(code) { return code }
     let state = state_folder(r)
+    let repos = registration_repos(r.data)
     let held = Local.live_state(state)
     if held == 0 { return give_up("A runner process already holds this registration") }
     if held < 0 { return give_up("cannot open the private state folder $state") }
@@ -85,7 +86,7 @@ priv fn live_run(r: Registration) -> u8
     if retired && !replace_private(r.path, pretty(data)) {
         std.sys.Stdio.eprintln("Tico runner: could not save ${r.path}; the old capacity setting is retired for this run only")
     }
-    current.data = data
+    current.data = command_row(data, "repos", repos)
     // A handoff left for an earlier process is this one's own start.
     let _ = update_handed_off()
     if !flag(current.data, "claim_work") {

@@ -17,6 +17,7 @@ priv struct CheckoutRun {
 }
 
 priv struct CheckoutDesk {
+    repos: std.json.Value = .Null
     runs: Vec<CheckoutRun> = []
     problems: Map<str, str> = []
     again: Map<str, u64> = []
@@ -116,7 +117,7 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, mut care: Bot
         let runner = string(entry, "runner_id")
         if runner.is_empty() || runner != own { continue }
         let cfg = field(entry, "config")
-        let target = bot_folder(bot_projects(projects, bot), bot, cfg)
+        let target = registered_folder(bot_projects(projects, bot), bot, cfg, c.repos)
         wanted.push(bot.clone())
         let issue = install_problem(target)
         if !issue.is_empty() {

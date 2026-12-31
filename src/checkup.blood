@@ -73,7 +73,7 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
     let isolated = Local.users_on() != 0
-    let facts = RepositoryFacts { words: BotWords { python: words_python() } }
+    let facts = RepositoryFacts { repos: base.repos.clone(), words: BotWords { python: words_python() } }
     Checkup { on: true, base, facts, isolated, cloud: !isolated && flag(field(config, "synthetic"), "cloud_machine") }
 }
 
@@ -401,7 +401,7 @@ priv fn checkup_places(c: Checkup, assignments: std.json.Value) -> Map<str, str>
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         if !identifier(bot) { continue }
-        let folder = if c.base.projects.starts_with("/") { bot_folder(bot_projects(c.base.projects, bot), bot, field(entry, "config")) } else { "" }
+        let folder = if c.base.projects.starts_with("/") { registered_folder(bot_projects(c.base.projects, bot), bot, field(entry, "config"), c.base.repos) } else { "" }
         places.insert(bot, if !folder.is_empty() && install_problem(folder).is_empty() && bot_present(folder) { folder } else { "" })
     }
     places
@@ -442,7 +442,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         for name in ["readiness_listed_models", "readiness_listed_legacy"] { item = command_row(item, name, field(field(item, "probe"), name)) }
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
-            let folder = bot_folder(bot_projects(c.base.projects, bot), bot, cfg)
+            let folder = registered_folder(bot_projects(c.base.projects, bot), bot, cfg, c.base.repos)
             let issue = install_problem(folder)
             if !issue.is_empty() {
                 item = command_row(item, "repository_present", .Bool(false))

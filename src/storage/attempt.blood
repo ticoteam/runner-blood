@@ -37,6 +37,14 @@ priv fn claim_receipt(attempt_json: str) -> str fails { Error } {
             if value.len() <= 512 { out.push(key, .Str(value.clone())) }
         }
     }
+    // Restart checks the checkout's default branch without restoring any
+    // grant, provider setting or message from the old turn.
+    if (claim.get("burst_repository") ?? .Null).is_str() {
+        let cfg = claim.get("config") ?? .Null
+        if (cfg.get("folder") ?? .Null) is .Str(name) {
+            if name.len() <= 128 { out.push("burst_folder", .Str(name.clone())) }
+        }
+    }
     for key in ["lease_seconds", "start_reservation_seconds", "bot_session_epoch", "session_epoch", "session_fence"] {
         if (claim.get(key) ?? .Null).as_u64() is .Some(n) { out.push(key, std.json.Value.from_u64(n)) }
     }

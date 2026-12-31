@@ -1518,11 +1518,15 @@ priv fn folder_command(text: str) -> u8
             return if output(refusal.finish().encode()) { 0 } else { 1 }
         }
     }
-    if (what == "place" || what == "publish" || what == "remove" || what == "heal") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
+    if (what.starts_with("burst-") || what == "place" || what == "publish" || what == "remove" || what == "heal") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
         std.sys.Stdio.eprintln("Tico runner: an earlier run is still at work in this folder")
         return 1
     }
     let reply = match what {
+        "burst-prepare" => burst_folder(ask),
+        "burst-start" => burst_folder(ask),
+        "burst-publish" => burst_folder(ask),
+        "burst-recover" => burst_folder(ask),
         "place" => folder_place(ask),
         "scrub" => folder_scrub(ask),
         "publish" => folder_publish(ask),

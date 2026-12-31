@@ -1,0 +1,198 @@
+namespace runner
+
+// Burst offers belong to readiness only. They never grant ordinary assignment
+// maintenance, account migration or background publication of local commits.
+priv struct BurstWorker {
+    call: Flight = Flight {}
+    fetched: u64 = 0
+    again: u64 = 0
+    waiting: Vec<std.json.Value> = []
+    current: std.json.Value = .Null
+    prepared: Vec<std.json.Value> = []
+    run: RealRun = RealRun {}
+    guest: str = ""
+}
+
+priv fn burst_local(ordinary: std.json.Value, bot: str) -> bool {
+    for row in harness_entries(ordinary) { if string(row, "bot") == bot { return true } }
+    false
+}
+
+priv fn burst_candidates(ordinary: std.json.Value, offered: std.json.Value) -> Vec<std.json.Value> {
+    let todo: Vec<std.json.Value> = []
+    let seen: Set<str> = []
+    for entry in rows(offered) {
+        let bot = string(entry, "bot")
+        let repo = string(entry, "repository")
+        let ticket = string(entry, "burst_preparation")
+        if !identifier(bot) || bot.starts_with(".") || !github_name(repo) || ticket.is_empty() ||
+            !field(entry, "config").is_object() || burst_local(ordinary, bot) || !seen.insert(bot.clone()) { continue }
+        todo.push(command_row(entry, "burst_guest", .Bool(true)))
+    }
+    todo
+}
+
+priv fn burst_join(w: BurstWorker, ordinary: std.json.Value) -> std.json.Value {
+    if w.prepared.is_empty() { return ordinary.clone() }
+    let entries = harness_entries(ordinary)
+    for row in w.prepared {
+        if !burst_local(ordinary, string(row, "bot")) { entries.push(row.clone()) }
+    }
+    let combined = json(std.json.encode(entries))
+    if ordinary.is_array() { combined } else { command_row(ordinary, "assignments", combined) }
+}
+
+priv fn burst_offer(w: BurstWorker, ordinary: std.json.Value, bot: str) -> std.json.Value {
+    if burst_local(ordinary, bot) { return .Null }
+    for row in w.prepared { if string(row, "bot") == bot { return row.clone() } }
+    .Null
+}
+
+priv fn burst_request(what: str, main: str, repo: str) -> std.json.Value {
+    let ask = std.json.object()
+    ask.push("what", .Str(what.clone()))
+    ask.push("main", .Str(main.clone()))
+    ask.push("burst_repository", .Str(repo.clone()))
+    ask.finish()
+}
+
+// Preserve the offer while its clone is in flight. A later full assignments
+// poll replaces this list. Other bots can run throughout preparation.
+priv fn burst_tick(mut w: BurstWorker, mut desk: CredentialDesk, socket: str, projects: str, repos: std.json.Value, clock: BeatClock,
+                   allowed: bool, active: Vec<Turn>, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    if !allowed {
+        if w.fetched == 0 && w.call.handle.is_none() { return false }
+        let changed = !w.prepared.is_empty()
+        abandon(mut w.call)
+        folder_stop(mut w.run, mut desk, mut w.guest)
+        w = BurstWorker {}
+        return changed
+    }
+    if !w.guest.is_empty() {
+        let .Some(reply) = folder_said(mut w.run, mut desk, mut w.guest, now) else { return false }
+        let bot = string(w.current, "bot")
+        let ready = flag(reply, "ready") && !burst_local(clock.snapshot, bot)
+        let previous = burst_offer(w, clock.snapshot, bot)
+        let changed = ready == previous.is_null()
+        let keep: Vec<std.json.Value> = []
+        for row in w.prepared { if string(row, "bot") != bot { keep.push(row.clone()) } }
+        if ready { keep.push(w.current.clone()) }
+        w.prepared = keep
+        w.current = .Null
+        return changed
+    }
+    let changed = false
+    if w.waiting.is_empty() {
+        if w.call.handle.is_none() && (w.fetched == clock.fetched || now < w.again) { return false }
+        let .Some(reply) = hub_ask(mut w.call, false, port, "runners/assignments?burst=true", "", "", mut scratch) else { return false }
+        w.fetched = clock.fetched
+        w.again = now + 10000
+        if !success(reply) { return false }
+        w.waiting = burst_candidates(clock.snapshot, reply.body)
+        // Carry forward identical offers while their check runs again. A
+        // changed or withdrawn ticket must be removed immediately.
+        let keep: Vec<std.json.Value> = []
+        for row in w.prepared {
+            if w.waiting.contains(row) { keep.push(row.clone()) } else { changed = true }
+        }
+        w.prepared = keep
+        if w.waiting.is_empty() { return changed }
+    }
+    while !w.waiting.is_empty() {
+        let .Some(row) = w.waiting.try_remove(0) else { break }
+        let bot = string(row, "bot")
+        if burst_local(clock.snapshot, bot) { continue }
+        let main = registered_folder(bot_projects(projects, bot), bot, field(row, "config"), repos)
+        if !main.starts_with("/") || !install_problem(main).is_empty() || main_used(active, active.len(), main) ||
+            folder_busy(active, active.len(), main) { continue }
+        let busy = false
+        for t in active { if t.bot == bot { busy = true } }
+        if busy { continue }
+        let ask = burst_request("burst-prepare", main, string(row, "repository"))
+        w.guest = folder_begin(mut w.run, mut desk, socket, bot, ask, now + 240000)
+        if !w.guest.is_empty() { w.current = row; break }
+    }
+    changed
+}
+
+priv fn burst_readiness(w: BurstWorker, ordinary: std.json.Value, b: Bridge, doc: std.json.Value) -> std.json.Value {
+    if w.prepared.is_empty() { return doc.clone() }
+    let bots = field(doc, "bots")
+    for row in w.prepared {
+        let bot = string(row, "bot")
+        let status = field(bots, bot)
+        if burst_local(ordinary, bot) || !flag(status, "configuration_valid") || !flag(status, "repository_present") ||
+            burst_busy(b, string(row, "repository")) { continue }
+        let ready = command_row(command_row(status, "published", .Bool(true)), "burst_preparation", field(row, "burst_preparation"))
+        bots = command_row(bots, bot, ready)
+    }
+    command_row(doc, "bots", bots)
+}
+
+priv fn burst_mismatch(mut t: Turn) -> bool {
+    t.place.burst = "mismatch"
+    t.outcome = "interrupted"
+    t.text = "The prepared Burst checkout is no longer available"
+    false
+}
+
+// Take a copy of the assignment with the lease. The next poll can drop a
+// ticket already in use, but cannot change the place that turn must use.
+priv fn burst_claim(w: BurstWorker, ordinary: std.json.Value, mut t: Turn, projects: str, repos: std.json.Value) needs { Local, std.sys.Fs } {
+    let offered = burst_offer(w, ordinary, t.bot)
+    if !burst_turn(t.attempt) && offered.is_null() { return }
+    let repo = string(t.attempt, "burst_repository")
+    let cfg = field(t.attempt, "config")
+    let base = bot_projects(projects, t.bot)
+    if repo.is_empty() || repo != string(offered, "repository") || flag(t.attempt, "personal") ||
+        !string(t.attempt, "fixture_repository").is_empty() || flag(cfg, "memory_pass") ||
+        turn_lane(t.attempt).starts_with("task:") || turn_lane(t.attempt).starts_with("entity:") || page_request(t.attempt) ||
+        registered_folder(base, t.bot, cfg, repos) != registered_folder(base, t.bot, field(offered, "config"), repos) {
+        let _ = burst_mismatch(mut t)
+    }
+}
+
+// The lease stays live while the default branch is checked. Only paths
+// whose secrets have been reviewed can reach the publish operation.
+priv fn burst_settle(mut t: Turn, mut desk: CredentialDesk, socket: str, now: u64) -> bool needs { Local } {
+    if !t.real.active || !burst_turn(t.attempt) || !t.admitted || !t.place.burst.is_empty() { return true }
+    if t.place.guest.is_empty() {
+        t.place.publish = "done"
+        if !t.lease.lost && !t.place.held && t.place.skip.is_empty() && t.place.kind == "main" &&
+            !t.place.main.is_empty() && t.place.folder == t.place.main {
+            let ask = burst_request("burst-publish", t.place.main, string(t.attempt, "burst_repository"))
+            t.place.guest = folder_begin(mut t.place.run, mut desk, socket, t.bot, ask, now + 180000)
+        }
+        if !t.place.guest.is_empty() { return false }
+        t.place.burst = "unpublished"
+        return true
+    }
+    let .Some(reply) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
+    t.place.burst = if flag(reply, "ready") { "delivered" } else { "unpublished" }
+    true
+}
+
+test "a Burst offer never replaces a local assignment" {
+    let local = json(r#"[{"bot":"local"}]"#)
+    let offers = json(r#"[{"bot":"local","repository":"o/r","burst_preparation":"a","config":{}},{"bot":"guest","repository":"o/r","burst_preparation":"b","config":{}},{"bot":"bad","repository":"../r","burst_preparation":"c","config":{}}]"#)
+    let rows = burst_candidates(local, offers)
+    assert rows.len() == 1 && string(rows[0], "bot") == "guest"
+    let w = BurstWorker { prepared: rows }
+    assert burst_join(w, local).len() == 2 && burst_offer(w, local, "local").is_null()
+}
+
+// Check at most one crashed checkout at a time, without blocking the replay
+// of ordinary receipts. A failed look leaves the work held for review.
+priv fn burst_recover(mut t: Turn, mut desk: CredentialDesk, socket: str, now: u64) -> Option<bool> needs { Local } {
+    if t.place.guest.is_empty() {
+        let repo = string(t.attempt, "burst_repository")
+        if t.place.main.is_empty() || !github_name(repo) { return .Some(false) }
+        let ask = burst_request("burst-recover", t.place.main, repo)
+        t.place.guest = folder_begin(mut t.place.run, mut desk, socket, t.bot, ask, now + 150000)
+        if t.place.guest.is_empty() { return .Some(false) }
+        return .None
+    }
+    let .Some(reply) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return .None }
+    .Some(flag(reply, "ready"))
+}

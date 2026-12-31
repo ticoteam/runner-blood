@@ -1,0 +1,47 @@
+// A registration can point a bot at an existing checkout. Only the local
+// registration supplies paths. Assignments may select the bot or its source.
+namespace runner
+
+// Resolve relative entries before the runner moves to its state directory.
+// Never persist that expansion when the user edits another setting.
+priv fn registration_repos(data: std.json.Value) -> std.json.Value needs { Local } {
+    let out = std.json.object()
+    if field(data, "repos") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !identifier(keys[i]) { continue }
+            if values[i] is .Str(path) {
+                if !path.is_empty() { out.push(keys[i].clone(), .Str(absolute(path))) }
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn registered_folder(projects: str, bot: str, cfg: std.json.Value, repos: std.json.Value) -> str needs { std.sys.Fs } {
+    let from = string(cfg, "shared_from")
+    let owner = if from.is_empty() { bot.clone() } else { std.text.strip_prefix(from, "bot:") ?? from.clone() }
+    let path = string(repos, owner)
+    if path.is_empty() { return bot_folder(projects, bot, cfg) }
+    if !path.starts_with("/") || path == "/" { return "" }
+    // A path configured before per-bot users were enabled must not silently
+    // grant another user's checkout. Check the actual existing ancestors.
+    if projects.ends_with("/.bots/$bot") {
+        let root = std.sys.Fs.resolve(projects) ?? ""
+        if root.is_empty() || !path.starts_with("$projects/") || path.contains("/../") || path.ends_with("/..") { return "" }
+        let real = existing_place(path)
+        if real != root && !real.starts_with("$root/") { return "" }
+        if real == root && maybe_there(path) { return "" }
+    }
+    path
+}
+
+test "a checkout configured here wins over both folder hints and branch names" {
+    provide { std.sys.SystemFs } {
+        let repos = json(r#"{"writer":"/work/local","branch":"/work/other"}"#)
+        let cfg = json(r#"{"folder":"old","repos":{"writer":"/remote"}}"#)
+        assert registered_folder("/work", "writer", cfg, repos) == "/work/local"
+        assert registered_folder("/work", "branch", json(r#"{"shared_from":"writer"}"#), repos) == "/work/local"
+        assert registered_folder("/work", "writer", cfg, .Null) == "/work/old"
+        assert registered_folder("/work/.bots/branch", "branch", cfg, repos).is_empty()
+    }
+}

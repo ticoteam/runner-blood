@@ -36,6 +36,7 @@ priv struct FolderFetch {
 }
 
 priv struct FetchDesk {
+    repos: std.json.Value = .Null
     folders: Vec<FolderFetch> = []
     span: u64 = 300000
 }
@@ -138,8 +139,8 @@ priv fn fetch_hints(mut desk: FetchDesk, mut feed: Feed, projects: str, assignme
         let cfg = field(entry, "config")
         if !feed.pushed_bots.contains(bot) || string(entry, "runner_id") != own || own.is_empty() || !projects.starts_with("/") ||
             shared_config(cfg) || flag(entry, "burst_guest") { continue }
-        let main = bot_folder(bot_projects(projects, bot), bot, cfg)
-        if !is_present("$main/.git") || !install_problem(main).is_empty() { continue }
+        let main = registered_folder(bot_projects(projects, bot), bot, cfg, desk.repos)
+        if !install_problem(main).is_empty() || !is_present("$main/.git") { continue }
         let i = fetch_row(mut desk, main)
         let generation = number(entry, "generation", 0)
         if generation != desk.folders[i].generation { desk.folders[i].at = 0 }

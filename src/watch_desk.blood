@@ -31,6 +31,7 @@ priv struct WatchRun {
 }
 
 priv struct WatchDesk {
+    repos: std.json.Value = .Null
     on: bool = false
     url: str = ""
     token: str = ""
@@ -51,7 +52,7 @@ priv struct WatchDesk {
 
 priv fn open_watch_desk(config: std.json.Value, base: RealTurn, live: bool) -> WatchDesk needs { Local, std.sys.Fs } {
     if !live || !base.projects.starts_with("/") { return WatchDesk {} }
-    WatchDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(),
+    WatchDesk { on: true, repos: base.repos.clone(), url: string(config, "url"), token: string(config, "token"), root: base.root.clone(),
         projects: base.projects.clone(), python: words_python() }
 }
 
@@ -234,7 +235,7 @@ priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs
         let stage = string(entry, "onboarding_state")
         if string(entry, "state") != "active" || id.is_empty() || string(entry, "runner_id") != id || !identifier(bot) ||
             stage == "needs_setup" || stage == "needs_onboarding" { continue }
-        let folder = bot_folder(bot_projects(d.projects, bot), bot, field(entry, "config"))
+        let folder = registered_folder(bot_projects(d.projects, bot), bot, field(entry, "config"), d.repos)
         let was = Local.act(bot)
         let manifest = if !install_problem(folder).is_empty() || !bot_present(folder) { "" }
             else { std.sys.Fs.resolve("$folder/bot.yaml") ?? (std.sys.Fs.resolve("$folder/employee.yaml") ?? "") }

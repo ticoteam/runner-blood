@@ -1,0 +1,112 @@
+namespace runner
+
+// Every connection has to receive its own grant before either side
+// may send browser traffic. A refused route has no direct fallback.
+priv fn exit_answer(mut c: ExitCall, code: u64, words: str, now: u64) needs { Local } {
+    abandon(mut c.wire.transfer)
+    c.wire.stage = "answer"
+    c.wire.endpoint.sent = 0
+    c.wire.endpoint.reply.clear()
+    c.wire.endpoint.reply.push_bytes(exit_reply(code, words))
+    c.until = now + 5000
+}
+
+priv fn exit_read(mut c: ExitCall, mut scratch: std.bytes.Bytes) -> bool needs { runner.live.Sys } {
+    let count = runner.live.Sys.read(c.socket, mut scratch.slice_mut(0, 4096))
+    if count < 0 { return false }
+    if count == 0 { return true }
+    c.wire.endpoint.incoming.push_bytes(scratch.view_of()[0..count.to_u64()])
+    let bytes = c.wire.endpoint.incoming.view_of()
+    if bytes.len < 4 { return true }
+    for i in 3..bytes.len {
+        if bytes[i-3] != 13 || bytes[i-2] != 10 || bytes[i-1] != 13 || bytes[i] != 10 { continue }
+        if i >= 16384 { return false }
+        let head = std.text.from_utf8_slice(bytes[0..i-3]) ?? ""
+        c.request = exit_head(head)
+        let outgoing = std.bytes.Bytes.new()
+        outgoing.push_bytes(c.request.request)
+        outgoing.push_bytes(bytes[i+1..bytes.len])
+        c.wire.endpoint.incoming = move outgoing
+        c.wire.stage = "parsed"
+        return true
+    }
+    bytes.len <= 16384
+}
+
+priv fn exit_call(mut c: ExitCall, bot: str, mut name: str, mut last: str, mut retired: bool,
+                  port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, runner.live.Sys } {
+    if c.wire.stage == "answer" {
+        if now >= c.until || c.wire.endpoint.sent >= c.wire.endpoint.reply.len() { return false }
+        let out = c.wire.endpoint.reply.view_of()
+        let n = runner.live.Sys.write(c.socket, out[c.wire.endpoint.sent..out.len])
+        if n < 0 { return false }
+        c.wire.endpoint.sent += n.to_u64()
+        return c.wire.endpoint.sent < c.wire.endpoint.reply.len()
+    }
+    if retired { return false }
+    if c.wire.stage == "pump" || c.wire.stage == "close" {
+        return stream_pump(mut c.wire, -1, .Some(c.socket), mut scratch, now)
+    }
+    if now >= c.until {
+        if c.wire.stage == "head" { return false }
+        last = "$name did not answer"
+        exit_answer(mut c, 502, last, now)
+        return true
+    }
+    if c.wire.stage == "head" {
+        if !exit_read(mut c, mut scratch) { return false }
+        if c.wire.stage == "head" { return true }
+        if c.request.status != 0 {
+            let words = c.request.words.clone()
+            if c.request.status == 200 {
+                words = "Browsing through $name."
+                if !last.is_empty() { words = "$words Last refusal: $last" }
+            }
+            let code = c.request.status
+            exit_answer(mut c, code, words, now)
+            return true
+        }
+        c.wire.stage = "grant"
+        c.until = now + 25000
+    }
+    if c.wire.stage == "grant" {
+        let ask = std.json.object()
+        ask.push("bot", .Str(bot.clone()))
+        ask.push("host", .Str(c.request.host.clone()))
+        ask.push("port", std.json.Value.from_u64(c.request.port))
+        let .Some(answer) = browser_http(mut c.wire.transfer, port, "runners/me/browser-exit/tunnels",
+            ask.finish().encode(), "", now, mut scratch) else { return true }
+        if !success(answer) {
+            let code = failure_field(answer, "code")
+            let detail = failure_field(answer, "detail")
+            retired = code == "browser_exit_none" || detail == "This bot is not on this computer"
+            last = if code.starts_with("browser_exit") && !detail.is_empty() { detail.clone() } else { "can't reach $name through the hub: $detail" }
+            exit_answer(mut c, 502, last, now)
+            return true
+        }
+        name = empty_or(string(field(answer.body, "exit"), "name"), name)
+        c.wire.tunnel = c.request.connect
+        c.wire.endpoint.enabled = true
+        c.until = now + 25000
+        if !runner.services.model_grant_valid(answer.body) || !begin_channel(mut c.wire, port, answer.body, now) {
+            last = "$name: the hub's answer was not a tunnel"
+            exit_answer(mut c, 502, last, now)
+        }
+        return true
+    }
+    if channel_step(mut c.wire, now) < 0 {
+        last = if c.wire.refusal.is_empty() { "$name did not answer" } else { exit_closed(name, c.wire.refusal) }
+        exit_answer(mut c, 502, last, now)
+        return true
+    }
+    if c.wire.stage == "pump" {
+        last = ""
+        if c.wire.endpoint.incoming.len() > 0 {
+            let first = std.bytes.Bytes.new()
+            first.push_bytes(c.wire.endpoint.incoming.view_of())
+            if !mask_bytes(mut c.wire, 130, first.view_of()) { return false }
+            c.wire.endpoint.incoming.clear()
+        }
+    }
+    true
+}

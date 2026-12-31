@@ -403,16 +403,16 @@ OPERATOR = dict(OPENROUTER_API_KEY="operator-router", ANTHROPIC_API_KEY="operato
 # acts on every name, so one more name here is a promise somebody has to keep.
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
     model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
-    inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
+    inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 browser_exit_v1 threads_v1 harness_allocation_v1 make_page
     fork_session_v1 fresh_session_v1 plan_switch_resume_v1 voice_sessions_v1 push_hints_v1 voice_session_resume_v1
-    voice_inputs_v1 renew_hints_v1 antigravity_plan_v1 antigravity_acp_v1 compute_jobs_v1
+    voice_inputs_v1 renew_hints_v1 antigravity_plan_v1 model_exit_claude_v1 model_exit_codex_v1 burst_preparation_v1 antigravity_acp_v1 compute_jobs_v1
     plan_usage_v1""".split()
 if sys.platform == "darwin":
     OFFERED.remove("compute_jobs_v1")  # jobs of the Pool run on Linux only
 # Jobs, prompts and accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
-             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_plan_v1", "antigravity_acp_v1", "compute_jobs_v1",
-             "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1",
+             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_plan_v1", "burst_preparation_v1", "antigravity_acp_v1", "compute_jobs_v1",
+             "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1", "model_exit_claude_v1", "model_exit_codex_v1",
              "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1"}
 # An older hub answers these with 404. Without push the runner asks on a timer,
 # and without the wanted release it leaves out a result's optional fields. Other
@@ -685,6 +685,30 @@ def readiness(hub):
     report = json.loads(hub.beats[-1])["readiness"]
     signed = {name: (row["installed"], row["authenticated"]) for name, row in report["runtimes"].items()}
     return signed, report["bots"]["demo"], report
+
+
+def configured_checkout():
+    """Only the registration may override a bot's working directory."""
+    for relative in (True, False):
+        with fixture() as hub:
+            checkout = hub.root / "custom checkout"
+            (hub.root / "work/bot-demo").rename(checkout)
+            config = json.loads(hub.config.read_text())
+            config["repos"] = {"demo": checkout.name if relative else str(checkout)}
+            hub.config.write_text(json.dumps(config))
+            turn = attempt("custom", "pi")
+            turn["config"].update(folder="old", repos={"demo": str(hub.root / "unexpected")})
+            hub.turns = [turn]
+            hub.grants = {turn["token"]: dict(credentials=[
+                dict(id=1, name="Router", env="OPENROUTER_API_KEY", value="granted-router")])}
+            log = runs(hub, lambda: len(hub.completions) == 1 and hub.beats)
+            assert hub.completions["custom"]["outcome"] == "completed", log[-2000:]
+            row, = journal_rows(hub, "pi")
+            assert Path(row["cwd"]) == checkout, row["cwd"]
+            assert readiness(hub)[1]["repository_present"]
+            assert not (hub.root / "work/bot-demo").exists()
+            assert not (hub.root / "unexpected").exists()
+            assert json.loads(hub.config.read_text())["repos"] == config["repos"]
 
 
 def launches():
@@ -1103,7 +1127,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, leftovers, lent_plans, refusals, unprepared, plan_jobs, garbled_logins,
+    for case in (launches, configured_checkout, antigravity, leftovers, lent_plans, refusals, unprepared, plan_jobs, garbled_logins,
                  garbled_result, sign_ins, renewal, terminals, own_accounts, imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)

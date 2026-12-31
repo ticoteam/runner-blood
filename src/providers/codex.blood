@@ -75,6 +75,8 @@ priv fn codex_ready(mut s: Session, mut b: Batch) {
     if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
     let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
     if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
+    if s.codex_exit { params.push(",\"modelProvider\":\"tico_exit\"") }
+    else if !s.codex_login.is_empty() || s.state.switch_provider { params.push(",\"modelProvider\":\"openai\"") }
     if !s.fork_from.is_empty() && s.session_id.is_empty() {
         params.push(",\"threadId\":${q(s.fork_from)}}")
         rpc(mut s, mut b, "thread/fork", params)
@@ -86,6 +88,21 @@ priv fn codex_ready(mut s: Session, mut b: Batch) {
         params.push("}")
         rpc(mut s, mut b, "thread/start", params)
     }
+}
+
+// A saved thread pins its original provider. A route change can continue
+// by forking, except when the caller requires this exact existing thread.
+priv fn codex_switch_provider(mut s: Session, mut b: Batch) {
+    if s.require_existing || s.session_id.is_empty() || s.state.switch_provider {
+        failure(mut s, mut b, "The previous Codex thread uses another model provider", "")
+        return
+    }
+    s.state.switch_provider = true
+    s.fork_from = s.session_id.clone()
+    s.session_id = ""
+    s.confirmed = false
+    s.state.resume_request = ""
+    codex_ready(mut s, mut b)
 }
 
 priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
@@ -123,6 +140,10 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         }
         if s.stage == "thread/resume" && !s.interrupted {
             let detail = lower(reason)
+            if (s.codex_exit && detail.contains("model provider")) || (!s.codex_exit && detail.contains("tico_exit")) {
+                codex_switch_provider(mut s, mut b)
+                return
+            }
             let archived = (detail.contains("session ") && detail.contains(" is archived")) || detail.contains("codex unarchive")
             if archived && !s.state.resume_request.is_empty() && !s.session_id.is_empty() {
                 // Only the saved ID can be unarchived. A provider's error
@@ -190,6 +211,11 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         s.state.resume_request = ""
         rpc(mut s, mut b, "thread/resume", params)
     } else if stage == "thread/start" || stage == "thread/resume" || stage == "thread/fork" {
+        let provider = field(value(result, "thread"), "modelProvider")
+        if (!provider.is_empty() && s.codex_exit && provider != "tico_exit") || (!s.codex_exit && provider == "tico_exit") {
+            codex_switch_provider(mut s, mut b)
+            return
+        }
         let thread = field(value(result, "thread"), "id")
         if thread.is_empty() || (!s.session_id.is_empty() && thread != s.session_id) ||
             (stage == "thread/fork" && thread == s.fork_from) {
@@ -400,7 +426,7 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let p = value(m, "params")
     if !value(m, "id").is_null() {
         if method.is_empty() { codex_response(mut s, mut b, m) }
-        else if method == "account/chatgptAuthTokens/refresh" && !s.codex_login.is_empty() {
+        else if method == "account/chatgptAuthTokens/refresh" && !s.codex_exit && !s.codex_login.is_empty() {
             s.state.renewals.push(value(m, "id").encode())
         }
         else { codex_answer(mut b, method, value(m, "id").encode(), p) }

@@ -36,7 +36,7 @@ priv fn protocol_names(runtime: str) -> Vec<str> {
 
 priv fn model_request(e: Event, meta: ModelMeta) -> Option<Vec<str>> {
     if !model_route(e) || meta.version != "HTTP/1.1" || meta.head_bytes > 16384 { return .None }
-    if meta.authority != "127.0.0.1:123" || meta.body_bytes > 33554432 || meta.length_text.is_empty() { return .None }
+    if meta.authority.is_empty() || meta.body_bytes > 33554432 || meta.length_text.is_empty() { return .None }
     let digits: [u8] = meta.length_text
     for digit in digits { if digit < '0' || digit > '9' { return .None } }
     if (std.num.parse_u64(meta.length_text) ?? 33554433) != meta.body_bytes { return .None }
@@ -138,6 +138,11 @@ priv fn model_step(mut w: World, e: Event) -> str {
     let meta = if e.meta.is_null() { ModelMeta {} } else {
         std.json.decode<ModelMeta>(e.meta.encode()) catch { _ => return rejected("model_exit_bad_request", 400) }
     }
+    if e.verb == "open" && meta.authority != "127.0.0.1:123" { return rejected("model_exit_bad_request", 400) }
+    model_dispatch(mut w, e, meta)
+}
+
+priv fn model_dispatch(mut w: World, e: Event, meta: ModelMeta) -> str {
     let used: u64 = 0
     let slot = w.models.len()
     for i in 0..w.models.len() {
@@ -161,9 +166,30 @@ pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64
 }
 
 pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    begin_model_local(mut w, id, wire_id, runtime, head, received, "127.0.0.1:123", "synthetic")
+}
+
+// Only the local socket knows this request's bearer. The ledger and the
+// tunnel receive the protocol headers, path and body length alone.
+pub fn begin_model_local(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64,
+                         authority: str, token: str) -> (u64, str, u64) {
+    if token.is_empty() || authority.is_empty() || !safe_identifier(id) { return (400, "", 0) }
+    model_checked(mut w, id, wire_id, runtime, head, received, authority, token, true)
+}
+
+// The owner trusts only the provider returned by its hub. It parses the
+// entire request again and reconstructs the fields for that provider.
+pub fn model_wire(runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    let w = empty()
+    let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
+    model_checked(mut w, "", 0, runtime, head, received, host, "", false)
+}
+
+priv fn model_checked(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64,
+                      authority: str, token: str, local: bool) -> (u64, str, u64) {
     let bad = (400u64, "", 0u64)
     let lines = head.split("\r\n")
-    if lines.len() < 4 || lines.len() > 128 { return bad }
+    if lines.len() < 3 || lines.len() > 128 { return bad }
     let words = lines[0].split(" ")
     if words.len() != 3 || words[0] != "POST" || words[2] != "HTTP/1.1" { return bad }
     let headers: Map<str, str> = []
@@ -179,7 +205,15 @@ pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: s
         meta.names.push(key.clone())
         headers.insert(key, value)
     }
-    if headers.lookup("authorization") != .Some("Bearer synthetic") { return bad }
+    if headers.lookup("host") != .Some(authority) { return bad }
+    if local {
+        let auth = headers.lookup("authorization") ?? ""
+        let wanted = "Bearer $token"
+        if auth.len() != wanted.len() { return bad }
+        let difference: u8 = 0
+        for i in 0..wanted.len() { difference = difference | (wanted.byte(i) ^ auth.byte(i)) }
+        if difference != 0 { return bad }
+    }
     meta.authority = headers.lookup("host") ?? ""
     meta.length_text = headers.lookup("content-length") ?? ""
     meta.connection = headers.lookup("connection") ?? ""
@@ -189,8 +223,10 @@ pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: s
     let request = Event { op: "model", attempt: id.clone(), wire_id, verb: "open",
         runtime: runtime.clone(), path: path.clone(), meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null }
     let .Some(names) = model_request(request, meta) else { return bad }
-    let result = model_step(mut w, request)
-    if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
+    if local {
+        let result = model_dispatch(mut w, request, meta)
+        if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
+    }
     let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
     let length = meta.body_bytes
     let wire = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Length: $length\r\n"
@@ -233,9 +269,14 @@ pub fn model_failed(w: World, id: str) -> bool {
 }
 
 pub fn accept_model_grant(mut w: World, grant: std.json.Value) -> bool {
+    let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
+    model_grant_valid(grant) && w.tickets.insert(ticket.clone())
+}
+
+pub fn model_grant_valid(grant: std.json.Value) -> bool {
     let id = (grant.get("tunnel_id") ?? .Null).as_str() ?? ""
     let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
-    tunnel_identifier(id) && fixture_ticket(ticket) && w.tickets.insert(ticket.clone())
+    tunnel_identifier(id) && fixture_ticket(ticket)
 }
 
 test "the managed model request reserves body space and filters its headers" {
@@ -352,4 +393,15 @@ test "a late failure from an older model request cannot undo a completed retry" 
     assert retry.contains("\"status\":401,\"complete\":true,\"transport_failed\":false")
     let _ = model_call(mut state, Event { op: "model", wire_id: 1, verb: "finish" }, ModelMeta { refusal: "model_exit_unavailable" }, 0)
     assert !state.failed && state.pending.is_empty()
+}
+
+test "a local model request belongs to the selected listener only" {
+    let w = empty()
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:4242\r\nAuthorization: Bearer fixture-value\r\nContent-Length: 5"
+    let (wrong_port, _, _) = begin_model_local(mut w, "turn", 1, "claude", head, 3, "127.0.0.1:4243", "fixture-value")
+    let (wrong_key, _, _) = begin_model_local(mut w, "turn", 1, "claude", head, 3, "127.0.0.1:4242", "fixture-other")
+    assert wrong_port == 400 && wrong_key == 400 && w.models.is_empty()
+    let (ok, wire, length) = begin_model_local(mut w, "turn", 1, "claude", head, 3, "127.0.0.1:4242", "fixture-value")
+    assert ok == 200 && length == 5 && !wire.contains("fixture-value") && !wire.contains("127.0.0.1")
+    assert !model_done(mut w, "turn", true, "")
 }

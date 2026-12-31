@@ -5,6 +5,11 @@ namespace runner
 // for fixture.invalid on the same numeric loopback hub can move any bytes.
 priv struct BrowserEndpoint {
     model: ModelPipe = ModelPipe {}
+    // A real model connection has a loopback peer. A synthetic endpoint
+    // instead reads and writes the child’s inherited socket.
+    peer: Option<std.ffi.MutPtr<u8>> = .None
+    authority: str = ""
+    bearer: str = ""
     enabled: bool = false
     lane: u64 = 0
     generation: u64 = 0
@@ -70,7 +75,7 @@ priv fn browser_head(mut ep: BrowserEndpoint, text: str) -> u64 {
 priv fn child_request(mut ep: BrowserEndpoint, mut world: runner.services.World, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
     let cap: u64 = if ep.model.total > 0 { 65536 } else { 4096 }
     let buf = std.bytes.Bytes.zeroed(cap)
-    let got = Local.browser_read(child, ep.lane, mut buf.slice_mut(0, cap))
+    let got = endpoint_read(ep, child, mut buf, cap)
     if got < 0 {
         // A close between requests is a normal end, not a bad request.
         ep.model.closed = ep.model.total == 0 && ep.incoming.len() == 0
@@ -103,15 +108,18 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     if bytes.len < pos+2 { return 0 }
     let code = bytes[pos]
     let size = bytes[pos+1].to_u64()
-    if size > 127 || (code != 130 && !(code == 129 && ch.screen) && size > 125) { return -1 }
+    if size > 127 || (code != 130 && !(code == 129 && (ch.screen || ch.sharing)) && size > 125) { return -1 }
     let body = pos+2
     if size == 127 {
-        if ch.endpoint.model.attempt.is_empty() && !ch.screen { return -1 }
+        if ch.endpoint.model.attempt.is_empty() && !ch.screen && !ch.proxy { return -1 }
         if bytes.len < pos+10 { return 0 }
-        for i in 0..8 {
+        for i in 0..7 {
             if bytes[pos+2+i] != (if i == 5 { 1u8 } else { 0u8 }) { return -1 }
         }
-        size = 65536
+        // An exit can add a chunk length and two CRLFs to 64 KiB.
+        let extra = bytes[pos+9].to_u64()
+        if extra > 9 || (extra != 0 && ch.endpoint.peer.is_none()) { return -1 }
+        size = 65536 + extra
         body += 8
     } else if size == 126 {
         if bytes.len < pos+4 { return 0 }
@@ -126,6 +134,8 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     message.push_bytes(bytes[body..body+size])
     ch.input = move rest
     ch.offset = 0
+    if ch.sharing { ch.binary = code == 130 }
+    if ch.sharing && code == 129 { ch.message = message.to_str() ?? ""; return 1 }
     if ch.screen && code == 129 { return 1 }
     if code == 130 && !ch.endpoint.model.attempt.is_empty() {
         model_response(mut ch.endpoint, message.view_of())
@@ -196,7 +206,8 @@ priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> b
 
 priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Local } {
     abandon(mut ch.transfer)
-    Local.browser_done(child, ch.endpoint.lane)
+    if ch.endpoint.peer.is_some() { model_peer_close(mut ch.endpoint) }
+    else { Local.browser_done(child, ch.endpoint.lane) }
     ch.stage = "finished"
 }
 
@@ -209,7 +220,7 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
     let idle = model && ch.stage == "head" && ch.endpoint.model.total == 0 && ch.endpoint.incoming.len() == 0
     if idle || ch.endpoint.deadline == 0 { ch.endpoint.deadline = now + (if model { 25000u64 } else { 10000u64 }) }
     if ch.endpoint.sent < ch.endpoint.reply.len() {
-        let n = Local.browser_write(child, ch.endpoint.lane, ch.endpoint.reply.view_of()[ch.endpoint.sent..ch.endpoint.reply.len()])
+        let n = endpoint_write(ch.endpoint, child)
         if n < 0 { ch.endpoint.model.dropped = true }
         if n < 0 || now >= ch.endpoint.deadline { finish_endpoint(mut ch, child); return }
         ch.endpoint.sent += n.to_u64()
@@ -226,7 +237,7 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
         // Any byte or EOF before the reply ends cancels this exchange.
         // A cancelled request leaves the previous transport result alone.
         let probe = std.bytes.Bytes.zeroed(1)
-        if Local.browser_read(child, ch.endpoint.lane, mut probe.slice_mut(0, 1)) != 0 {
+        if endpoint_read(ch.endpoint, child, mut probe, 1) != 0 {
             ch.endpoint.model.dropped = true
             finish_endpoint(mut ch, child)
             return
@@ -259,7 +270,9 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
         let generation = ch.endpoint.generation
         let payload = "{\"kind\":\"model\",\"attempt_id\":$id,\"generation\":$generation}"
         let .Some(answer) = browser_http(mut ch.transfer, port, "runners/me/browser-exit/tunnels", payload, "", now, mut scratch) else { return }
-        if !success(answer) || !runner.services.accept_model_grant(mut bridge.services, answer.body) {
+        let valid = success(answer) && (if ch.endpoint.peer.is_some() { runner.services.model_grant_valid(answer.body) }
+            else { runner.services.accept_model_grant(mut bridge.services, answer.body) })
+        if !valid {
             ch.endpoint.model.reason = model_reason(failure_field(answer, "code"))
             endpoint_error(mut ch, 502)
             return

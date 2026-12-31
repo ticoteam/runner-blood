@@ -45,7 +45,12 @@ suite real_voice
 suite agy_plan
 suite real_antigravity
 suite real_managed_claude
+suite real_model_exit
+suite real_browser_exit
+suite real_burst
+suite docker_updater
 suite full_providers_login
+suite full_e2e_real_mode
 suite bot_folder
 if ! command -v Xvfb || ! command -v x11vnc || ! command -v openbox; then
     check package-index sudo -n apt-get -qq update

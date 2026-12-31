@@ -1,0 +1,182 @@
+namespace runner
+
+// A model turn owns a listener, a random local bearer and one independent
+// channel per request. Neither the provider nor this computer sees the exit
+// machine's plan login. The listener never leaves the loopback interface.
+priv struct ModelClient {
+    door: Option<std.ffi.MutPtr<u8>> = .None
+    authority: str = ""
+    token: str = ""
+    runtime: str = ""
+    generation: u64 = 0
+    uid: u64 = 0
+    wire: u64 = 0
+    config: Vec<str> = []
+}
+
+priv fn model_listener_close(mut client: ModelClient) {
+    if client.door is .Some(door) { provide { runner.live.Sys } { runner.live.Sys.close(door) } }
+    client = ModelClient {}
+}
+
+priv fn model_peer_close(mut ep: BrowserEndpoint) {
+    if ep.peer is .Some(socket) { provide { runner.live.Sys } { runner.live.Sys.close(socket) } }
+    ep.peer = .None
+}
+
+priv fn endpoint_read(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>, mut buf: std.bytes.Bytes, cap: u64) -> i64 needs { Local } {
+    if ep.peer is .Some(socket) {
+        return provide { runner.live.Sys } { runner.live.Sys.read(socket, mut buf.slice_mut(0, cap)) }
+    }
+    Local.browser_read(child, ep.lane, mut buf.slice_mut(0, cap)).to_i64()
+}
+
+priv fn endpoint_write(ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> i64 needs { Local } {
+    let part = ep.reply.view_of()[ep.sent..ep.reply.len()]
+    if ep.peer is .Some(socket) { return provide { runner.live.Sys } { runner.live.Sys.write(socket, part) } }
+    Local.browser_write(child, ep.lane, part).to_i64()
+}
+
+priv fn model_listener(runtime: str, generation: u64) -> ModelClient needs { Local, runner.live.Sys } {
+    let seed = std.bytes.Bytes.zeroed(16)
+    if Local.channel_random(mut seed.slice_mut(0, 16)) != 0 { return ModelClient {} }
+    let token = std.enc.base64_str(seed.view_of(), .UrlNoPad)
+    if runtime == "codex" {
+        // Codex parses the local placeholder's claims before using it. This
+        // token is only for this listener and never enters a tunnel.
+        let claims = "{\"nonce\":\"$token\",\"email\":\"placeholder@example.invalid\"}"
+        let data = std.enc.base64_str(claims, .UrlNoPad)
+        token = "eyJhbGciOiJub25lIn0.$data.cGxhY2Vob2xkZXI"
+    }
+    let .Some(door) = runner.live.Sys.listen(0) else { return ModelClient {} }
+    let port = runner.live.Sys.port(door)
+    if port == 0 { runner.live.Sys.close(door); return ModelClient {} }
+    let uid = Local.users_acting().to_u64()
+    if uid == 0 { uid = runner.live.Sys.uid() }
+    ModelClient { door: .Some(door), runtime: runtime.clone(), generation, uid, authority: "127.0.0.1:$port", token }
+}
+
+priv fn model_clients_accept(mut t: Turn) needs { runner.live.Sys } {
+    let .Some(door) = t.model_client.door else { return }
+    for _ in 0..8 {
+        if t.lanes.len() >= 256 { return }
+        let .Some(socket) = runner.live.Sys.accept(door) else { return }
+        if runner.live.Sys.darwin() == 0 && runner.live.Sys.peer(socket) != t.model_client.uid.to_i64() {
+            runner.live.Sys.close(socket)
+            continue
+        }
+        t.model_client.wire += 1
+        let model = ModelPipe { attempt: t.id.clone(), runtime: t.model_client.runtime.clone(), wire: t.model_client.wire }
+        let endpoint = BrowserEndpoint { model, enabled: true, peer: .Some(socket),
+            authority: t.model_client.authority.clone(), bearer: t.model_client.token.clone(), generation: t.model_client.generation }
+        t.lanes.push(Channel { stage: "head", endpoint })
+    }
+}
+
+priv fn model_client_tick(mut t: Turn, mut bridge: Bridge, port: u64, child: std.ffi.MutPtr<u8>,
+                          now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    provide { runner.live.Sys } { model_clients_accept(mut t) }
+    let i: u64 = 0
+    while i < t.lanes.len() {
+        drive_endpoint(mut t.lanes[i], mut bridge, port, t.bot, child, now, mut scratch)
+        model_progress(mut t.lanes[i], mut bridge.services)
+        if t.lanes[i].stage == "finished" { let _ = t.lanes.try_remove(i) }
+        else { i += 1 }
+    }
+}
+
+// A direct payer and a remote one are mutually exclusive. The separate
+// Codex shell plan of a Claude turn is still checked by real_compose.
+priv fn model_exit_plan(a: std.json.Value, runtime: str) -> std.json.Value {
+    if flag(a, "attempt_credential_required") || string(field(a, "config"), "runtime") != runtime { return .Null }
+    let selected: std.json.Value = .Null
+    for plan in rows(field(a, "subscriptions")) {
+        if string(plan, "delivery") != "model_exit" { continue }
+        let kind = string(plan, "kind")
+        if !selected.is_null() || number(plan, "exit_generation", 0) == 0 || !plan_identifier(string(plan, "id")) ||
+            string(plan, "runtime") != runtime || !((runtime == "codex" && kind == "codex_login") ||
+            (runtime == "claude" && (kind == "claude_login" || kind == "claude_token"))) { return .Null }
+        selected = plan.clone()
+    }
+    selected
+}
+
+// Drop competing login variables before resolving vault references.
+priv fn model_grants(grants: std.json.Value, runtime: str) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for item in rows(field(grants, "credentials")) {
+        if !competing_variable(runtime, string(item, "env")) { kept.push(item.clone()) }
+    }
+    let out = command_row(grants, "credentials", json(std.json.encode(kept)))
+    without_field(out, "subscriptions")
+}
+
+priv fn model_codex_config(base: str, folder: str) -> Vec<str> {
+    let checkout = std.json.encode(folder)
+    [
+        "model_provider=\"tico_exit\"", "chatgpt_base_url=\"$base/backend-api\"",
+        "cli_auth_credentials_store=\"ephemeral\"",
+        "projects={ $checkout={ trust_level=\"untrusted\" } }",
+        "model_providers={ tico_exit={ name=\"Tico exit\", base_url=\"$base/backend-api/codex\", wire_api=\"responses\", requires_openai_auth=true, supports_websockets=false, request_max_retries=0, stream_max_retries=0 } }",
+        "features.plugins=false", "features.remote_plugin=false", "features.apps=false",
+        "features.remote_control=false", "features.enable_request_compression=false",
+        "features.respect_system_proxy=false", "features.system_proxy_fallback=false",
+        "features.unbounded_connection_retries=false", "analytics.enabled=false", "check_for_update_on_startup=false",
+    ]
+}
+
+priv fn model_turn_prepare(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan: std.json.Value, runtime: str) -> bool
+    needs { Local, std.sys.Fs } {
+    let generation = number(plan, "exit_generation", 0)
+    let id = string(plan, "id")
+    let bot = t.bot.clone()
+    if generation == 0 || !identifier(bot) || bot.starts_with(".") || !plan_identifier(id) { return false }
+    let root = "real-turns/${t.id}"
+    let folder = "$root/model-$runtime"
+    let home = "${t.real.root}/$folder"
+    if !real_private(mut pool, mut t, root, []) || !skill_dir(folder) { return false }
+    let plan_home = "${t.real.root}/subscriptions/$id/$bot/$runtime"
+    let operator = vars.lookup("HOME") ?? ""
+    if !keep_conversations(folder, runtime, operator, plan_home) { return false }
+    let cwd = real_folder(t)
+    if cwd.is_empty() { return false }
+    model_listener_close(mut t.model_client)
+    let client = provide { runner.live.Sys } { model_listener(runtime, generation) }
+    if client.door.is_none() { return false }
+    let base = "http://${client.authority}"
+    drop_competing(mut vars, runtime)
+    for name in ["NO_PROXY", "no_proxy"] {
+        let old = vars.lookup(name) ?? ""
+        vars.insert(name.clone(), if old.is_empty() { "127.0.0.1,localhost" } else { "$old,127.0.0.1,localhost" })
+    }
+    if runtime == "claude" {
+        vars.insert("CLAUDE_CONFIG_DIR", home.clone())
+        vars.insert("CLAUDE_CODE_OAUTH_TOKEN", client.token.clone())
+        vars.insert("ANTHROPIC_BASE_URL", base)
+        vars.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    } else {
+        client.config = model_codex_config(base, cwd)
+        std.sys.Fs.write_durable("$folder/config.toml", std.text.join(client.config, "\n"), .Stable) catch {
+            std.sys.IoError { .. } => { model_listener_close(mut client); return false },
+        }
+        vars.insert("CODEX_HOME", home.clone())
+        t.real.login = codex_login_params(client.token, "tico-exit")
+    }
+    t.real.plan = id
+    t.real.plan_revision = 0
+    t.real.home = home
+    t.real.masks.push(client.token.clone())
+    t.model_client = move client
+    true
+}
+
+test "model exits bind one provider and generation and omit competing grants" {
+    let a = json(r#"{"config":{"runtime":"claude"},"subscriptions":[{"id":"plan-a","runtime":"claude","kind":"claude_login","delivery":"model_exit","exit_generation":3}]}"#)
+    assert number(model_exit_plan(a, "claude"), "exit_generation", 0) == 3
+    assert model_exit_plan(a, "codex").is_null()
+    assert model_exit_plan(command_row(a, "attempt_credential_required", .Bool(true)), "claude").is_null()
+    let mixed = json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":"other"},{"env":"USER_SETTING","value":"hello"}],"subscriptions":[{"id":"plan-b"}]}"#)
+    let grants = model_grants(mixed, "claude")
+    assert field(grants, "subscriptions").is_null()
+    assert field(grants, "credentials").encode() == r#"[{"env":"USER_SETTING","value":"hello"}]"#
+}

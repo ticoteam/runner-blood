@@ -7,6 +7,7 @@ namespace runner
 // recorded claim, a fingerprint or a log line.
 
 priv struct RealTurn {
+    repos: std.json.Value = .Null
     screen_fallback: bool = false
     active: bool = false
     token: str = ""
@@ -119,6 +120,7 @@ priv fn expand_home(path: str, home: str) -> str {
 priv fn real_bind(mut real: RealTurn, config: std.json.Value) needs { Local } {
     if !real.active { return }
     let home = host_env("HOME")
+    real.repos = field(config, "repos")
     real.url = string(config, "url")
     while real.url.ends_with("/") { real.url = real.url[0..real.url.len()-1].clone() }
     real.projects = expand_home(string(config, "projects_dir"), home)
@@ -191,7 +193,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
             real_fail(mut t.real, "The runner's own folder cannot be used", false)
             return true
         }
-        if routed_account(t.attempt) {
+        if routed_account(t.attempt) && (t.real.gateway || model_exit_plan(t.attempt, runtime).is_null()) {
             real_fail(mut t.real, "Model exit is unavailable", false)
             return true
         }
@@ -219,6 +221,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
             return true
         }
         t.real.asked = 0
+        if routed_account(t.attempt) { granted = model_grants(granted, runtime) }
         t.real.offers = rows(field(granted, "subscriptions"))
         t.real.granted = move granted
         let items = rows(field(t.real.granted, "credentials"))
@@ -436,6 +439,10 @@ priv fn real_version(mut real: RealTurn, banner: str) {
 // The plan that pays for this runtime. A claim that names its own payer
 // cannot fall back to any other account.
 priv fn real_plan(t: Turn, runtime: str) -> (std.json.Value, bool) {
+    if routed_account(t.attempt) {
+        let route = model_exit_plan(t.attempt, runtime)
+        return (route.clone(), route.is_object())
+    }
     if flag(t.attempt, "attempt_credential_required") {
         let expected = rows(field(t.attempt, "subscriptions"))
         if expected.is_empty() || !payer_agrees(t.real.credential, expected[0], runtime) { return (.Null, false) }
@@ -504,7 +511,12 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         real_fail(mut t.real, "Voice requires a company subscription for its model", false)
         return
     }
-    if plan.is_object() {
+    if routed_account(t.attempt) {
+        if !model_turn_prepare(mut pool, mut t, mut vars, plan, runtime) {
+            real_fail(mut t.real, "Cannot start the plan exit listener", false)
+            return
+        }
+    } else if plan.is_object() {
         let why = real_sign_in(mut pool, mut t, mut vars, plan, runtime, true)
         if !why.is_empty() {
             real_fail(mut t.real, why, false)
@@ -549,6 +561,10 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     vars.insert("PATH", std.text.join(tico_search(tools, search), ":"))
     real_hub_names(mut vars, t)
     vars.insert("TICO_TURN_NOTES", "${t.real.root}/$TURN_NOTES")
+    if !exit_variables(mut pool.exits, t, tools.root, mut vars) {
+        real_fail(mut t.real, "Browser exit unavailable for this turn", false)
+        return
+    }
     screen_variables(pool.desktop, mut t, mut vars)
     browsers_in(mut vars, host_env("TICO_SANDBOX_RUNTIME"))
     if !tools.root.is_empty() { vars.insert("HUB_DIR", tools.root.clone()) }
@@ -715,7 +731,8 @@ priv fn real_folder_candidate(t: Turn) -> str needs { std.sys.Fs } {
         return found
     }
     if t.real.projects.starts_with("/") && identifier(t.bot) {
-        let path = bot_folder(t.real.projects, t.bot, field(t.attempt, "config"))
+        let path = registered_folder(t.real.projects, t.bot, field(t.attempt, "config"), t.real.repos)
+        if path.is_empty() { return "" }
         if (try std.sys.Fs.resolve(path)) is .Ok(found) {
             if (try std.sys.Fs.lstat(found)) is .Ok(stat) {
                 if stat.kind is .Dir && found != t.real.root { return found }
@@ -748,6 +765,7 @@ priv fn real_session(mut t: Turn) needs { Local, std.sys.Fs } {
         t.provider.acp_method = agy_method(t.real.vars, !t.provider.acp_own)
     }
     t.provider.cwd = t.real.folder.clone()
+    t.provider.codex_exit = t.model_client.runtime == "codex"
     t.provider.codex_login = if t.provider.harness == "codex" { t.real.login.clone() } else { "" }
     t.provider.own_settings = t.provider.harness == "codex" && own_codex_servers(t.real)
     if !t.provider.skills.is_empty() && !t.provider.skills.starts_with("/") {
@@ -839,6 +857,7 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
     let words = real_argv(argv, t.provider)
+    for setting in t.model_client.config { words.push("\n-c\n$setting") }
     t.looked = false
     if Local.users_on() != 0 && Local.limits_memory() > 0 {
         // The child enters the scope before it becomes the bot. A turn that
