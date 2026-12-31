@@ -5,6 +5,7 @@
 `--unprotected` takes a runner that ci/unprotected.py built, from which exactly
 these protections were taken out. There every attack has to succeed. So a check
 that would also pass without its protection is a red run."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,8 @@ import time
 import real_os_bots
 from real_os import RUNNER_TOKEN, eventually, hosted, root_call, suite
 from real_os_bot_limits import service
-from real_os_bots import BOTS, bots, git_token, journal, stand_in
-from real_os_disk import commit, git
+from real_os_bots import BOTS, Bots, bots, git_token, journal, stand_in
+from real_os_disk import commit, git, volume
 from real_os_git import INNER, Site, enter
 
 
@@ -688,6 +689,181 @@ def job_dirty(suite):
         bench.halt()
 
 
+@contextmanager
+def small_disk(suite):
+    """All of a computer with two agents on a disk of its own, which can be filled."""
+    with volume("tico-small-", 256) as disk:
+        disk.path.chmod(0o755)
+        (disk.path / "bench").mkdir()
+        bench = Bots(suite.runner, disk.path / "bench")
+        answer = bench.answer
+
+        def hub(path, body, token):
+            if path == "config":
+                return 200, dict(readiness_disk_cleanup_details=True)
+            if path == "runners/me/worktrees":
+                return 200, dict(worktrees=[dict(path="tasks/done/web", owner="bot:other", task_id="done", task_closed=True)])
+            return answer(path, body, token)
+
+        bench.answer = hub
+        try:
+            bench.start()
+            bench.ready()
+            bench.halt()
+            yield bench, disk
+            assert not bench.errors, bench.errors[:2]
+        except Exception:
+            bench.explain()
+            raise
+        finally:
+            bench.close()
+
+
+def as_agent(bench, bot, text, *words):
+    user = owners(bench)[bot]
+    return root_call("setpriv", "--reuid", user, "--regid", user, "--clear-groups", "/bin/bash", "-ec",
+                     "export HOME=/nonexistent GIT_CONFIG_GLOBAL=/dev/null\n" + text, "agent", *words)
+
+
+# What an agent has that can be made again: a checkout it left behind, a finished task's packages and a tool's old files.
+LEFT = """cd "$1"
+built() {
+    mkdir -p "$1/node_modules/left"; echo node_modules/ > "$1/.gitignore"
+    echo '{}' | tee "$1/package.json" "$1/package-lock.json" "$1/node_modules/.package-lock.json" > "$1/node_modules/left/index.js"
+    git -C "$1" init --quiet --initial-branch=main; git -C "$1" add .
+    git -C "$1" -c user.name=Bot -c user.email=bot.invalid commit --quiet -m First
+    git -C "$1" remote add origin https://example.invalid/acme/web.git; git -C "$1" update-ref refs/remotes/origin/main HEAD
+}
+built bot-gone.data/web; built tasks/done/web; mkdir -p "$2/pip-old"; echo x > "$2/pip-old/blob"
+find bot-gone.data tasks "$2/pip-old" -exec touch --no-dereference --date='3 days ago' {} +
+"""
+
+
+def cleared(bench, disk, limit):
+    """Another agent's leftovers go from the full disk. Says whether that was over in time."""
+    place, temps = bench.work / ".bots/other", bench.state / "users/other/tmp"
+    as_agent(bench, "other", LEFT, place, temps)
+    goes = [place / "bot-gone.data/web", place / "tasks/done/web/node_modules", temps / "pip-old"]
+    there = lambda path: root_call("test", "-e", path, check=False).returncode == 0
+    assert all(map(there, goes))
+    count = len(bench.beats)
+    disk.fill(leave=30 << 20)
+    bench.start()
+    told = lambda: any((beat.get("readiness") or {}).get("disk_cleanup") for beat in bench.beats[count:])
+    end = time.monotonic() + limit
+    while time.monotonic() < end and not told():
+        time.sleep(.2)
+    return told(), [str(path) for path in goes if there(path)], there(place / "tasks/done/web/package.json")
+
+
+def cleared_link(suite):
+    """An agent's link in the place of its temporary folder leads the clean-up of a full disk nowhere."""
+    with small_disk(suite) as (bench, disk):
+        victim = bench.root / "victim"
+        root_call("install", "-d", "-m", "0700", victim, victim / "pip-old")
+        root_call("tee", victim / "pip-old/keep", input="kept")
+        root_call("touch", "--date=3 days ago", victim / "pip-old/keep", victim / "pip-old", victim)
+        as_agent(bench, "demo", 'cd "$1"; if [ -e tmp ]; then mv tmp was; fi; ln -s "$2" tmp\n', bench.state / "users/demo", victim)
+        told, left, kept = cleared(bench, disk, 150)
+        assert told, "the hub hears of no clean-up, so this proves nothing"
+        holds(root_call("test", "-e", victim / "pip-old/keep", check=False).returncode == 0, "the runner deletes files outside the agent's folder")
+        assert not left and kept, (left, kept)
+        bench.halt()
+
+
+def cleared_pipe(suite):
+    """An agent's named pipe where Git reads a file does not hold the clean-up of the others' folders up."""
+    with small_disk(suite) as (bench, disk):
+        trap = bench.work / ".bots/demo/bot-gone.data/trap"
+        as_agent(bench, "demo", 'mkdir -p "$1"; git -C "$1" init --quiet; rm "$1/.git/HEAD"; mkfifo "$1/.git/HEAD"\n', trap)
+        told, left, kept = cleared(bench, disk, 150)
+        holds(told, "the clean-up stands still")
+        assert not left and kept, (left, kept)
+        assert root_call("test", "-p", trap / ".git/HEAD", check=False).returncode == 0, "the folder with the pipe is gone"
+        bench.halt()
+
+
+# Stands in for npm. It says whose rights it has, and what it installs answers with a version.
+STAND_IN_NPM = r"""#!/bin/sh
+touch @/notes/npm-$(id -u)
+cat "$HOME/.npmrc" > @/notes/npmrc-$(id -u) 2> /dev/null
+[ "$1" = install ] || { echo 99.0.0; exit; }
+mkdir -p "$3/node_modules/.bin"
+printf '#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli 99.0.0" && exit\nexit 1\n' > "$3/node_modules/.bin/codex"
+chmod 777 "$3/node_modules/.bin/codex" "$3/node_modules"
+"""
+# An agent tries to put something of its own in the place of a command that all agents run.
+CHANGE = r"""real=$(readlink -f TOOLS/bin/codex)
+[ "$(TOOLS/bin/codex --version)" = "codex-cli 99.0.0" ] || echo "it does not run"
+{ echo >> "$real"; } 2> /dev/null && echo "write $real"
+for place in TOOLS TOOLS/bin TOOLS/codex TOOLS/codex/current/ "$(dirname "$real")" "$(dirname "$real")/.."; do
+    { : > "$place/planted"; } 2> /dev/null && echo "make in $place"
+done
+for name in TOOLS/bin/codex TOOLS/codex/current "$real" TOOLS/bin TOOLS; do
+    mv "$name" "$name.moved" 2> /dev/null && echo "move $name"
+done
+true
+"""
+
+
+def npm_users(bench):
+    return {int(path.name[4:]) for path in (bench.root / "notes").glob("npm-*")}
+
+
+def installed_command(suite):
+    """An AI command is installed by a user of its own, and an agent can run it and not change it."""
+    with bots(suite) as bench:
+        npm, tools = bench.root / "bin/npm", bench.root / "tools"
+        npm.write_text(STAND_IN_NPM.replace("@", str(bench.root)))
+        npm.chmod(0o755)
+        turn, setup = bench.setup(), dict(runtime="codex", harness="codex", model="gpt-5.6")
+        bench.setup = lambda: setup
+        bench.script("change", CHANGE.replace("TOOLS", str(tools)))
+        bench.start(TICO_TOOLS_DIR=str(tools))
+        bench.wait(lambda: (tools / "bin/codex").exists() or 0 in npm_users(bench), 150, "the install")
+        holds(0 not in npm_users(bench), "npm runs as root")
+        assert npm_users(bench) == {owners(bench)[".tools"]}, (npm_users(bench), owners(bench))
+        done = bench.ended(bench.send("change", **turn))
+        assert done["outcome"] == "completed", done
+        row = journal(bench, "change")
+        assert row["code"] == 0 and not row["out"], row
+        open_to_others = root_call("find", tools, "!", "-type", "l", "(", "!", "-uid", "0", "-o", "-perm", "/022", ")").stdout.split()
+        assert not open_to_others, open_to_others
+        bench.halt()
+
+
+def health_browser(suite):
+    """The browser that Health tries runs as a user that is no agent and not root."""
+    with bots(suite) as bench:
+        browser = bench.root / "browsers/chromium-1200/chrome-linux/chrome"
+        browser.parent.mkdir(parents=True)
+        browser.write_text(f"#!/bin/sh\ntouch {bench.root}/notes/chrome-$(id -u)\necho '<html></html>'\n")
+        browser.chmod(0o755)
+        bench.start(PLAYWRIGHT_BROWSERS_PATH=str(bench.root / "browsers"), TICO_FIXTURE_PROBE_MS="1000")
+        tried = lambda: {int(path.name[7:]) for path in (bench.root / "notes").glob("chrome-*")}
+        bench.wait(tried, 90, "the browser")
+        holds(0 not in tried(), "the browser that Health tries runs as root")
+        assert tried() == {owners(bench)[".check"]}, (tried(), owners(bench))
+        bench.wait(lambda: any((beat.get("readiness") or {}).get("browser_launch", {}).get("ok") for beat in bench.beats), 60, "a browser that works")
+        bench.halt()
+
+
+def told_errors(suite):
+    """What an agent wrote does not reach the hub, and so other agents, among the runner's last errors."""
+    with bots(suite) as bench:
+        bench.script("plant", "git config fetch.parallel salary-list\n")
+        bench.script("after", "id -u\n")
+        bench.start()
+        bench.ready()
+        for name in ("plant", "after"):
+            assert bench.ended(bench.send(name))["outcome"] == "completed"
+        bench.wait(lambda: "salary-list" in bench.said(), 60, "Git's words in the runner's own log")
+        errors = lambda: [line for beat in bench.beats for line in (beat.get("readiness") or {}).get("recent_errors", []) if "pull before" in line]
+        bench.wait(errors, 90, "the runner's last errors")
+        holds(not any("salary" in line for line in errors()), "the hub is told what an agent wrote")
+        bench.halt()
+
+
 def expect_reached(check):
     """The same check against a runner without the protection."""
     def broken(suite):
@@ -708,7 +884,8 @@ if __name__ == "__main__":
     unprotected = "--unprotected" in sys.argv
     checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, model_keys, key_elsewhere, planted_key,
               old_commit, git_crowd, swept_tree,
-              watch_link, watch_state, health_reader, healed_folder, restored_work]
+              watch_link, watch_state, health_reader, healed_folder, restored_work,
+              cleared_link, cleared_pipe, installed_command, health_browser, told_errors]
     if not unprotected:
         # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.
         checks.append(own_notes)

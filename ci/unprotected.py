@@ -46,6 +46,14 @@ CUTS = [
     ("src/watch_run.blood", "    let was = Local.act(bot)\n    state_back(", '    let was = Local.act("")\n    state_back(', 1),
     # Whose rights the runner reads for Health with what an agent declares.
     ("src/bot_words.blood", "Local.act(user)", 'Local.act("")', 2),
+    # Whose rights the clean-up has, and that it asks Git about no folder with a pipe in it.
+    ("src/disk_sweep.blood", "Local.act(users[i].name)", 'Local.act("")', 1),
+    ("src/disk_sweep.blood", "Local.users_on() != 0 && look_over(folder)", "Local.users_on() == 9 && look_over(folder)", 1),
+    # Who runs npm and the install scripts of the AI commands, and the browser that Health tries.
+    ("src/commands/harness_work.blood", "Local.act(TOOLS_USER)\n    let said = copy_command(", 'Local.act("")\n    let said = copy_command(', 1),
+    ("src/health_probes.blood", "Local.act(CHECK_USER)", 'Local.act("")', 1),
+    # What the hub hears of the runner's last errors.
+    ("src/scheduler.blood", "trouble.apart = Local.users_on() != 0", "trouble.apart = false", 1),
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),

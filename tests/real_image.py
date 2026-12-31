@@ -16,7 +16,8 @@ import tempfile
 import time
 
 from real_os import MODEL_KEY, RUNNER_TOKEN, Suite, call, eventually, hosted, root_call
-from real_os_attacks import CLOSED, CROWD, KEY, KEY_FILES, REACH_KEYS, expect_reached, holds, keyed
+from real_os_attacks import (CHANGE, CLOSED, CROWD, KEY, KEY_FILES, REACH_KEYS, STAND_IN_NPM, expect_reached, holds, keyed,
+                             npm_users)
 from repositories import LENT, World
 from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned, stand_in
 
@@ -677,6 +678,38 @@ def sweep_busy(suite):
         bench.halt()
 
 
+def installed(suite):
+    """An AI command is installed by a user that is no agent, whatever an agent wrote in the home folder, and none can change it."""
+    with image(suite) as bench:
+        npm, tools = bench.root / "bin/npm", bench.volume / "tools"
+        npm.write_text(STAND_IN_NPM.replace("@", str(bench.root)))
+        npm.chmod(0o755)
+        bench.more["TICO_TOOLS_DIR"] = f"{HOME}/tools"
+        bench.script("plant", 'echo "registry=http://planted.invalid/" > "$HOME/.npmrc"\n')
+        bench.script("change", CHANGE.replace("TOOLS", f"{HOME}/tools"))
+        bench.start()
+        assert bench.ended(bench.send("plant"))["outcome"] == "completed"
+        assert journal(bench, "plant")["code"] == 0 and bench.there(".npmrc"), journal(bench, "plant")
+        bench.halt()
+        turn, codex = bench.setup(), dict(runtime="codex", harness="codex", model="gpt-5.6")
+        bench.setup = lambda: codex
+        bench.start()
+        there = lambda: root_call("test", "-L", tools / "bin/codex", check=False).returncode == 0
+        bench.wait(lambda: there() or RUNNER in npm_users(bench), 200, "the install")
+        holds(RUNNER not in npm_users(bench), "npm has the runner's rights")
+        assert len(npm_users(bench)) == 1 and FIRST <= min(npm_users(bench)) <= LAST, npm_users(bench)
+        read = "".join(path.read_text() for path in (bench.root / "notes").glob("npmrc-*"))
+        assert "planted" not in read, read
+        for config in (turn, PI):
+            done = bench.ended(bench.send("change", **config))
+            assert done["outcome"] == "completed", done
+            row = journal(bench, "change")
+            assert row["code"] == 0 and not row["out"], row
+        open_to_others = root_call("find", tools, "!", "-type", "l", "(", "!", "-uid", RUNNER, "-o", "-perm", "/022", ")").stdout.split()
+        assert not open_to_others, open_to_others
+        bench.halt()
+
+
 def killed(suite):
     """What a killed runner's Tico-model turn wrote is given back at the next start."""
     with image(suite) as bench:
@@ -698,7 +731,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, model_keys, sign_in, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions]
+    attacks = [pi_key, model_keys, sign_in, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions, installed]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:

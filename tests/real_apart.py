@@ -203,6 +203,10 @@ def real_os(suite):
         # That one is about the other way to have a user, which the image uses.
         assert text.count(", bot_user]") == 1
         text = text.replace(", bot_user]", "]")
+    if suite == "real_os_disk":
+        # Its folders are those of bots that share one user. Two cases of real_os_attacks.py look at the others.
+        assert text.count("[room, installs, worktrees]") == 1
+        text = text.replace("[room, installs, worktrees]", "[installs, worktrees]")
     # In place, so that a suite which starts itself again comes back to this program.
     exec(compile(text, str(script), "exec"), {"__name__": "__main__", "__file__": str(script)})
 

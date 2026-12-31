@@ -152,6 +152,12 @@ priv fn has_room(c: Clearing) -> bool needs { std.sys.Clock, runner.isolation.Pr
     free != std.u64.MAX && free >= c.target
 }
 
+// A named pipe that a bot put where Git reads a file holds Git up until its
+// time is over, so nothing asks Git about such a folder.
+priv fn waits_for_ever(folder: str) -> bool needs { Local, runner.isolation.Probe } {
+    Local.users_on() != 0 && look_over(folder).bits / 4 % 2 == 1
+}
+
 // `around` is the folder that no program may work in.
 priv fn take_away(mut c: Clearing, kind: str, path: str, around: str, cutoff: u64, loose: bool)
     needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
@@ -292,6 +298,10 @@ priv fn clear_finished(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs
         let trees: Vec<str> = []
         find_scratch(folder, 1, mut caches, mut trees)
         if caches.is_empty() { continue }
+        if waits_for_ever(folder) {
+            disk_note(mut c.pass, "finished_task_cache", "live_file", 0)
+            continue
+        }
         let .Some(locks) = hold_folder(c.workspace, name, listing) else {
             disk_note(mut c.pass, "finished_task_cache", "in_use", 0)
             continue
@@ -430,7 +440,7 @@ priv fn clear_builds(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, 
         if gone >= ROOM_BUILDS || (c.low && has_room(c)) { return }
         let shared = false
         for target in linked { if target == item.path || target.starts_with("${item.path}/") || item.path.starts_with("$target/") { shared = true } }
-        let why = if shared { "in_use" } else { build_cause(item.project, item.path, c.env) catch { Kept { .. } => "git_unreadable" } }
+        let why = if shared { "in_use" } else if waits_for_ever(item.project) { "live_file" } else { build_cause(item.project, item.path, c.env) catch { Kept { .. } => "git_unreadable" } }
         if why.is_empty() && !has_left(c, owners.lookup(item.path) ?? "") { why = "in_use" }
         if !why.is_empty() {
             disk_note(mut c.pass, "migrated_cache", why, look_over(item.path).bytes)
@@ -524,7 +534,7 @@ priv fn clear_departed(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs
             if used_below_any(repo, kept) || has_room(c) { continue }
             let nested = false
             for other in repos { if other.starts_with("$repo/") { nested = true } }
-            let why = if borrowed || nested { "git_checkout" } else { checkout_cause(repo, c.env) catch { Kept { .. } => "git_unreadable" } }
+            let why = if borrowed || nested { "git_checkout" } else if waits_for_ever(repo) { "live_file" } else { checkout_cause(repo, c.env) catch { Kept { .. } => "git_unreadable" } }
             let seen = look_over(repo)
             if why.is_empty() { why = if seen.ok { stay_cause(seen.bits, true) } else { "unreadable" } }
             if off_limits(c, repo) { why = "in_use" }

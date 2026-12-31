@@ -30,6 +30,12 @@ A bot's watchers run as the bot's user. Their credential files are in that user'
 
 A bot that Tico sets up from a template gets its files from Tico's own Python, which runs as the bot's user too, also in Tico's image. It never sees the computer's registration. The runner asks the hub for what the template needs beforehand, and tells it afterwards which files changed.
 
+The AI commands are installed by a user that is no bot, `.tools`, in Tico's image too. npm and the install scripts run as it, in a new folder that is lent to it, with a home that is empty but for the runner's own `~/.npmrc`, and only when no bot could have written that file. All its programs are ended, the runner takes the folder back as its own, and only then checks it and puts it to use. So every bot can run these commands and none can change them. Where a bot could change the tools folder, nothing is installed. The tools folder has to be within every user's reach. Set `TICO_TOOLS_DIR` when the usual one, beside the registration, is not.
+
+When the disk is low, one child clears the folders of one bot after the other, each as that bot. A link leads it no further than the bot could go, Git is not asked about a folder that has a named pipe in it, and one bot's share of the time is two minutes, plus the end of a Git command that was already running. Only what the runner has itself, and a cloud machine's Docker cache, is cleared with its own rights. Health tries Chromium as a user that is no bot. A program that keeps the runner's rights, such as `docker`, is looked for only in folders that no bot can write.
+
+Health shows the runner's last errors to people who may work with one bot only. Here they leave out what Git or another program said, and anything in quotes or parentheses, because a bot can choose those words. The runner's own log has all of it.
+
 The helper that puts a person's copied text on the clipboard runs as the runner, on the runner's own display. The text goes in through a pipe and is in no argument, variable or file. A bot's turn gets neither the display's address nor its cookie, and it cannot look into a process of another user. In Tico's image there is no display, so nothing is copied.
 
 ## Memory
@@ -75,7 +81,6 @@ Docker is not offered in the image. `tests/real_image.py` checks all this in the
 * A projects folder that already has bots' checkouts, or that others may write in, is refused. Start with an empty one.
 * Inbox rewrites are not offered, because they would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
 * No repository is cloned ahead of time, because each bot has clones of its own. The first task in one waits for its clone. In the image they are cloned ahead, by the bots' shared user.
-* The caches in the bots' own folders are not cleaned.
 * A number is never given out twice, also after `STATE/users/BOT` was removed. Remove the bot's other files too.
 * The state folder has to be within every user's reach, so it cannot be below a private `/root`.
 

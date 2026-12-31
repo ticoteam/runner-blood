@@ -502,7 +502,7 @@ echo "$*" >> @/npm.log
 version=$(cat @/latest)
 [ "$1" = install ] || { echo "$version"; exit; }
 while [ -e @/hold-npm ]; do sleep .05; done
-[ ! -e @/warm ] || [ -f "$npm_config_cache/blob" ] || { echo "the cache went during the install" >&2; exit 1; }
+[ ! -e @/warm ] || [ -f "${npm_config_cache:-@/disk/temps/npm-cache}/blob" ] || { echo "the cache went during the install" >&2; exit 1; }
 mkdir -p "$3/node_modules/.bin"
 printf '#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli %s" && exit\nexit 1\n' "$version" > "$3/node_modules/.bin/codex"
 chmod 755 "$3/node_modules/.bin/codex"
@@ -530,10 +530,13 @@ def installs(suite):
             temps.mkdir()
             (bench.work / "tasks").mkdir()
             npm = bench.root / "bin/npm"
-            npm.write_text(NPM.replace("@", str(bench.root)))
+            npm.write_text(NPM.replace("@/disk", str(disk.path)).replace("@", str(bench.root)))
             npm.chmod(0o755)
             latest, log, hold = (bench.root / name for name in ("latest", "npm.log", "hold-npm"))
             latest.write_text("99.0.0\n")
+            # With a user for each bot, another one runs npm.
+            log.touch()
+            log.chmod(0o666)
             env = dict(TMPDIR=str(temps), TICO_TOOLS_DIR=str(tools), npm_config_cache=str(npm_cache))
             bench.setup = lambda: dict(runtime="codex", harness="codex", model="gpt-5.6")
             usual, actions, listed, stopped, pids = bench.answer, [], [True], threading.Event(), []
