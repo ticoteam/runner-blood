@@ -1,0 +1,51 @@
+namespace runner.isolation
+
+pub struct SearchChild {
+    pub pid: u64
+    pub born: u64
+    pub uid: u64
+}
+
+priv fn search_children(rows: Vec<Member>, supervisor: u64) -> Vec<SearchChild> {
+    let found: Vec<SearchChild> = []
+    if supervisor == 0 { return found }
+    let parents: Map<u64, u64> = []
+    for p in rows {
+        if parents.contains(p.pid) { return [] }
+        parents.insert(p.pid, p.parent)
+    }
+    for p in rows {
+        if p.zombie || p.pid <= 1 || p.pid == supervisor || p.born == 0 { continue }
+        // Jobs lead their own sessions. Direct children that do not are
+        // helpers of the runner itself, not a command started by a turn.
+        if p.parent == supervisor && p.session != p.pid { continue }
+        let parent = p.parent
+        for i in 0..64 {
+            let _ = i
+            if parent == supervisor {
+                found.push(SearchChild { pid: p.pid, born: p.born, uid: p.uid })
+                break
+            }
+            if parent <= 1 { break }
+            parent = parents.lookup(parent) ?? 0
+        }
+    }
+    found
+}
+
+pub fn pressure_children(supervisor: u64) -> Vec<SearchChild> needs { Probe } {
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let n = Probe.pressure_table(mut buf.slice_mut(0, 4194304))
+    if n >= 4194304 { return [] }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    let .Some(rows) = table_rows(text) else { return [] }
+    search_children(rows, supervisor)
+}
+
+test "only this runner's jobs and descendants are candidates for pressure relief" {
+    let rows = [Member { pid: 11, parent: 10, born: 1 }, Member { pid: 12, parent: 11, born: 2 },
+        Member { pid: 13, parent: 10, session: 13, born: 3 }, Member { pid: 14, parent: 9, born: 4 },
+        Member { pid: 15, parent: 12, born: 5, zombie: true }]
+    let found = search_children(rows, 10)
+    assert found.len() == 2 && found[0].pid == 12 && found[1].pid == 13
+}

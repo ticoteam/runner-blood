@@ -1,0 +1,87 @@
+// Linux full I/O pressure over the last five minutes. Skip a single spike,
+// a search confined to one project and any process whose identity changed.
+namespace runner
+
+priv struct DiskSearches {
+    due: u64 = 0
+    before: Vec<str> = []
+}
+
+priv fn covers_projects(path: str, projects: str) -> bool {
+    if !path.starts_with("/") || !projects.starts_with("/") { return false }
+    let root = path.clone()
+    while root.len() > 1 && root.ends_with("/") { root = root[0..root.len()-1].clone() }
+    root == "/" || projects == root || projects.starts_with("$root/")
+}
+
+priv fn search_broad(words: Vec<str>, projects: str) -> bool {
+    if words.len() < 2 { return false }
+    let program = folder_leaf(words[0])
+    if program == "find" || program == "bfs" {
+        let broad = false
+        let folders = true
+        let skip = false
+        for i in 1..words.len() {
+            let arg = words[i]
+            if skip { skip = false; continue }
+            if arg == "-maxdepth" && i+1 < words.len() && (std.num.parse_u64(words[i+1]) ?? 3) <= 2 { return false }
+            if !folders { continue }
+            if arg == "-S" || arg == "-D" || arg == "-regextype" { skip = true; continue }
+            let flags: Vec<str> = ["-H", "-L", "-P", "-E", "-X", "-x"]
+            if flags.contains(arg) || arg.starts_with("-O") || arg.starts_with("-j") { continue }
+            if arg.starts_with("-") || arg.starts_with("(") || arg.starts_with("!") { folders = false; continue }
+            if covers_projects(arg, projects) { broad = true }
+        }
+        return broad
+    }
+    if program != "rg" && program != "grep" && program != "ugrep" { return false }
+    let recursive = program == "rg"
+    let files = false
+    let plain: u64 = 0
+    let last = ""
+    for i in 1..words.len() {
+        let arg = words[i]
+        if arg.starts_with("-") {
+            if arg == "--recursive" || arg == "--dereference-recursive" ||
+                (!arg.starts_with("--") && (arg.contains("r") || arg.contains("R"))) { recursive = true }
+            if program == "rg" && arg == "--files" { files = true }
+        } else { plain += 1; last = arg.clone() }
+    }
+    recursive && (files || plain >= 2) && covers_projects(last, projects)
+}
+
+priv fn search_check(mut checks: DiskSearches, projects: str, now: u64)
+    needs { Local, runner.isolation.Probe, std.sys.Stdio } {
+    let previous = checks.before.clone()
+    checks.before = []
+    let first = checks.due == 0
+    checks.due = now + 20000
+    if first || !projects.starts_with("/") || Local.darwin() == 1 { return }
+    let busy = perf_psi(kernel_text("/proc/pressure/io"), "full", "avg300") ?? 0.0
+    if busy < 20.0 { return }
+    let (number, _) = cut_at(kernel_text("/proc/self/stat"), " ")
+    let me = std.num.parse_u64(number) ?? 0
+    if me == 0 { return }
+    for child in runner.isolation.pressure_children(me) {
+        let argv = kernel_text("/proc/${child.pid}/cmdline")
+        if !argv.ends_with("\0") || !search_broad(argv[0..argv.len()-1].split("\0"), projects) { continue }
+        let key = "${child.pid}:${child.born}:${child.uid}"
+        checks.before.push(key.clone())
+        // Probe rechecks the exact process and owner. Never signal a group.
+        if previous.contains(key) && runner.isolation.Probe.signal(child.pid, child.born, child.uid, 15) == 1 {
+            std.sys.Stdio.eprintln("Tico runner: ended a search across all projects while the disk was busy")
+        }
+    }
+}
+
+test "pressure relief leaves local searches, shallow listings and patterns alone" {
+    let root = "/home/runner/workspace"
+    for command in ["find / -name x", "/bin/find -L /home/runner/workspace/ -type f", "bfs -S dfs / -name x",
+                    "grep -rn total /home", "ugrep --recursive total /", "rg -l total /home/runner", "rg --files /"] {
+        assert search_broad(command.split(" "), root)
+    }
+    for command in ["find . -name x", "find /home/runner/workspace/bot-a -name x", "find / -maxdepth 2",
+                    "find . -path /", "rg / src", "grep -n / notes", "grep total /", "rg --files /home/run", "ls /"] {
+        assert !search_broad(command.split(" "), root)
+    }
+}

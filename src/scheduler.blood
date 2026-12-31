@@ -563,6 +563,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let discovery = Flight {}
     defer abandon(mut discovery)
     let perf = Perf {}
+    let searches = DiskSearches {}
     defer abandon(mut perf.upload)
     defer real_run_stop(mut perf.run)
     let errors = ErrorPosts {}
@@ -1116,6 +1117,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 round = BeatRound {}
             }
+        }
+        if live && stop_at == 0 && at / 1000 >= searches.due {
+            search_check(mut searches, checkup.base.projects, at / 1000)
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
         if live {

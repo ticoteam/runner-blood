@@ -912,7 +912,7 @@ static int in_cgroup(pid_t pid, const char *group) {
 }
 
 static int table_row(FILE *out, const struct task *t, const char *mark, const char *group, uint64_t uid) {
-    int asked = !t->zombie && (uint64_t)t->uid == uid;
+    int asked = mark && !t->zombie && (uint64_t)t->uid == uid;
     return fprintf(out, "%d %d %d %d %u %llu %d %d %s %s\n", (int)t->pid, (int)t->parent, (int)t->group,
         (int)t->session, (unsigned)t->uid, (unsigned long long)t->start, t->zombie,
         asked && in_cgroup(t->pid, group), asked ? task_mark(t->pid, mark) : "other", t->name) > 0;
@@ -1003,6 +1003,23 @@ uint64_t dev_process_table(const char *mark, size_t mn, const char *cgroup, size
     if (pid < 0 || wait_for(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) || got < 0 || used == cap)
         return REFUSED;
     return used;
+}
+
+/* A pressure snapshot needs only process identities and ancestry. Do not
+ * read environments, cgroups or arguments of unrelated processes. */
+uint64_t dev_pressure_table(char *out, size_t cap) {
+#ifdef __linux__
+    FILE *file = fmemopen(out, cap, "w");
+    if (!file) return REFUSED;
+    int ok = write_table(file, NULL, "", 0, 1) && fflush(file) == 0 && !ferror(file);
+    long used = ftell(file);
+    if (fclose(file) || !ok || used < 0 || (size_t)used >= cap) return REFUSED;
+    return (uint64_t)used;
+#else
+    (void)out;
+    (void)cap;
+    return REFUSED;
+#endif
 }
 
 /* Signals one exact process: 1 sent, 0 already gone, -1 refused. */
