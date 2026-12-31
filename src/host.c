@@ -637,19 +637,20 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     int attempt = live.active && route_len > 9 && !memcmp(path, "attempts/", 9);
     int messages = attempt && inputs;
     int completion = attempt && pn > 18 && !memcmp(path + pn - 9, "/complete", 9);
-    if (claim) limit = 64u * 1024 * 1024;
+    if (claim) limit = 128u * 1024 * 1024;
     if (messages) limit = 32000000;
     if (completion) limit = 8000000;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     if (live.active) t->reply.route = claim ? "jobs/claim" : messages ? "attempts/*/inputs" :
         completion ? "attempts/*/complete" : "hub";
-    /* Allow steady transfers on slow links, but leave enough time to
-     * replay a stalled claim under the original one-minute key. */
+    /* A stalled transfer normally retries under the same one-minute key.
+     * A progressing history page can take longer. Leave time to start
+     * work before the hub's 90-second lease expires. */
     if ((claim || messages) &&
         (curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_LIMIT, 1L) ||
          curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_TIME, 10L) ||
-         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 50000L))) {
+         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, claim ? 75000L : 50000L))) {
         dev_drop(t);
         return NULL;
     }

@@ -167,11 +167,23 @@ def an_event_larger_than_the_hub_takes(company):
     """Three million characters in one message on the way do not cost the turn its answer."""
     hub, computer = company.hub, company.computer("wide").enrol().start()
     bot = computer.bot("wide")
-    message = bot.do("wide", note=3_000_000)
+    length = 3_000_000
+    message = bot.do("wide", note=length)
+    # one_answer also checks contiguous sequence numbers and the exact conversation reply.
     run = one_answer(hub, message, "wide", seconds=120)
-    sizes = [len(row["payload"]) for row in events(hub, run)]
+    rows = events(hub, run)
+    sizes = [len(row["payload"]) for row in rows]
     print("  largest event kept", max(sizes))
     assert max(sizes) > 100_000, sizes
+    note, answer = [json.loads(row["payload"]) for row in rows if row["kind"] == "message"]
+    assert note.get("progress") is True and note["final"] is False
+    assert answer["final"] is True and answer["text"] == "done wide"
+    text = note["text"]
+    marker = "\n\n(Cut here: this was too large to send whole.)"
+    prefix = text.removesuffix(marker)
+    assert 100_000 < len(prefix) <= length, len(prefix)
+    assert prefix == "n" * len(prefix), prefix[:80]
+    assert text.endswith(marker) == (len(prefix) < length), text[-80:]
     one_answer(hub, bot.do("next"), "next")
 
 

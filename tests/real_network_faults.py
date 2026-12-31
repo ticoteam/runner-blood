@@ -13,6 +13,7 @@ from collections import Counter
 from contextlib import closing
 import http.client
 from http.server import ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import random
@@ -29,7 +30,7 @@ from faultlab import Exchange, Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
 FAULTS = dict(reset_before=3, reset_after=4, stall_before=1, stall_after=2, half_close=2, cut_short=2, duplicate=4,
               error_before=2, limited=2, error_after=2, malformed_after=2, empty_after=1, oversized_after=1, drip=1)
 CLOCK = ("+0", "-7200", "+3600", "+172800", "-86400", "+30", "-30", "+31536000")
-LIMITS = {"jobs/claim": 64 * 1024 * 1024, "inputs": 32_000_000, "complete": 8_000_000}
+LIMITS = {"jobs/claim": 128 * 1024 * 1024, "inputs": 32_000_000, "complete": 8_000_000}
 
 
 class Proxy(ThreadingHTTPServer):
@@ -96,7 +97,7 @@ class Broken(Exchange):
         proxy, raw = self.server, self.body()
         point = Hub.point(self.path[8:].partition("?")[0])
         fault, dice = proxy.choose(point)
-        # A live claim allows 50 seconds of progress but only ten seconds stalled.
+        # A live claim allows only ten seconds stalled.
         pause = dice.uniform(1, 14)
         if fault == "reset_before":
             return self.drop()
@@ -107,6 +108,14 @@ class Broken(Exchange):
             return self.reply(dice.choice([500, 502, 503]), b"<html>Bad gateway</html>", "text/html")
         if fault == "limited":
             return self.reply(429, b'{"error":{"code":"rate_limited","detail":"Slow down"}}', Retry_After="2")
+        if fault == "oversized_after" and point == "jobs/claim":
+            # Overflow retires the key. Never lease work behind that response,
+            # or hide an existing lease whose first reply was lost in transit.
+            with proxy.hub.guard:
+                replay = (point, self.headers.get("Idempotency-Key")) in proxy.hub.receipts
+            if not replay:
+                return self.padded(b'{"attempt":null}', LIMITS[point] + 1)
+            fault = ""
         if fault == "duplicate":
             self.ask(raw)
         status, data = self.ask(raw)
@@ -147,7 +156,15 @@ class Boundary(Broken):
     """Once per endpoint exceed the limit, then deliver the full permitted reply."""
     def do_GET(self):
         proxy, raw = self.server, self.body()
-        point = Hub.point(self.path[8:].partition("?")[0])
+        path = self.path[8:].partition("?")[0]
+        point = Hub.point(path)
+        # Run a second lane through the stall and backoff without faulting
+        # its own inputs or completion.
+        companion = proxy.companion
+        if point == "jobs/claim" and not companion.attempts:
+            return self.reply(*self.ask(raw))
+        if companion.attempts and path.startswith(f"attempts/{companion.attempts[0].id}/"):
+            return self.reply(*self.ask(raw))
         if point == "jobs/claim" and not proxy.stalled:
             proxy.stalled = True
             proxy.stalled_key = self.headers.get("Idempotency-Key")
@@ -162,8 +179,30 @@ class Boundary(Broken):
             proxy.stall_seconds = time.monotonic() - began
             self.close_connection = True
             return
+        if point == "jobs/claim":
+            with proxy.guard:
+                calls = proxy.calls[point]
+                number = len(calls) + 1
+                if number <= 2:
+                    calls.append((time.monotonic(), self.headers.get("Idempotency-Key")))
+                    proxy.progress.append(len(companion.attempts[0].text))
+            if number == 1:
+                # A synthetic empty answer cannot strand a leased job when
+                # the runner switches keys. Only the new key may get work.
+                return self.padded(b'{"attempt":null}', LIMITS[point] + 1)
+            if number == 2 and (not calls[1][1] or calls[1][1] == calls[0][1]):
+                proxy.hub.wrong("oversized claim did not rotate its key")
+                return self.reply(200, b'{"attempt":null}')
+            status, data = self.ask(raw)
+            leased = status == 200 and json.loads(data).get("attempt") is not None
+            if number == 2 and leased:
+                # Continuous progress beyond the old 15-second deadline.
+                return self.padded(data, LIMITS[point], slow=True)
+            if number == 2 or leased:
+                proxy.hub.wrong("expected exactly one nonempty claim at the wire limit")
+            return self.reply(status, data)
         status, data = self.ask(raw)
-        if point not in LIMITS or status != 200 or point == "jobs/claim" and b'"attempt": null' in data:
+        if point not in LIMITS or status != 200:
             return self.reply(status, data)
         with proxy.guard:
             calls = proxy.calls[point]
@@ -175,31 +214,33 @@ class Boundary(Broken):
             # A real stop at the very end proves the runner decoded the input.
             if point == "inputs":
                 data = b'{"messages":[],"stop":true}'
-            # Sixteen seconds of continuous delivery exceeds the old total deadline.
-            return self.padded(data, LIMITS[point], slow=point == "jobs/claim")
+            return self.padded(data, LIMITS[point])
         return self.reply(status, data)
 
     do_POST = do_PATCH = do_GET
 
 
 def reply_limits(runner, root):
-    hub = Hub(lanes=1, places=1, lease=90)
+    hub = Hub(lanes=2, places=2, lease=90)
     proxy = Proxy(hub, 0, 0, {}, Boundary)
     proxy.stalled, proxy.stall_seconds = False, 0
     proxy.calls = {point: [] for point in LIMITS}
+    proxy.progress = []
     lab = Lab(runner, root, hub, url=proxy.url)
     serving = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
     serving.start()
     try:
+        proxy.companion = hub.add(400, .1)
         job = hub.add(450, .1)
         lab.start()
         # The hub settles before sending its reply. Wait for the runner's own
         # durable receipt too, or a discarded completion would look successful.
         def synced():
-            if job.state != "done":
+            if hub.open:
                 return False
             with closing(sqlite3.connect(f"file:{lab.state}/runner.sqlite?mode=ro", uri=True)) as db:
-                return db.execute("SELECT phase FROM attempts WHERE id=?", (job.attempts[-1].id,)).fetchone() == ("synced",)
+                return all(db.execute("SELECT phase FROM attempts WHERE id=?", (j.attempts[-1].id,)).fetchone() == ("synced",)
+                           for j in (proxy.companion, job))
 
         until(synced, 150, lambda: f"{proxy.calls}, {hub.violations}, {lab.said()}")
         lab.stop()
@@ -207,17 +248,25 @@ def reply_limits(runner, root):
         assert not hub.violations, hub.violations
         assert 8 <= proxy.stall_seconds < 25, proxy.stall_seconds
         assert proxy.stalled_key and proxy.calls["jobs/claim"][0][1] == proxy.stalled_key
-        assert len(job.attempts) == 1 and hub.outcomes == {"interrupted": 1}, dict(hub.outcomes)
+        assert proxy.progress[1] > proxy.progress[0], proxy.progress
+        assert not hub.stranded and hub.settled == 2 and hub.outcomes == {"completed": 1, "interrupted": 1}, dict(hub.outcomes)
+        assert Counter(row["job"] for row in lab.rows("prompt")) == {proxy.companion.id: 1, job.id: 1}
+        for j, outcome in ((proxy.companion, "completed"), (job, "interrupted")):
+            [attempt] = j.attempts
+            assert attempt.started and attempt.completion["outcome"] == outcome, j.id
         log = lab.log.read_text(errors="replace")
         for point, calls in proxy.calls.items():
             assert len(calls) == 2, (point, calls, lab.said())
             (first, key), (second, replay) = calls
             assert 8 <= second - first < 60, f"{point} did not back off and retry in time: {calls}"
-            if point != "inputs":
+            if point == "jobs/claim":
+                # Rotation must happen before the ordinary one-minute key expiry.
+                assert replay and replay != key and second - first < 30, calls
+            elif point == "complete":
                 assert key and replay == key, (point, calls)
             route = point if point == "jobs/claim" else f"attempts/*/{point}"
             assert f"{route} reply exceeds {LIMITS[point]} bytes" in log, (point, lab.said())
-        print("PASS stalled claim, progressing claim, oversized and at-limit claim, inputs and completion")
+        print("PASS same-key stall, new-key overflow, parallel delivery and at-limit claim, inputs and completion")
     finally:
         lab.close()
         proxy.shutdown()

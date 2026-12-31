@@ -99,7 +99,10 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
             n.sent_at = at
             continue
         }
-        if !retryable(answer) { n.unanswered = "" }
+        // A lost answer may still be recovered with the same key. A
+        // cached page that exceeded the size limit cannot. After the
+        // scheduler's backoff, let another assignment through instead.
+        if answer.exceeded || !retryable(answer) { n.unanswered = "" }
         return .Some(answer)
     }
 }
