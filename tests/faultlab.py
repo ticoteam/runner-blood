@@ -388,7 +388,11 @@ class Exchange(BaseHTTPRequestHandler):
         pass
 
     def body(self):
-        return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        size = int(self.headers.get("Content-Length", 0))
+        data = self.rfile.read(size)
+        if len(data) < size:
+            raise ConnectionResetError("the runner was killed inside a request")
+        return data
 
     def reply(self, status, data, kind="application/json", **headers):
         self.send_response(status)
