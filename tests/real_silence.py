@@ -9,8 +9,10 @@ short silence while its lease is renewed, a long silence, and a hub that refuses
 The limits are those of the released Rust runner, which gives a request ten seconds
 and tries again at once or after 1 to 1.2 s, by turns. A turn must be through that soon after a lost
 request, must not ask more often, and must not ask in an even beat, which would
-bring many runners back in step."""
+bring many runners back in step. A try carries what the turn wrote since the last one,
+so that the hub gets a turn that ended meanwhile in one upload."""
 from collections import Counter, defaultdict
+import json
 from pathlib import Path
 import statistics
 import sys
@@ -40,6 +42,9 @@ class Mute(Broken):
             return None
         if mode == "refusing":
             return self.reply(503, b"<html>Bad gateway</html>", "text/html")
+        if Hub.point(path) == "events":
+            with proxy.guard:
+                proxy.passed.append((path.split("/")[1], len(json.loads(raw)["events"])))
         return self.reply(*self.ask(raw))
 
     do_POST = do_PATCH = do_GET
@@ -53,6 +58,7 @@ def outage(hub, proxy, mode, wait, seconds, count, gap):
     proxy.asked = []
     proxy.mode = mode
     time.sleep(seconds)
+    proxy.passed = []
     proxy.mode, back = "", time.monotonic()
     ended = {}
 
@@ -88,7 +94,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="runner-silence-", dir="/tmp") as scratch:
         hub = Hub(lease=90)
         proxy = Proxy(hub, 0, 0, FAULTS)
-        proxy.RequestHandlerClass, proxy.mode, proxy.asked = Mute, "", []
+        proxy.RequestHandlerClass, proxy.mode, proxy.asked, proxy.passed = Mute, "", [], []
         lab = Lab(sys.argv[1], Path(scratch) / "lab", hub, url=proxy.url)
         serving = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
         serving.start()
@@ -113,6 +119,9 @@ def main():
             check(statistics.pstdev(gaps) > .035, f"the tries are spread by {statistics.pstdev(gaps):.3f} s")
             late = [at - back for at in ended.values()]
             check(max(late) < 5, f"turns ended {shown(late)} after the refusals")
+            uploads = Counter(name for name, _ in proxy.passed)
+            check(uploads == Counter(ended.keys()),
+                  f"every turn that ended meanwhile came in one upload: {sorted(rows for _, rows in proxy.passed)} events")
 
             lab.check_prompts()
             lab.stop()

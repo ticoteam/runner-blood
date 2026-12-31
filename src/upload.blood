@@ -15,6 +15,13 @@ priv fn abandon(mut f: Flight) needs { Local } {
     if f.handle is .Some(h) { Local.drop_transfer(h); f.handle = .None }
 }
 
+// The next try also takes what was written since. Otherwise a turn needs one
+// more upload once a hub that was away is back. The hub skips rows it has.
+priv fn upload_failed(mut t: Turn, at: u64) needs { Local } {
+    t.queue.failed(at + retry_spread(at))
+    t.batch_end = 0
+}
+
 // Start the next ready prefix in the pass that settled the last one. It would
 // otherwise wait for another trip through every active turn.
 priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut buf: std.bytes.Bytes) -> bool
@@ -44,7 +51,7 @@ priv fn upload_step(db: runner.storage.Db, port: u64, mut t: Turn, mut load: run
         if batch.rows.is_empty() { fail runner.storage.Error.Invalid }
         let id = t.id.clone()
         let handle = Local.submit(port, "attempts/$id/events", batch.body, batch.key)
-        if handle is .None { t.queue.failed(at + retry_spread(at)); return false }
+        if handle is .None { upload_failed(mut t, at); return false }
         t.flight.handle = handle
         t.flight.started = at
         t.flight.first = batch.rows[0].seq
@@ -72,7 +79,7 @@ priv fn upload_step(db: runner.storage.Db, port: u64, mut t: Turn, mut load: run
     }
     let ack = number(answer.body, "ack_seq", 0)
     if !success(answer) || ack < t.flight.first.to_u64() || ack > t.flight.last.to_u64() {
-        t.queue.failed(at + retry_spread(at))
+        upload_failed(mut t, at)
         return true
     }
     load.observe(at - t.flight.started)
