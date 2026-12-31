@@ -1,4 +1,4 @@
-"""A runner whose disk is small, nearly full, full and taken by others, on a loop-mounted filesystem.
+"""A runner whose disk is small, nearly full, full and taken by others, or needed by an install, on a loop-mounted filesystem.
 
     python3 tests/real_os_disk.py RUNNER [TICO_SOURCE]"""
 from contextlib import contextmanager
