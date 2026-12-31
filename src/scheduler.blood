@@ -758,6 +758,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if !shut && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, mut active)
             key_used(mut accounts.real.key, negotiation.clock.snapshot, string(config, "runner_id"), at / 1000)
+            if harness_keys(harnesses, mut accounts.real, mut checkup, at / 1000) { beat_at = 0 }
             if account_tick(mut accounts, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if live && own_logins_tick(mut checkup, mut accounts.real, mut harnesses, mut windows, string(config, "default_profile")) { beat_at = 0 }
             while !accounts.invalidated.is_empty() {
@@ -773,6 +774,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if browser_tick(mut browsers, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
+            if harness_round(mut harnesses, mut checkup, pool, jobs, accounts, active, at / 1000) {
+                beat_at = 0
+                offer_antigravity(mut negotiation, runner.commands.harness_found(harnesses.tools, "antigravity") == .Some(true))
+            }
         } else if live && !active.is_empty() && !immediate && (stop_at == 0 || at < stop_at) {
             // The last turns may run on for minutes. Their plans still expire
             // and they still use the browser. Nothing new begins for others.
@@ -1195,8 +1200,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-            for probe in checkup.runs { watch_run(probe.run); watch_run(probe.talk.run) }
+            for probe in checkup.runs {
+                watch_run(probe.run)
+                watch_run(probe.talk.run)
+            }
+            watch_run(checkup.offers.run)
             watch_run(checkup.limits.talk.run)
+            watch_run(harnesses.work.run)
             if harnesses.company.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             for t in recovering {
                 if t.confirmation.handle is .Some(transfer) { Local.watch_transfer(transfer) }

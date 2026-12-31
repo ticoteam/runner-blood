@@ -40,6 +40,13 @@ These are on `turn-setup`, each with a test that fails without it.
 
 Four things differ from the Rust runner on purpose. A bot is told when its earlier work could not be put back, where the Rust runner only wrote it to its log. The list of all tokens, `TICO_GITHUB_TOKENS`, is not in a turn's environment, because `git` and `gh` ask for theirs. A `GH_TOKEN` that the company granted stays when the hub has no other to give. A copied login is also taken off the clipboard when the runner stops.
 
+These two are on `ai-commands`.
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`; `real_hub.py`, cases `an_ai_turned_off_…`; unit tests in `harness_update.blood` and `harness_work.blood` |
+| Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | `real_tools.py`, unit tests in `claude_offers.blood` |
+
 ## Needed, and built on `logins`
 
 | What was missing | What a user would notice | How common | Test |
@@ -65,9 +72,7 @@ Four things differ from the Rust runner on purpose. A bot is told when its earli
 
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
-| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | L | `harness_tools.rs:1367-2595`; `harness_live.blood:79` works on fixtures only |
 | Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
-| Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
 | `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | M | `readiness.rs:1477`, `readiness_extra.rs:655`; `heartbeat_fields.blood:26` |
 | Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |

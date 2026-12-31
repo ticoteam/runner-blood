@@ -214,7 +214,8 @@ priv fn key_step_on(mut k: ComputerKey, projects: str, now: u64) needs { Local, 
 
 // `signing` is a sign-in or sign-out a person started. It goes first, and the
 // hub is asked again after it. True when the login here changed.
-priv fn key_tick(mut k: ComputerKey, base: RealTurn, signing: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+// With `off` no key signs in, and a login by a key that Tico took back ends.
+priv fn key_tick(mut k: ComputerKey, base: RealTurn, signing: bool, off: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !k.phase.is_empty() {
         let changing = k.phase == "login" || k.phase == "check"
@@ -230,7 +231,9 @@ priv fn key_tick(mut k: ComputerKey, base: RealTurn, signing: bool, port: u64, n
     let .Some(answer) = hub_ask(mut k.call, false, port, "runner-model-credentials?runtime=codex", "", "", mut scratch) else { return false }
     k.due = now + KEY_ASK
     // A key on this computer needs no word from the hub.
-    key_answered(mut k, base, if success(answer) { answer.body.clone() } else { .Null }, now)
+    let body = if success(answer) { answer.body.clone() } else { std.json.Value.Null }
+    if off { body = command_row(keys_withheld(body), "key_off", .Bool(true)) }
+    key_answered(mut k, base, body, now)
     false
 }
 
@@ -271,6 +274,8 @@ test "a key on the computer is not used after a sign-out or a clear" {
         for word in ["clear_key", "signed_out", "key_off", "switching"] {
             assert key_typed(k, root, json("{\"$word\":true}")).is_empty()
         }
+        let off = command_row(keys_withheld(json(r#"{"credentials":[{"env":"OPENAI_API_KEY","value":"all"}]}"#)), "key_off", .Bool(true))
+        assert key_given(off, key_typed(k, root, off)).is_empty()
         assert login_left(root, "codex") && key_typed(k, root, .Null).is_empty()
         assert signed_out_mark(root, "codex", false) && key_typed(k, root, .Null) == "sk-typed"
         assert key_cleared(root, "codex") && secrets_text(root, KEYS_HAND) == "A=1\n" && key_typed(k, root, .Null).is_empty()

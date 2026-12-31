@@ -46,9 +46,17 @@ priv struct Checkup {
     trust_due: u64 = 0
     trust_asked: bool = false
     trust_call: Flight = Flight {}
+    // Answers taken in so far, for whoever acts on a new one.
+    answers: u64 = 0
+    offers: ClaudeOffers = ClaudeOffers {}
+    // Whether the hub takes lists of models, and lists that mark old ones.
+    listed: bool = false
+    legacy: bool = false
     limits: OwnLimits = OwnLimits {}
     // Runtimes whose login ended or is another account since the last check.
     turned: Vec<str> = []
+    // Commands that the owner turned off here. No key signs them in.
+    keyless: Vec<str> = []
 }
 
 priv const CHECK_EVERY: u64 = 300000
@@ -78,10 +86,31 @@ priv fn checkup_stop(mut c: Checkup) needs { Local } {
         real_run_stop(mut c.runs[i].talk.run)
     }
     c.runs = []
+    offers_forget(mut c.offers)
     limits_stop(mut c.limits)
     facts_stop(mut c.facts)
     abandon(mut c.call)
     abandon(mut c.trust_call)
+}
+
+// A command was just installed, replaced or removed.
+priv fn checkup_again(mut c: Checkup, id: str, here: bool, now: u64) {
+    if !c.on { return }
+    c.due = now
+    let before = field(json(c.found.lookup(id) ?? ""), "installed")
+    if !here { c.found.insert(id.clone(), r#"{"installed":false}"#) }
+    else if before == .Bool(false) { c.found.insert(id.clone(), CHECK_UNKNOWN.clone()) }
+}
+
+// What one command answered, as the catalog reads it.
+// `claude` is Claude's answer with the key that signs its turns in. The list
+// is the login's own and says nothing about what a key may use.
+priv fn checkup_probe(c: Checkup, id: str, claude: std.json.Value) -> std.json.Value {
+    let probe = if id == "claude-code" { claude.clone() } else { json(c.found.lookup(id) ?? CHECK_UNKNOWN) }
+    if !c.listed { return probe }
+    if id == "claude-code" && c.offers.list.is_array() && !field(claude, "own_key").is_object() { probe = command_row(probe, "listed_models", c.offers.list) }
+    probe = command_row(probe, "readiness_listed_models", .Bool(true))
+    if c.legacy { command_row(probe, "readiness_listed_legacy", .Bool(true)) } else { probe }
 }
 
 // Start with the version. The sign-in question follows on the same program.
@@ -268,7 +297,10 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
     if !c.on { return false }
     if c.began == 0 { c.began = now }
     if signing { limits_stop(mut c.limits) } else { limits_step(mut c.limits, now) }
-    if c.signing && !signing { c.due = now }
+    if c.signing && !signing {
+        c.due = now
+        offers_forget(mut c.offers)
+    }
     c.signing = signing
     let changed = grants_tick(mut c, word, port, now, mut scratch)
     if trust_tick(mut c, port, now, mut scratch) { changed = true }
@@ -292,7 +324,9 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
         if !own_same(before, after) { changed = true }
         if own_turned(id, before, after) { c.turned.push(usage_runtime(id)) }
         c.found.insert(id, after)
+        c.answers += 1
     }
+    if offers_tick(mut c.offers, c.base, c.listed, json(c.found.lookup("claude-code") ?? ""), now) { changed = true }
     changed && checkup_settled(c, now)
 }
 
@@ -384,13 +418,15 @@ test "a chat learns which commands the installed program takes" {
 // into the report, as it does for a fixture that declares the same fields.
 priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     if !c.on { return assignments.clone() }
-    let claude = key_probe(json(c.found.lookup("claude-code") ?? CHECK_UNKNOWN), claude_key(c.base.projects))
+    let claude = json(c.found.lookup("claude-code") ?? CHECK_UNKNOWN)
+    if !c.keyless.contains("claude-code") { claude = key_probe(claude, claude_key(c.base.projects)) }
     let entries: Vec<std.json.Value> = []
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         let cfg = field(entry, "config")
         let id = runner.catalog.resolve(cfg)
-        let item = command_row(entry, "probe", if id == "claude-code" { claude.clone() } else { json(c.found.lookup(id) ?? CHECK_UNKNOWN) })
+        let item = command_row(entry, "probe", checkup_probe(c, id, claude))
+        for name in ["readiness_listed_models", "readiness_listed_legacy"] { item = command_row(item, name, field(field(item, "probe"), name)) }
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
             let folder = bot_folder(c.base.projects, bot, cfg)
@@ -409,7 +445,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         entries.push(item)
     }
     let probes = std.json.object()
-    for id in runner.catalog.harnesses() { probes.push(id, if id == "claude-code" { claude.clone() } else { json(c.found.lookup(id) ?? CHECK_UNKNOWN) }) }
+    for id in runner.catalog.harnesses() { probes.push(id, checkup_probe(c, id, claude)) }
     let out = std.json.object()
     out.push("assignments", json(std.json.encode(entries)))
     out.push("probes", probes.finish())

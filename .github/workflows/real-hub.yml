@@ -51,9 +51,15 @@ jobs:
           key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
       - if: steps.relay.outputs.cache-hit != 'true'
         run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
-      - name: Rust runner
+      - name: AI commands, Rust runner
         if: matrix.runner == 'rust'
+        run: python3 tests/real_tools.py "$RUST_RUNNER"
+      - name: AI commands, Blood runner
+        if: matrix.runner == 'blood'
+        run: python3 tests/real_tools.py "$BLOOD_RUNNER"
+      - name: Rust runner
+        if: "!cancelled() && matrix.runner == 'rust'"
         run: python3 tests/real_hub.py "$RUST_RUNNER" --reference --other "$BLOOD_RUNNER"
       - name: Blood runner
-        if: matrix.runner == 'blood'
+        if: "!cancelled() && matrix.runner == 'blood'"
         run: python3 tests/real_hub.py "$BLOOD_RUNNER" --other "$RUST_RUNNER"

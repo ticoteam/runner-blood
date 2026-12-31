@@ -198,7 +198,7 @@ if sys.platform == "darwin":
 # An older hub answers these with 404. Without push the runner asks on a timer,
 # and without the wanted release it leaves out a result's optional fields. Other
 # drivers serve them. Any other route this hub does not know is a fault.
-UNSERVED = re.compile(r"runners/(me/events|desired)\?kind=(mac|linux)")
+UNSERVED = re.compile(r"runner-harness-actions|runners/(me/events|desired)\?kind=(mac|linux)")
 
 
 class API(BaseHTTPRequestHandler):

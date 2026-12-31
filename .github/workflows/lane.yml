@@ -38,3 +38,10 @@ jobs:
             echo "::endgroup::"
           done
           exit $failed
+      # Last, because it changes the source. A development build cannot show a version that was not stamped.
+      - name: A released build reports a crash under its own version
+        if: "!cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux'"
+        run: |
+          RELEASE_VERSION=9.8.7 bash ci/bootstrap.sh --stamp-only
+          blood build --release runner.main -o "$RUNNER_TEMP/released"
+          BUILT_VERSION=9.8.7 python3 tests/crash_report.py "$RUNNER_TEMP/released"

@@ -1,0 +1,110 @@
+namespace runner
+
+// Which models this computer's own Claude login is offered. Claude Code says
+// so in its first answer, before any model is asked, so a new model can be
+// chosen without a new release of this runner.
+priv const OFFERS_EVERY: u64 = 3600000
+priv const OFFERS_WAIT: u64 = 20000
+priv const OFFERS_PLACE: str = "claude-models"
+priv const OFFERS_ASK: str = "{\"type\":\"control_request\",\"request_id\":\"tico-models\",\"request\":{\"subtype\":\"initialize\"}}"
+
+priv struct ClaudeOffers {
+    // The version and way of signing in that were asked last.
+    asked: str = ""
+    due: u64 = 0
+    run: RealRun = RealRun {}
+    // Rows in the catalog's words. An answer without any changes nothing.
+    list: std.json.Value = .Null
+}
+
+priv fn offers_forget(mut o: ClaudeOffers) needs { Local } {
+    real_run_stop(mut o.run)
+    o = ClaudeOffers {}
+}
+
+// A company that manages Claude Code decides what runs there at every start.
+priv fn claude_managed(vars: Map<str, str>, mac: bool) -> bool needs { std.sys.Fs } {
+    let base = if mac { "/Library/Application Support/ClaudeCode" } else { "/etc/claude-code" }
+    for name in ["managed-settings.json", "managed-settings.d", "managed-mcp.json"] { if is_present("$base/$name") { return true } }
+    let own = empty_or(vars.lookup("CLAUDE_CONFIG_DIR") ?? "", "${vars.lookup("HOME") ?? ""}/.claude")
+    is_present("$own/remote-settings.json")
+}
+
+priv fn offered_models(text: str) -> std.json.Value {
+    for line in text.split("\n") {
+        let row = json(line)
+        let answer = field(row, "response")
+        if string(row, "type") != "control_response" || string(answer, "request_id") != "tico-models" { continue }
+        return runner.accounts.claude_model_rows(field(answer, "response"))
+    }
+    .Null
+}
+
+// Whether the list changed. `probe` is what the command answered last.
+priv fn offers_tick(mut o: ClaudeOffers, base: RealTurn, wanted: bool, probe: std.json.Value, now: u64) -> bool
+    needs { Local, std.sys.Fs } {
+    let place = "${base.root}/$OFFERS_PLACE"
+    if o.run.child.is_some() {
+        let state = real_run_step(mut o.run, now)
+        if state == "waiting" { return false }
+        let found: std.json.Value = .Null
+        if state == "done" && o.run.code == 0 { found = offered_models(real_run_text(o.run)) }
+        o.run = RealRun {}
+        let _ = try std.sys.Fs.remove_tree(place)
+        if !found.is_array() || found == o.list { return false }
+        o.list = found
+        return true
+    }
+    let reply = field(field(probe, "fixture_status"), "reply")
+    if field(reply, "loggedIn") == .Bool(false) || field(probe, "installed") == .Bool(false) {
+        let had = o.list.is_array()
+        offers_forget(mut o)
+        return had
+    }
+    if !wanted || !flag(reply, "loggedIn") { return false }
+    let key = "${string(probe, "version")}:${string(reply, "authMethod")}"
+    if key == o.asked && now < o.due { return false }
+    o.asked = key
+    // With a key in its place the login's list is not what turns can use.
+    if field(key_probe(probe, claude_key(base.projects)), "own_key").is_object() {
+        o.due = now + 60000
+        return false
+    }
+    let vars = real_inherited()
+    let program = account_program(base, "claude-code", mut vars)
+    o.due = now + OFFERS_EVERY
+    if program.is_empty() || !own_login(mut vars, base.registration, "claude-code") || claude_managed(vars, Local.darwin() == 1) { return false }
+    // An empty folder of its own, so no project adds its settings.
+    let _ = try std.sys.Fs.remove_tree(place)
+    if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return false }
+    let words: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--setting-sources", "project,local", "--no-session-persistence", "--strict-mcp-config", "--settings", "{\"disableAllHooks\":true}"]
+    let _ = real_run_open(mut o.run, program, words, place, vars, OFFERS_ASK, now + OFFERS_WAIT)
+    false
+}
+
+test "Claude's first answer names its models and nothing else counts" {
+    let said = "{\"type\":\"system\"}\n{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"tico-models\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-new-7\",\"displayName\":\"Default\"},{\"value\":\"new\",\"resolvedModel\":\"claude-new-7\",\"displayName\":\"New 7\",\"supportedEffortLevels\":[\"low\",\"high\"]}]}}}\n"
+    let models = offered_models(said)
+    assert models.len() == 1 && models.encode().contains("claude-new-7") && models.encode().contains("New 7")
+    assert offered_models(said.replace("tico-models", "other")).is_null() && offered_models("crash").is_null()
+}
+
+test "a listed model reaches the report only when the hub takes such lists" {
+    let c = Checkup { on: true, base: RealTurn { active: true, projects: "/absent-tico-folder" } }
+    provide { std.sys.Host, Local } {
+        c.found.insert("claude-code", check_probe("claude-code", "2.1.300", "done", true, "{\"loggedIn\":true}"))
+        c.found.insert("antigravity", check_probe("antigravity", "1.6.0", "done", true, "gemini-9.9-new\n"))
+        c.offers.list = json(r#"[{"slug":"claude-new-7","efforts":["low"]}]"#)
+        for bots in ["[]", r#"[{"bot":"one","config":{"runtime":"claude","harness":"claude-code"}}]"#] {
+            c.listed = false
+            assert !runner.catalog.readiness(checkup_assignments(c, .Null, json(bots))).encode().contains("listed_models")
+            c.listed = true
+            let runtimes = field(runner.catalog.readiness(checkup_assignments(c, .Null, json(bots))), "runtimes")
+            assert field(field(runtimes, "claude"), "listed_models").encode().contains("claude-new-7")
+            assert field(field(runtimes, "antigravity"), "listed_models").encode().contains("gemini-9.9-new")
+        }
+        let keyed = command_row(json(c.found.lookup("claude-code") ?? ""), "own_key", json(r#"{"name":"ANTHROPIC_API_KEY","source":"computer"}"#))
+        assert !checkup_probe(c, "claude-code", keyed).encode().contains("listed_models\":[")
+    }
+}

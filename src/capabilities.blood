@@ -62,6 +62,30 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     missing
 }
 
+// Antigravity's turns are offered as soon as its command is here, and no
+// longer once it is gone.
+priv fn offer_antigravity(mut n: Negotiation, here: bool) {
+    let name = "antigravity_acp_v1"
+    if here != n.unavailable.contains(name) { return }
+    let missing: Vec<str> = []
+    for other in n.unavailable {
+        if other != name { missing.push(other.clone()) }
+    }
+    if !here { missing.push(name.clone()) }
+    n.unavailable = missing
+}
+
+test "Antigravity is offered from its install to its removal" {
+    let n = Negotiation { unavailable: ["antigravity_acp_v1", "other"] }
+    offer_antigravity(mut n, false)
+    assert n.unavailable.len() == 2
+    offer_antigravity(mut n, true)
+    offer_antigravity(mut n, true)
+    assert n.unavailable.len() == 1 && n.unavailable[0] == "other"
+    offer_antigravity(mut n, false)
+    assert n.unavailable.len() == 2 && n.unavailable[1] == "antigravity_acp_v1"
+}
+
 // The Connect protocol and managed turns must both be enabled locally.
 // A hub offer cannot opt itself in by supplying a check flag.
 priv fn acp_offered(fixture: std.json.Value) -> bool {

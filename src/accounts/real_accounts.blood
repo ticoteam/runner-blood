@@ -19,6 +19,10 @@ priv struct RealAccounts {
     changed: Vec<str> = []
     // Finished sign-ins and sign-outs that were already looked at.
     noted: Vec<str> = []
+    // Harnesses that no key signs in, because the owner turned them off, and
+    // whether that is still to be heard. See harness_keys.
+    keyless: Vec<str> = []
+    unsure: bool = false
 }
 
 priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sys.Fs } {
@@ -50,9 +54,9 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     let signing = !host.signins.sessions.is_empty()
     // Before the sign-ins move on, so a read never outlives its login.
     refresh_tick(mut host.refresh, host.base, signing || key_changing(host.key), word, port, now, mut scratch)
-    let keyed = claude_key_tick(mut host.claude, host.base.projects, signing, port, now, mut scratch)
+    let keyed = !host.unsure && claude_key_tick(mut host.claude, host.base.projects, signing, host.keyless.contains("claude-code"), port, now, mut scratch)
     if keyed { host.changed.push("claude") }
-    if key_tick(mut host.key, host.base, signing, port, now, mut scratch) {
+    if !host.unsure && key_tick(mut host.key, host.base, signing, host.keyless.contains("codex"), port, now, mut scratch) {
         host.changed.push("codex")
         return true
     }
@@ -121,10 +125,10 @@ priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {
     imports_stop(mut host.imports)
 }
 
-// The operator's own command comes first, then Tico's managed copy. Empty
+// The program a turn would run. Empty
 // when there is neither. The settings gain the search path that found it.
 priv fn account_program(base: RealTurn, harness: str, mut vars: Map<str, str>) -> str needs { std.sys.Fs } {
-    let order = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(base))
+    let order = command_order(vars.lookup("PATH") ?? "", managed_bin(base), base.owned)
     let extra = runner.catalog.manifest_environment(harness)
     for name in extra.keys_view() { vars.insert(name.clone(), extra.lookup(name) ?? "") }
     vars.insert("PATH", std.text.join(order, ":"))

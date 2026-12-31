@@ -3,7 +3,6 @@
 // this source, and nothing else: no message, no path outside src/ and no value.
 namespace runner
 
-priv const RELEASE: str = "0.5.4"
 priv const CRASHED: str = "crash.txt"
 priv const TOLD: str = "crash-told.txt"
 
@@ -42,7 +41,7 @@ priv fn crash_place(said: str) -> (str, u64) {
 priv fn crash_open(config: std.json.Value) -> Crash needs { Local, std.sys.Fs, std.sys.Clock } {
     let c = Crash { planned: number(field(field(config, "synthetic"), "health"), "crash_at_ms", 0) }
     let text = std.sys.Fs.read_text(CRASHED) catch { _ => "" }
-    let _ = Local.crash_guard(RELEASE)
+    let _ = Local.crash_guard(program_version())
     if text.is_empty() { return c }
     // One that fails at every start says so once an hour.
     let now = std.time.wall_ns().to_f64() / 1000000000.0

@@ -187,9 +187,16 @@ priv fn claude_taken(projects: str, body: std.json.Value) -> bool needs { Local,
     changed
 }
 
+// The hub's answer for a command that is turned off: its keys stay unused.
+priv fn keys_withheld(body: std.json.Value) -> std.json.Value {
+    if rows(field(body, "credentials")).is_empty() || flag(body, "clear_key") { return body.clone() }
+    command_row(without_field(body, "credentials"), "key_off", .Bool(true))
+}
+
 // True when the key that signs Claude in may have changed. `signing` is a
 // sign-in or sign-out a person started, which goes first.
-priv fn claude_key_tick(mut k: ClaudeKey, projects: str, signing: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+// With `off` none is taken, and one that Tico took back still leaves.
+priv fn claude_key_tick(mut k: ClaudeKey, projects: str, signing: bool, off: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if signing {
         abandon(mut k.call)
@@ -205,7 +212,7 @@ priv fn claude_key_tick(mut k: ClaudeKey, projects: str, signing: bool, port: u6
         if found is .Some(key) { if key.source == "terminal" { return false } }
     }
     let .Some(answer) = hub_ask(mut k.call, false, port, "runner-model-credentials?runtime=claude", "", "", mut scratch) else { return false }
-    let changed = success(answer) && claude_taken(projects, answer.body)
+    let changed = success(answer) && claude_taken(projects, if off { keys_withheld(answer.body) } else { answer.body.clone() })
     k.due = now + (if claude_key(projects).is_some() { KEY_KEPT } else { KEY_ASK })
     changed
 }
@@ -287,6 +294,7 @@ test "keys from Tico are kept, replaced and cleared in the files both runners re
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()
         let own = json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":"made-key","source":"computer"}]}"#)
+        assert !claude_taken(root, keys_withheld(own)) && claude_key(root).is_none()
         assert claude_taken(root, own) && !claude_taken(root, own)
         let .Some(first) = claude_key(root) else { return }
         assert first.source == "computer" && first.value == "made-key"

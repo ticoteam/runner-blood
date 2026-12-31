@@ -1,13 +1,16 @@
 namespace runner
 
-// Relays owner requests and choices for managed harnesses. Only a config with
-// a synthetic.harnesses object enables it. Each kind of request has its own
-// transfer slot, so a slow hub answer never holds back turns, heartbeats or
-// a fake download. Nothing here installs or runs an executable.
+// Relays owner requests and choices for managed harnesses. A real computer
+// that takes work has it, and a fixture with a synthetic.harnesses object.
+// Each kind of request has its own transfer slot, so a slow hub answer never
+// holds back turns, heartbeats or a download. Nothing here installs or runs an
+// executable: harness_work does.
 priv const HARNESS_POLL_MS: u64 = 5000
 priv const HARNESS_BACKUP_MS: u64 = 300000
 priv const HARNESS_CONFIG_MS: u64 = 60000
 priv const HARNESS_STEP_MS: u64 = 20
+// Real installs take seconds at least, and most steps find nothing to do.
+priv const HARNESS_REAL_STEP_MS: u64 = 250
 
 // A finished request is said again until the hub takes it. Its first answer
 // is progress only and is given up after a few transport failures.
@@ -32,6 +35,7 @@ priv struct HarnessHost {
     enabled: bool
     gateway: bool
     tools: runner.commands.HarnessTools
+    work: HarnessWork = HarnessWork {}
     closed: bool = false
     started: u64 = 0
     next_step: u64 = 0
@@ -74,12 +78,25 @@ priv struct HarnessHost {
     config_read: Flight = Flight {}
     roster_read: Flight = Flight {}
     post: Flight = Flight {}
-    // A real computer's part, which needs none of the above.
+    // Where a real computer's turns go when a login is out of quota.
     company: CompanyFallback = CompanyFallback {}
 }
 
-priv fn harness_host(config: std.json.Value) -> HarnessHost needs { std.sys.Fs } {
+priv fn harness_host(config: std.json.Value) -> HarnessHost needs { Local, std.sys.Fs } {
     let fixture = field(config, "synthetic")
+    let work = open_harness_work(config)
+    if work.on {
+        let host = HarnessHost {
+            enabled: true,
+            profiles: field(config, "profiles"),
+            gateway: work.gateway,
+            tools: runner.commands.harness_tools_here(work.base.owned),
+            work,
+        }
+        // What is installed has to be known before anything is due.
+        let _ = harness_look(mut host, Map.new())
+        return host
+    }
     HarnessHost {
         enabled: field(fixture, "harnesses").is_object(),
         profiles: field(config, "profiles"),
@@ -115,6 +132,8 @@ priv fn harness_shutdown(mut host: HarnessHost) needs { Local } {
     abandon(mut host.company.call)
     if !host.enabled || host.closed { return }
     host.closed = true
+    // What it was installing is not in use yet. The next start clears it away.
+    real_run_stop(mut host.work.run)
     abandon(mut host.actions_read)
     abandon(mut host.config_read)
     abandon(mut host.roster_read)
@@ -346,7 +365,7 @@ priv fn harness_signed_out(mut holds: Vec<HarnessHold>, profiles: std.json.Value
 }
 
 priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes)
-    needs { Local, std.sys.Clock } {
+    needs { Local, std.sys.Fs, std.sys.Clock } {
     if host.config_wake && host.config_read.handle.is_none() {
         host.config_wake = false
         host.next_config = now
@@ -362,7 +381,8 @@ priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, 
                 host.stale = true
                 if field(r.body, "fallback_models").is_array() { host.offers = true }
                 if field(r.body, "login_holds").is_array() { host.server_holds = true }
-                harness_hold(mut host.holds, r.body, std.time.wall_ns().to_u64())
+                if host.company.on { company_heard(mut host.company, mut host.holds, r.body) }
+                else { harness_hold(mut host.holds, r.body, std.time.wall_ns().to_u64()) }
             }
             // A refused first read still leaves the bots' own harnesses to
             // install. A hub that is down decides nothing until the next read.
@@ -445,8 +465,10 @@ priv fn harness_post(mut host: HarnessHost, port: u64, now: u64, mut scratch: st
 priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: std.json.Value, fetched: u64,
                      live: bool, pushed: bool, active: Vec<Turn>, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    company_tick(mut host.company, mut host.holds, port, now, pushed, mut scratch)
-    if !host.enabled || host.closed { return false }
+    if !host.enabled || host.closed {
+        company_tick(mut host.company, mut host.holds, port, now, pushed, mut scratch)
+        return false
+    }
     if host.started == 0 {
         host.started = now
         host.epoch = (std.time.wall_ns() / 1000000).to_u64()
@@ -461,11 +483,12 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
     if host.config_tried && live && !host.branch { host.settled_config = true }
     harness_recompute(mut host)
     harness_poll(mut host, port, now, live, mut scratch)
+    host.company.off = runner.commands.harness_offs(host.tools)
     let changed = false
     // The first step follows the first answers, or their failure. An install of
     // a default must not start before the owner's "off" could arrive.
     if host.asked && host.config_tried && now >= host.next_step {
-        host.next_step = now + HARNESS_STEP_MS
+        host.next_step = now + (if host.work.on { HARNESS_REAL_STEP_MS } else { HARNESS_STEP_MS })
         // Asked here, after the reads: a turn may have started during them.
         let held = harness_held(active)
         let quiet: Map<str,u64> = []

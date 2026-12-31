@@ -19,6 +19,8 @@ priv struct CompanyFallback {
     registration: str = ""
     // The name the hub knows this computer's own login by. Often none.
     own: str = ""
+    // Harnesses that the owner turned off on this computer.
+    off: Vec<str> = []
 }
 
 priv const COMPANY_ASK: u64 = 60000
@@ -44,9 +46,14 @@ priv fn company_tick(mut c: CompanyFallback, mut holds: Vec<HarnessHold>, port: 
     }
     let .Some(answer) = hub_ask(mut c.call, false, port, "config", "", "", mut scratch) else { return }
     if !success(answer) || !answer.body.is_object() { c.asks.failed = true; return }
+    company_heard(mut c, mut holds, answer.body)
+}
+
+// One good answer, whoever asked for it.
+priv fn company_heard(mut c: CompanyFallback, mut holds: Vec<HarnessHold>, body: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let known = json(std.sys.Fs.read_text(c.registration) ?? "")
     if known.is_object() { c.own = string(known, "default_profile") }
-    company_answered(mut c, mut holds, answer.body, std.time.wall_ns().to_u64())
+    company_answered(mut c, mut holds, body, std.time.wall_ns().to_u64())
 }
 
 // The computer's own login goes by no name here and by the registration's
@@ -85,11 +92,14 @@ priv fn company_row(c: CompanyFallback, holds: Vec<HarnessHold>, t: Turn, row: s
     if string(row, "model").trim().starts_with("tico-") { return row.clone() }
     let id = runner.catalog.resolve(row)
     let runtime = usage_runtime(id)
+    // Off holds for a plan and for a bot's own key as well.
+    if c.off.contains(id) { return command_row(row, "ready", .Bool(false)) }
     if id == "pi" {
         let installed = flag(field(c.runtimes, "pi"), "installed")
         return command_row(command_row(row, "bot_key", .Bool(company_key(c, t))), "ready", .Bool(installed))
     }
-    if company_plan(t, runtime) { return command_row(row, "subscribed", .Bool(true)) }
+    // `ready` may be left from a time when this harness was off.
+    if company_plan(t, runtime) { return command_row(command_row(row, "ready", .Bool(true)), "subscribed", .Bool(true)) }
     command_row(row, "ready", .Bool(company_ready(c.runtimes, runtime) && !company_spent(holds, c.own, runtime, wall)))
 }
 
@@ -188,4 +198,28 @@ test "Pi takes a company turn only with the bot's own key" {
     c.grants = json(r#"{"demo":["OPENROUTER_API_KEY"],"other":[]}"#)
     company_select(c, [], mut t, 2000000000)
     assert company_choice(t) == "pi"
+}
+
+test "a provider that the owner turned off takes no company turn, whatever could pay for it" {
+    let rows: Vec<std.json.Value> = [json(r#"{"runtime":"claude","model":"b"}"#), json(r#"{"runtime":"pi","model":"kimi"}"#), json(r#"{"runtime":"antigravity","model":"g"}"#)]
+    let c = CompanyFallback { on: true, heard: true, rows, grants: json(r#"{"demo":["OPENROUTER_API_KEY"]}"#),
+        runtimes: json(r#"{"claude":{"installed":true,"authenticated":"ready"},"pi":{"installed":true},"antigravity":{"installed":true,"authenticated":"ready"}}"#) }
+    for plan in [false, true] {
+        for (off, next) in [("", "claude"), ("claude-code", "pi"), ("claude-code pi", "antigravity"), ("claude-code pi antigravity", "")] {
+            let t = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+            if plan { t.real.offers = [json(r#"{"runtime":"claude","id":"p","activate":true}"#)] }
+            c.off = off.split(" ")
+            company_select(c, [], mut t, 1000000000)
+            assert company_choice(t) == next
+        }
+    }
+    // Turned on again while the turn is on another provider.
+    let t = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    t.real.offers = [json(r#"{"runtime":"claude","id":"p","activate":true}"#)]
+    c.off = ["claude-code"]
+    company_select(c, [], mut t, 1000000000)
+    t.tried = ["codex"]
+    c.off = []
+    company_select(c, [], mut t, 2000000000)
+    assert company_choice(t) == "claude"
 }

@@ -6,7 +6,7 @@ import signal
 import subprocess
 import time
 
-from integration import RUNNER, fixture
+from integration import RUNNER, VERSION, fixture
 
 CANARY = "private-canary"
 
@@ -58,7 +58,7 @@ def by_signal():
         configure(hub, 400)
         code, _ = finished(start(hub))
         assert code == 0, code
-        assert posts == [dict(version="0.5.4", panics=[dict(file="", line=0)])], posts
+        assert posts == [dict(version=VERSION, panics=[dict(file="", line=0)])], posts
 
 
 def by_trap():
@@ -73,7 +73,7 @@ def by_trap():
         assert finished(start(hub))[0] == 0 and finished(start(hub))[0] == 0
         assert len(posts) == 2 and posts[0] == posts[1], posts
         report = posts[0]
-        assert set(report) == {"version", "panics"} and report["version"] == "0.5.4" and len(report["panics"]) == 1
+        assert set(report) == {"version", "panics"} and report["version"] == VERSION and len(report["panics"]) == 1
         place = report["panics"][0]
         source = Path(__file__).resolve().parent.parent / place["file"]
         assert set(place) == {"file", "line"} and re.fullmatch(r"src/[a-z_/]+\.blood", place["file"]), place

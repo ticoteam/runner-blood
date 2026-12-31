@@ -2112,10 +2112,13 @@ def claude_allowed(company):
         hub.call("PUT", "providers", dict(choice, expected_revision=hub.call("GET", "providers")["revision"]))
 
 
+def readiness_of(hub, computer):
+    return json.loads(hub.rows("SELECT readiness FROM runners_with_state WHERE id=?", computer.id)[0]["readiness"] or "{}")
+
+
 def told_of(hub, computer, runtime):
     """What the computer last said about its own login for this provider."""
-    found = json.loads(hub.rows("SELECT readiness FROM runners_with_state WHERE id=?", computer.id)[0]["readiness"] or "{}")
-    return (found.get("runtimes") or {}).get(runtime) or {}
+    return (readiness_of(hub, computer).get("runtimes") or {}).get(runtime) or {}
 
 
 def until_ready(hub, computer, runtime, word="ready"):
@@ -2203,6 +2206,75 @@ def computer_key_signs_claude_in(company):
     log = computer.log.read_text(errors="replace")
     kept = json.dumps(hub.rows("SELECT readiness FROM runner_states")) + json.dumps(hub.rows("SELECT payload FROM attempt_events"))
     assert not any(key in log or key in kept for key in (first, typed))
+
+
+def turn_ai(hub, computer, harness, on):
+    """The owner's switch for one AI command on this computer."""
+    eventually(lambda: harness in (readiness_of(hub, computer).get("harnesses") or {}), 60, "the computer names no AI commands")
+    hub.call("POST", f"computers/{computer.id}/harness-choices", dict(harness=harness, enabled=on))
+    eventually(lambda: readiness_of(hub, computer)["harnesses"][harness].get("wanted") is on, 120,
+               lambda: f"{harness} is not turned {'on' if on else 'off'}: {readiness_of(hub, computer)['harnesses'][harness]}")
+
+
+@case
+def an_ai_turned_off_takes_no_company_turn(company):
+    """The owner turned Claude off on this computer. A person's own copy of it still answers and is signed in, and yet no
+    turn goes there when Codex runs out."""
+    hub, computer = company.hub, company.computer("switched-off").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    computer.release("claude")
+    with claude_allowed(company):
+        bot = computer.bot("switched-off")
+        computer.start()
+        until_ready(hub, computer, "claude")
+        # On first, so that the report shows when the runner heard of "off".
+        turn_ai(hub, computer, "claude-code", True)
+        turn_ai(hub, computer, "claude-code", False)
+        until_ready(hub, computer, "claude")
+        run = ended(hub, bot.do("stays", limit=1200), 150)
+        assert run["state"] == "failed" and result(run)["limited"] is True and not result(run).get("fallback"), run
+        assert not computer.journal("claude"), "a turn went to a provider that is turned off"
+        computer.stop()
+
+
+@case
+def an_ai_turned_off_is_not_signed_in_with_a_key(company):
+    """Tico keeps a key for a provider that its owner turned off on this computer. It is used once that is on again."""
+    if company.reference:
+        print("  the Rust runner signs in whatever command it finds")
+        return
+    hub, key = company.hub, dict(claude="sk-ant-api03-acme-unused-0123456789", codex="sk-acme-unused-0123456789")
+    computer = company.computer("unused").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    for name in ("claude-out", "own-login"):
+        (computer.root / name).touch()
+    del computer.env["OPENAI_API_KEY"]
+    (computer.home / ".codex").mkdir()
+    kept = computer.projects / "secrets/_computer_model.env"
+    with claude_allowed(company):
+        computer.start()
+        for harness in ("claude-code", "codex"):
+            turn_ai(hub, computer, harness, True)
+            turn_ai(hub, computer, harness, False)
+        computer.stop()
+        for runtime in key:
+            give_key(hub, computer, key[runtime], runtime)
+        # The runner starts without knowing what is off, and the hub has the keys ready.
+        computer.start()
+        eventually(lambda: len(hub.rows("SELECT DISTINCT c.id FROM credential_uses u JOIN credentials c ON c.id=u.credential_id "
+                                        "WHERE c.source=?", "computer:" + computer.id)) == 2, 60, "the runner never asked for its keys")
+        for runtime in key:
+            until_ready(hub, computer, runtime, "missing")
+        assert not kept.exists() and not computer.journal("login")
+        began = time.time()
+        for harness in ("claude-code", "codex"):
+            turn_ai(hub, computer, harness, True)
+        for runtime in key:
+            until_ready(hub, computer, runtime)
+        assert key["claude"] in kept.read_text() and kept.stat().st_mtime >= began - 1
+        logins = computer.journal("login")
+        assert [row["key"] for row in logins] == [key["codex"]] and logins[0]["at"] >= began, logins
+        computer.stop()
 
 
 @case
