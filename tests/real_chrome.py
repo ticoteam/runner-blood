@@ -5,6 +5,7 @@ Usage: real_chrome.py RUNNER FIXTURE [CASE...]. FIXTURE is what `real_fixture.py
 prepare` wrote; this machine already trusts its authority and knows its names.
 Every case runs even when an earlier one failed, so one run tells everything."""
 import base64
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -252,6 +253,29 @@ def downloads(b):
     b.launch()
     b.refuse("no_download", "download")
     assert not list((b.browsers / "one/downloads").glob("*")), "files of an earlier session are left"
+
+
+@case
+def uploads(b):
+    """A page gets the bytes the command carried, under a plain name, and nothing outlives the session."""
+    b.launch()
+    b.open("/upload")
+    data = bytes(range(256)) * 9000
+    encoded = base64.b64encode(data).decode()
+    for at in range(0, len(encoded), 1000000):
+        b.do("hold", first=at == 0, data=encoded[at:at + 1000000])
+        assert b.took < 4, ("a piece of a file waited for its rest", b.took)
+    b.refuse("no_field", "upload", element=b.ref("Plain"), name="plain.bin")
+    b.refuse("upload_failed", "upload", element=b.ref("Your file"), name="../plain.bin")
+    # The refused one gave its bytes up.
+    for at in range(0, len(encoded), 1000000):
+        b.do("hold", first=at == 0, data=encoded[at:at + 1000000])
+    b.do("upload", element=b.ref("Your file"), name="r\u00e9port 1.bin")
+    wanted = f"got r\u00e9port 1.bin {len(data)} {hashlib.sha256(data).hexdigest()}"
+    assert eventually(lambda: wanted in b.do("read")["text"], 10), b.do("read")["text"]
+    assert len(list((b.browsers / "one/uploads").rglob("*.bin"))) == 1
+    b.do("close")
+    assert not (b.browsers / "one/uploads").exists(), "an uploaded file outlived its session"
 
 
 @case

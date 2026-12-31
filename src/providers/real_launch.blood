@@ -26,6 +26,10 @@ priv struct RealTurn {
     // The hub could not be read. Another try can still succeed.
     unread: bool = false
     granted: std.json.Value = .Null
+    // The tools in the bot.yaml of the turn's folder. See declared_servers.
+    declared: std.json.Value = .Null
+    declared_by: u64 = 0
+    unread_file: bool = false
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
     program: str = ""
@@ -244,6 +248,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "compose" {
+        if !declared_known(mut pool.words, mut t, now) { return false }
         if claude_key_waits(pool.claude_login, t.real) { return false }
         t.real.stage = "ready"
         real_compose(mut pool, mut t)
@@ -679,15 +684,25 @@ priv fn real_authorized(mut t: Turn, harness: str) -> bool {
 }
 
 // The parts of a provider session that name real places on this computer.
-priv fn real_session(mut t: Turn) needs { Local } {
+priv fn real_session(mut t: Turn) needs { Local, std.sys.Fs } {
     if !t.real.active { return }
     t.provider.input_names = session_uuid(random_name())[0..24].clone()
     t.provider.home = empty_or(t.real.home, ".")
     t.provider.cwd = t.real.folder.clone()
     t.provider.codex_login = if t.provider.harness == "codex" { t.real.login.clone() } else { "" }
+    t.provider.own_settings = t.provider.harness == "codex" && own_codex_servers(t.real)
     if !t.provider.skills.is_empty() && !t.provider.skills.starts_with("/") {
         t.provider.skills = "${t.real.root}/${t.provider.skills}"
     }
+}
+
+// Whether the settings Codex will read name any tool server. What they are is
+// asked of Codex itself.
+priv fn own_codex_servers(real: RealTurn) -> bool needs { std.sys.Fs } {
+    let person = real.vars.lookup("HOME") ?? ""
+    let home = empty_or(real.vars.lookup("CODEX_HOME") ?? "", "$person/.codex")
+    let text = std.sys.Fs.read_text("$home/config.toml") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    text.contains("mcp_servers")
 }
 
 priv fn real_memory(t: Turn) -> str {
@@ -835,7 +850,7 @@ test "real sessions use a stable UUID and synthetic ones keep their local name" 
 }
 
 test "no two real Claude processes share a message ID" {
-    provide { Local } {
+    provide { std.sys.Host, Local } {
         let seen: Vec<str> = []
         for i in 0..2 {
             let t = real_sample("claude-code")

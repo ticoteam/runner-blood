@@ -25,6 +25,7 @@ priv struct RepositoryFacts {
     runs: Vec<RepositoryAsk> = []
     // A report waits this long for the answers and then goes with the old ones.
     until: u64 = 0
+    words: BotWords = BotWords {}
 }
 
 priv const FACTS_AT_ONCE: u64 = 8
@@ -56,6 +57,7 @@ priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.
             let _ = f.known.remove(folder)
             continue
         }
+        words_look(mut f.words, folder, now)
         let last = f.known.lookup(folder) ?? RepositoryFact {}
         if last.told && last.mark == mark && mark != FACTS_ALWAYS && now < last.asked + FACTS_AGAIN { continue }
         let asked = false
@@ -63,21 +65,24 @@ priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.
         for ask in f.runs { if ask.folder == folder && ask.mark == mark { asked = true } }
         if !asked { f.queue.push(RepositoryAsk { folder, mark }) }
     }
-    if !f.queue.is_empty() { f.until = now + FACTS_WAIT }
+    if !f.queue.is_empty() || !words_settled(f.words) { f.until = now + FACTS_WAIT }
 }
 
-priv fn facts_settled(f: RepositoryFacts, now: u64) -> bool { (f.queue.is_empty() && f.runs.is_empty()) || now >= f.until }
+priv fn facts_settled(f: RepositoryFacts, now: u64) -> bool {
+    (f.queue.is_empty() && f.runs.is_empty() && words_settled(f.words)) || now >= f.until
+}
 
 priv fn facts_stop(mut f: RepositoryFacts) needs { Local } {
     for i in 0..f.runs.len() { real_run_stop(mut f.runs[i].run) }
     f.runs = []
     f.queue = []
+    words_stop(mut f.words)
 }
 
-// True when a repository became published or stopped being so. The hub should
-// hear that before its next ordinary report.
-priv fn facts_step(mut f: RepositoryFacts, now: u64) -> bool needs { Local } {
-    let changed = false
+// True when a repository became published or stopped being so, or the files of
+// a bot say something new. The hub should hear that before its next report.
+priv fn facts_step(mut f: RepositoryFacts, now: u64) -> bool needs { Local, std.sys.Fs } {
+    let changed = words_step(mut f.words, now)
     let i: u64 = 0
     while i < f.runs.len() {
         let state = real_run_step(mut f.runs[i].run, now)

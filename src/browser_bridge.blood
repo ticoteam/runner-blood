@@ -31,6 +31,8 @@ priv struct BridgeWork {
     transfer: Flight = Flight {}
     tries: u64 = 0
     retry_at: u64 = 0
+    // What a copy puts on the clipboard.
+    value: str = ""
 }
 
 priv struct BridgeSeat {
@@ -61,6 +63,8 @@ priv struct BrowserBridge {
     queue: Vec<BridgeWork> = []
     seats: Vec<BridgeSeat> = []
     leaving: Vec<BridgeLeaver> = []
+    clipboard: Clipboard = Clipboard {}
+    secrets: Vec<BrowsedSecret> = []
 }
 
 // A registration that takes no work has no bot to browse for.
@@ -153,6 +157,9 @@ priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
             step = command_row(with_words(step, "element", element), "sites", field(row, "sites").clone())
             task.steps.push(step.encode())
         },
+        "upload" => { upload_steps(mut task, args, element) },
+        // It needs no browser.
+        "copy" => { task.value = string(row, "value"); return task },
         _ => { task.report = browser_error("unsupported", "This computer's browser cannot do that yet.") },
     }
     if !task.report.is_empty() { task.steps.clear(); return task }
@@ -321,12 +328,17 @@ priv fn bridge_hear(mut seat: BridgeSeat, mut scratch: std.bytes.Bytes) -> Bridg
 }
 
 // Move one command on. Its report is set once there is nothing left to do.
-priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
     let profile = b.queue[i].profile.clone()
     if now >= b.queue[i].deadline {
         // Whatever the browser is still doing would land in the next command.
         if b.queue[i].waiting { bridge_leave(mut b, profile, now) }
         b.queue[i].report = browser_error("browser_timeout", "This browser command expired.")
+        return
+    }
+    if b.queue[i].verb == "copy" {
+        let (id, value) = (b.queue[i].id.clone(), b.queue[i].value.clone())
+        b.queue[i].report = clipboard_copy(mut b.clipboard, id, value, now)
         return
     }
     let lost = browser_error("session_lost", "Open the website again.")
@@ -347,7 +359,7 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
     let .Some(at) = bridge_seat(b, profile) else { b.queue[i].report = lost; return }
     b.seats[at].used = now
     if b.queue[i].waiting {
-        let said = bridge_hear(mut b.seats[at], mut scratch)
+        let said = if b.queue[i].verb == "upload" { bridge_hear_soon(mut b.seats[at], mut scratch) } else { bridge_hear(mut b.seats[at], mut scratch) }
         if said.ended {
             bridge_leave(mut b, profile, now)
             b.queue[i].report = lost
@@ -408,12 +420,16 @@ priv fn bridge_probe(mut h: BrowserHost, now: u64) needs { Local } {
 
 priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
     bridge_collect(mut h.live, now)
+    clipboard_tick(mut h.live.clipboard, now)
     let idle: Vec<str> = []
     for seat in h.live.seats { if now >= seat.used + BRIDGE_IDLE { idle.push(seat.profile.clone()) } }
     for profile in idle { bridge_leave(mut h.live, profile, now) }
     if now >= h.poll_at && h.live.queue.len() < 64 {
         if browser_commands(mut h.poll, port, now) is .Some(answer) {
-            for row in browser_batch(mut h, answer, now) { h.live.queue.push(bridge_work(row, now)) }
+            for row in browser_batch(mut h, answer, now) {
+                learn_browsed(mut h.live, row, now)
+                h.live.queue.push(bridge_work(row, now))
+            }
         }
     }
     let seen: Set<str> = []
@@ -444,6 +460,7 @@ priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.by
 priv fn bridge_close(mut b: BrowserBridge, now: u64) needs { Local } {
     if !b.on { return }
     b.on = false
+    b.clipboard.closing = true
     real_run_stop(mut b.probe)
     for task in mut b.queue { abandon(mut task.transfer) }
     b.queue.clear()
@@ -453,10 +470,11 @@ priv fn bridge_close(mut b: BrowserBridge, now: u64) needs { Local } {
 }
 
 // The last thing before the runner exits: let every browser save its profile.
-priv fn bridge_farewell(mut h: BrowserHost) needs { Local, std.sys.Clock } {
-    while !h.live.leaving.is_empty() {
+priv fn bridge_farewell(mut h: BrowserHost) needs { Local, std.sys.Clock, std.sys.Fs } {
+    while !h.live.leaving.is_empty() || !h.live.clipboard.stage.is_empty() {
         bridge_collect(mut h.live, now_us() / 1000)
-        if !h.live.leaving.is_empty() { std.sys.Clock.sleep(std.time.millis(20)) }
+        clipboard_tick(mut h.live.clipboard, now_us() / 1000)
+        if !h.live.leaving.is_empty() || !h.live.clipboard.stage.is_empty() { std.sys.Clock.sleep(std.time.millis(20)) }
     }
 }
 

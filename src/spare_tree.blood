@@ -1,10 +1,10 @@
 // Room for one more task worktree. A bot keeps a fixed number of them, and a
-// new task takes the place of the one that was idle longest, as long as
-// everything in that one is saved. Its branch stays, so a task that comes back
-// starts where it was.
+// new task takes the place of the one that was idle longest. Its branch stays,
+// and so do the files that are in no commit: see session_keep. A task that
+// comes back starts where it was.
 //
-// Work that is in no commit, commits that are on no remote, and anything that
-// cannot be read keep a worktree here for good. A person has to look at those.
+// One that Git is in the middle of, or that cannot be read or saved whole,
+// stays for good. A person has to look at it.
 namespace runner
 
 priv const LSOF: str = "/usr/sbin/lsof"
@@ -50,21 +50,11 @@ priv fn used_below(folder: str, used: Vec<str>) -> bool {
     false
 }
 
-// Why this worktree must stay, or nothing when all of it is saved elsewhere.
+// Why this folder is not one that a task of this bot can get back.
 priv fn spare_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
     let shared = asked_git(path, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
     if (std.sys.Fs.resolve(shared) ?? "") != common { return "it belongs to another repository" }
     if asked_git(path, env, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${task_branch(task)}" { return "it is not on its task's branch" }
-    let own = git_folder(path, env)
-    if own.is_empty() { return "its Git folder cannot be read" }
-    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", FOLDER_MARK.clone()] {
-        if is_present("$own/$name") { return "Git is in the middle of something there" }
-    }
-    if !folder_marks(path).is_empty() { return "a turn's commits there were not looked over" }
-    if hides_edits(path, env)? { return "Git was told to hide changes there" }
-    if !asked_git(path, env, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() { return "it has files that are in no commit" }
-    if !kept_ignored(path, env)?.is_empty() { return "it has ignored files that nothing can make again" }
-    if (folder_count(path, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return "it has commits that are nowhere else" }
     ""
 }
 
@@ -84,8 +74,8 @@ priv fn tree_used_at(path: str) -> i64 needs { std.sys.Fs } {
     at
 }
 
-// Take away as many saved and idle worktrees as it needs for one more, the
-// longest unused first. True when there is room now.
+// Take away as many idle worktrees as it needs for one more, the longest unused
+// first. True when there is room now.
 priv fn spare_trees(root: str, main: str, bot: str, common: str, busy: Vec<str>, mut notes: Vec<str>) -> bool
     needs { Local, std.sys.Fs, std.sys.Process } {
     let left = task_trees(root)
@@ -106,10 +96,9 @@ priv fn spare_trees(root: str, main: str, bot: str, common: str, busy: Vec<str>,
         let path = "$root/${tree.task}"
         let why = spare_refusal(path, tree.task, common, env) catch { Kept { .. } => "Git could not look at it" }
         if !why.is_empty() { continue }
-        // Without force, Git itself refuses one that changed since.
-        if !work_git_for(main, env, ["worktree", "remove", path.clone()], 60).ok { continue }
+        if !tree_remove(main, path, tree.task, env, false, 0).is_empty() { continue }
         left -= 1
-        notes.push("$bot: removed the idle worktree of task ${tree.task} to make room for another; all of it was saved")
+        notes.push("$bot: removed the idle worktree of task ${tree.task} to make room for another; its next turn finds all of it again")
     }
     left < FOLDER_TREES
 }

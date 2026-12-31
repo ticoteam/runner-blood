@@ -1,0 +1,284 @@
+// What each bot's folder says of it: the tools, mail request and tool servers
+// that bot.yaml declares, and what is worth a warning in the files beside it.
+// The heartbeat reports it, and a turn takes its tool servers from it. One
+// Python reads the changed folders together. See bot_manifest_reader.
+namespace runner
+
+priv struct BotWord {
+    stamp: str = ""
+    value: std.json.Value = .Null
+    // Set when nothing could be read: when to try again.
+    again: u64 = 0
+}
+
+priv struct BotAsk {
+    folder: str
+    stamp: str = ""
+    // Read by itself, because the folders it was read with gave no answer.
+    alone: bool = false
+}
+
+// Whether a declared server answers, asked without any credential.
+priv struct Reached {
+    status: str = "unchecked"
+    at: u64 = 0
+}
+
+priv struct ReachAsk {
+    key: str
+    url: str
+    sse: bool = false
+    run: RealRun = RealRun {}
+}
+
+priv struct BotWords {
+    python: str = ""
+    known: Map<str, BotWord> = []
+    queue: Vec<BotAsk> = []
+    asked: Vec<BotAsk> = []
+    run: RealRun = RealRun {}
+    reached: Map<str, Reached> = []
+    unasked: Vec<ReachAsk> = []
+    probes: Vec<ReachAsk> = []
+}
+
+priv const WORDS_AT_ONCE: u64 = 12
+priv const WORDS_WAIT: u64 = 10000
+priv const WORDS_AGAIN: u64 = 600000
+priv const REACH_AT_ONCE: u64 = 4
+priv const REACH_SECONDS: u64 = 4
+priv const REACH_AGAIN: u64 = 300000
+priv const REACH_HELLO: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tico-runner","version":"1"}}}"#
+
+priv fn words_python() -> str needs { Local, std.sys.Fs } {
+    tico_tools(runner.catalog.search_order(host_env("PATH"), "")).python.clone()
+}
+
+// Changes whenever one of the files does.
+priv fn words_stamp(folder: str) -> str needs { std.sys.Fs } {
+    let stamp = ""
+    for name in ["bot.yaml", "employee.yaml", "AGENTS.md", "AGENT.md", ".claude/settings.json"] {
+        if (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) {
+            if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+                if stat.kind is .File { stamp.push("$path:${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}") }
+            }
+        }
+        stamp.push(";")
+    }
+    stamp
+}
+
+priv fn words_read(w: BotWords, folder: str, stamp: str, now: u64) -> bool {
+    let .Some(word) = w.known.lookup(folder) else { return false }
+    word.stamp == stamp && (word.again == 0 || now < word.again)
+}
+
+// Queue a folder unless what is known of it still holds.
+priv fn words_look(mut w: BotWords, folder: str, now: u64) needs { std.sys.Fs } {
+    if w.python.is_empty() || !folder.starts_with("/") || folder.contains("\n") { return }
+    let stamp = words_stamp(folder)
+    if words_read(w, folder, stamp, now) {
+        reach_look(mut w, folder, now)
+        return
+    }
+    for ask in w.asked { if ask.folder == folder && ask.stamp == stamp { return } }
+    for i in 0..w.queue.len() {
+        if w.queue[i].folder == folder { w.queue[i].stamp = stamp; return }
+    }
+    w.queue.push(BotAsk { folder: folder.clone(), stamp })
+}
+
+priv fn words_settled(w: BotWords) -> bool { w.queue.is_empty() && w.asked.is_empty() }
+
+priv fn words_stop(mut w: BotWords) needs { Local } {
+    real_run_stop(mut w.run)
+    for i in 0..w.probes.len() { real_run_stop(mut w.probes[i].run) }
+    w.asked = []
+    w.queue = []
+    w.probes = []
+    w.unasked = []
+}
+
+// True when a folder says something else than before.
+priv fn words_step(mut w: BotWords, now: u64) -> bool needs { Local, std.sys.Fs } {
+    reach_step(mut w, now)
+    let changed = false
+    if !w.asked.is_empty() {
+        let state = real_run_step(mut w.run, now)
+        if state == "waiting" { return false }
+        let text = if state == "done" { real_run_text(w.run) } else { "" }
+        w.run = RealRun {}
+        changed = words_take(mut w, text, now)
+    }
+    if w.queue.is_empty() || w.python.is_empty() { return changed }
+    let args: Vec<str> = ["-I", "-"]
+    while !w.queue.is_empty() && w.asked.len() < WORDS_AT_ONCE {
+        if w.queue[0].alone && !w.asked.is_empty() { break }
+        let .Some(ask) = w.queue.try_remove(0) else { break }
+        let last = ask.alone
+        args.push(ask.folder.clone())
+        w.asked.push(move ask)
+        if last { break }
+    }
+    let vars = real_inherited()
+    vars.insert("PYTHONUTF8", "1")
+    if !real_run_open(mut w.run, w.python, args, "/", vars, BOT_READER, now + WORDS_WAIT) {
+        if words_take(mut w, "", now) { changed = true }
+    }
+    changed
+}
+
+// A folder without an answer is read once more by itself, so that one bot's
+// files never hide what the others say. After that it keeps its old answer.
+priv fn words_take(mut w: BotWords, text: str, now: u64) -> bool {
+    let answers: Map<str, std.json.Value> = []
+    for line in text.split("\n") {
+        let row = json(line)
+        let folder = string(row, "folder")
+        if !folder.is_empty() { answers.insert(folder, without_field(row, "folder")) }
+    }
+    let changed = false
+    let asked = std.mem.take(mut w.asked)
+    let several = asked.len() > 1
+    for ask in asked {
+        let old = w.known.lookup(ask.folder) ?? BotWord {}
+        if answers.lookup(ask.folder) is .Some(value) {
+            if value != old.value { changed = true }
+            w.known.insert(ask.folder.clone(), BotWord { stamp: ask.stamp.clone(), value })
+        } else if several {
+            w.queue.push(BotAsk { folder: ask.folder.clone(), stamp: ask.stamp.clone(), alone: true })
+        } else {
+            w.known.insert(ask.folder.clone(), BotWord { stamp: ask.stamp.clone(), value: old.value, again: now + WORDS_AGAIN })
+        }
+    }
+    changed
+}
+
+priv fn declared_tools_in(value: std.json.Value) -> Vec<std.json.Value> { rows(field(field(value, "manifest"), "tools")) }
+
+// A server that needs its key is not asked, for the key comes with a turn. One
+// whose key stays in the hub is asked without it, and refusing is an answer.
+priv fn reach_look(mut w: BotWords, folder: str, now: u64) {
+    let word = w.known.lookup(folder) ?? BotWord {}
+    for tool in declared_tools_in(word.value) {
+        let server = field(field(tool, "mcp"), "clean")
+        let url = string(server, "url")
+        let keyed = field(server, "headers").encode().contains(r#"${"#)
+        if url.is_empty() || (keyed && string(tool, "vault") != "hub") { continue }
+        let key = runner.catalog.reach_key(server)
+        let last = w.reached.lookup(key) ?? Reached {}
+        if last.at > 0 && now < last.at + REACH_AGAIN { continue }
+        // Counted from here, so that it is asked once and not at every look.
+        w.reached.insert(key.clone(), Reached { status: last.status.clone(), at: std.num.max<u64>(now, 1) })
+        w.unasked.push(ReachAsk { key, url, sse: string(server, "transport") == "sse" })
+    }
+}
+
+priv fn reach_step(mut w: BotWords, now: u64) needs { Local, std.sys.Fs } {
+    let i: u64 = 0
+    while i < w.probes.len() {
+        let .Some(reply) = fetch_step(mut w.probes[i].run, now) else { i += 1; continue }
+        w.reached.insert(w.probes[i].key.clone(), Reached { status: reach_status(reply.status), at: std.num.max<u64>(now, 1) })
+        let _ = w.probes.try_remove(i)
+    }
+    while !w.unasked.is_empty() && w.probes.len() < REACH_AT_ONCE {
+        let .Some(ask) = w.unasked.try_remove(0) else { break }
+        let request = RealFetch { url: ask.url.clone(), connect_s: REACH_SECONDS, total_s: REACH_SECONDS }
+        if ask.sse { request.headers = ["Accept: text/event-stream"] }
+        else {
+            request.headers = ["Accept: text/event-stream"]
+            request.body = REACH_HELLO.clone()
+        }
+        if fetch_open(mut ask.run, request, "/", now) { w.probes.push(move ask) }
+        else { w.reached.insert(ask.key.clone(), Reached { status: "unreachable", at: std.num.max<u64>(now, 1) }) }
+    }
+}
+
+priv fn reach_status(status: u64) -> str {
+    if status == 401 || status == 403 { return "auth_failed" }
+    if status == 0 || status == 404 || status == 410 || status >= 500 { "unreachable" } else { "reachable" }
+}
+
+// What was read, beside a bot's assignment. The catalog makes the report.
+priv fn words_row(w: BotWords, folder: str, held: std.json.Value, row: std.json.Value) -> std.json.Value needs { Local } {
+    let item = row.clone()
+    let reserved: Vec<str> = []
+    for name in rows(held) { if name is .Str(key) { if reserved_grant(key) { reserved.push(key.clone()) } } }
+    if held.is_array() { item = command_row(item, "held_names", held) }
+    if !reserved.is_empty() { item = command_row(item, "reserved_names", json(std.json.encode(reserved))) }
+    let word = w.known.lookup(folder) ?? BotWord {}
+    if !word.value.is_object() { return item }
+    item = command_row(item, "manifest", without_field(field(word.value, "manifest"), "watchers"))
+    item = command_row(item, "instruction_lines", field(word.value, "lines"))
+    item = command_row(item, "denies", field(word.value, "denies"))
+    item = command_row(item, "denied", field(word.value, "denied"))
+    let names: Vec<str> = []
+    for name in real_inherited().keys_view() { names.push(name.clone()) }
+    item = command_row(item, "env_names", json(std.json.encode(names)))
+    let reach = std.json.object()
+    for tool in declared_tools_in(word.value) {
+        let server = field(field(tool, "mcp"), "clean")
+        if !server.is_object() { continue }
+        let key = runner.catalog.reach_key(server)
+        if w.reached.lookup(key) is .Some(found) { reach.push(key, .Str(found.status.clone())) }
+    }
+    command_row(item, "reach", reach.finish())
+}
+
+priv fn sample_words(folder: str) -> BotWords {
+    let w = BotWords { python: "/opt/python3" }
+    w.asked.push(BotAsk { folder: folder.clone(), stamp: "one" })
+    w
+}
+
+test "one bad folder is read again by itself and keeps what it said" {
+    let w = sample_words("/p/bot-a")
+    w.asked.push(BotAsk { folder: "/p/bot-b", stamp: "one" })
+    assert words_take(mut w, "{\"folder\":\"/p/bot-a\",\"manifest\":{\"name\":\"a\"}}\nnoise\n", 1000)
+    assert words_read(w, "/p/bot-a", "one", 1000) && !words_read(w, "/p/bot-a", "two", 1000)
+    assert w.queue.len() == 1 && w.queue[0].alone && w.queue[0].folder == "/p/bot-b" && !words_settled(w)
+    w.asked = std.mem.take(mut w.queue)
+    assert !words_take(mut w, "", 1000) && words_settled(w)
+    assert words_read(w, "/p/bot-b", "one", 1000) && !words_read(w, "/p/bot-b", "one", 1000 + WORDS_AGAIN)
+    w.asked.push(BotAsk { folder: "/p/bot-a", stamp: "two" })
+    assert !words_take(mut w, "", 1000)
+    assert string(field((w.known.lookup("/p/bot-a") ?? BotWord {}).value, "manifest"), "name") == "a"
+}
+
+test "a server is asked only where no key is needed, and not at every look" {
+    let w = sample_words("/p/bot-a")
+    let mark = r#"${KEY}"#
+    let tool = "{\"service\":\"a\",\"mcp\":{\"clean\":{\"url\":\"https://a.example/mcp\",\"transport\":\"http\",\"headers\":{\"X\":\"$mark\"}}}"
+    let line = "{\"folder\":\"/p/bot-a\",\"manifest\":{\"tools\":[$tool},$tool,\"vault\":\"hub\"},{\"service\":\"b\",\"mcp\":{\"clean\":{\"url\":\"https://b.example/sse\",\"transport\":\"sse\"}}},{\"service\":\"c\",\"mcp\":{\"problem\":\"x\"}}]}}"
+    let _ = words_take(mut w, line, 1000)
+    reach_look(mut w, "/p/bot-a", 1000)
+    reach_look(mut w, "/p/bot-a", 2000)
+    assert w.unasked.len() == 2 && !w.unasked[0].sse && w.unasked[1].sse
+    reach_look(mut w, "/p/bot-a", 1000 + REACH_AGAIN)
+    assert w.unasked.len() == 4
+    assert reach_status(0) == "unreachable" && reach_status(404) == "unreachable" && reach_status(502) == "unreachable"
+    assert reach_status(403) == "auth_failed" && reach_status(200) == "reachable" && reach_status(405) == "reachable"
+}
+
+test "only a changed file has a folder read again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path().clone()
+        let w = BotWords {}
+        words_look(mut w, folder, 1000)
+        assert words_settled(w)
+        w.python = "/opt/python3"
+        std.sys.Fs.write_durable("$folder/bot.yaml", "name: a\n", .Stable)?
+        words_look(mut w, folder, 1000)
+        words_look(mut w, folder, 1000)
+        assert w.queue.len() == 1 && w.queue[0].stamp == words_stamp(folder)
+        w.asked = std.mem.take(mut w.queue)
+        let _ = words_take(mut w, "{\"folder\":${std.json.encode(folder)},\"lines\":3}", 1000)
+        words_look(mut w, folder, 2000)
+        assert words_settled(w)
+        std.sys.Fs.write_durable("$folder/bot.yaml", "name: another\n", .Stable)?
+        words_look(mut w, folder, 3000)
+        assert w.queue.len() == 1
+    }
+}

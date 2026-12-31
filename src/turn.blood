@@ -9,6 +9,7 @@ priv struct Turn {
     errors_at: u64 = 0
     real: RealTurn = RealTurn {}
     place: TurnPlace = TurnPlace {}
+    github: TurnGithub = TurnGithub {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
     lanes: Vec<Channel> = []
@@ -539,10 +540,11 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
 // While the turn's folder is made ready, ask for what does not depend on it.
 // Choosing a plan can change what the hub has active, so it waits until the
 // turn is sure to have a folder.
-priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !t.real.active || t.place.stage != "asking" || t.continuation_lost || t.uncertain_start { return }
     let _ = skills_ready(mut t.skills, port, t.id, t.bot)
     let _ = goal_known(port, mut t)
+    let _ = github_known(port, mut t)
     let runtime = t.provider.harness.clone()
     let _ = real_prepared_until(mut pool, mut t, runtime, "plan", now)
 }
@@ -558,9 +560,11 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     // while a request or a probe of this one is still running. What else the hub has to say is asked for beside them.
     let skilled = true
     let known = true
+    let lent = true
     if t.real.active && !t.continuation_lost && !t.uncertain_start {
         skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
         known = goal_known(port, mut t)
+        lent = github_known(port, mut t)
     }
     if t.real.active && !t.continuation_lost &&
         (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) { return }
@@ -570,7 +574,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.text = t.real.problem.clone()
         return
     }
-    if !skilled || !known { return }
+    if !skilled || !known || !lent { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {

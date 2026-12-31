@@ -107,8 +107,12 @@ class API(BaseHTTPRequestHandler):
         elif path == "runners/eligible":
             status, answer = 200, []
         elif path == "github/token":
-            # No GitHub App, so a bot's own repository is reached with this computer's access.
+            # Without a token a bot's own repository is reached with this computer's access.
             status, answer = 200, dict(configured=False)
+            if body.get("bot") == "fin":
+                ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+                answer = dict(configured=True, token=LENT, expires_at=ends, repository="acme/bot-fin",
+                              tokens=[dict(token=LENT, repositories=["acme/bot-fin"], expires_at=ends)])
         elif path == "config":
             status = 200
         elif path == "runners/heartbeat":
@@ -326,7 +330,17 @@ def reported(world):
     world.git("add", "-A", cwd=home)
     world.git("commit", "-q", "-m", "Left here", cwd=home)
     left = world.git("rev-parse", "HEAD", cwd=home)
-    world.hub.bots = [dict(bot="ops", runner_id="live-1", config={})]
+    # A bot whose folder lost its instructions in a commit of its own.
+    source = world.publish("acme/bot-fin")
+    world.push(source, "AGENTS.md")
+    fin = world.work / "bot-fin"
+    world.git("clone", "-q", world.root / "github/acme/bot-fin.git", fin, cwd=world.root)
+    world.git("remote", "set-url", "origin", "https://github.com/acme/bot-fin.git", cwd=fin)
+    world.git("rm", "-q", "AGENTS.md", cwd=fin)
+    world.git("commit", "-q", "-m", "Lose it", cwd=fin)
+    (fin / "draft.md").write_text("unsaved\n")
+    world.hub.bots = [dict(bot="ops", runner_id="live-1", config={}),
+                      dict(bot="fin", runner_id="live-1", repository="acme/bot-fin", config={})]
     config = world.state / "runner.json"
     config.write_text(json.dumps(dict(runner_id="live-1", token=TOKEN, url=world.url, projects_dir=str(world.work), claim_work=True,
                                       browser=False, clean_caches=False)))
@@ -346,13 +360,18 @@ def reported(world):
         while world.git("rev-parse", "main", cwd=remote) != left:
             assert process.poll() is None and time.monotonic() < end, "the old commit stayed here: " + log.read_text()[-3000:]
             time.sleep(.2)
+        while not (fin / "AGENTS.md").exists():
+            assert process.poll() is None and time.monotonic() < end, "the folder stayed broken: " + log.read_text()[-3000:]
+            time.sleep(.2)
+        old, = world.work.glob("bot-fin.set-aside-*")
+        assert (old / "draft.md").read_text() == "unsaved\n" and not (fin / "draft.md").exists()
         process.send_signal(signal.SIGTERM)
         assert process.wait(30) == 0, log.read_text()[-2000:]
     finally:
         if process.poll() is None:
             process.kill()
         process.wait()
-    print("PASS the hub hears of each clone, and a bot's old commits go out")
+    print("PASS the hub hears of each clone, a bot's old commits go out, and a broken folder is cloned again")
 
 
 def main():
