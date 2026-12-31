@@ -13,6 +13,7 @@ priv struct Upstream {
     base: str = ""
     // The host is literally this computer. Only then is loopback dialled.
     own: bool = false
+    service: bool = false
 }
 
 priv struct Header {
@@ -71,7 +72,11 @@ priv fn valid_host(host: str) -> bool {
 
 // `https` to any host, or `http` to this very computer. No user name, query,
 // fragment, escape or backslash can hide another destination.
-priv fn upstream(url: str) -> Option<Upstream> {
+priv fn upstream(url: str) -> Option<Upstream> { parse_upstream(url, "") }
+
+// Only tools may target the exact one-label service from the registration.
+// The socket also requires an adjacent, private network address.
+priv fn parse_upstream(url: str, service: str) -> Option<Upstream> {
     if url.len() > 2000 || !visible(url) { return .None }
     for sign in ["@", "?", "#", "\\", "%"] { if url.contains(sign) { return .None } }
     let tls = url.starts_with("https://")
@@ -96,8 +101,10 @@ priv fn upstream(url: str) -> Option<Upstream> {
     }
     if port == 0 || port > 65535 || !valid_host(host) { return .None }
     let own = own_host(host)
-    if !tls && !own { return .None }
-    .Some(Upstream { tls, host, port, base: path, own })
+    let local_service = !tls && !own && url == service && path.is_empty() && host.len() <= 63 &&
+        host.byte(0) >= 'a' && host.byte(0) <= 'z' && !host.ends_with("-") && !host.contains(".") && !host.contains("_")
+    if !tls && !own && !local_service { return .None }
+    .Some(Upstream { tls, host, port, base: path, own, service: local_service })
 }
 
 priv fn origin(u: Upstream) -> str {
@@ -455,5 +462,17 @@ test "an answer without a length lasts until the connection ends" {
     assert absent_length(twice, "GET") is .None
     for bad in ["HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 999 X\r\n\r\n", "ICY 200 OK\r\n\r\n", "HTTP/1.1 200OK\r\n\r\n"] {
         assert parse_answer(bad) is .None
+    }
+}
+
+test "only an exact registered service can use a private tool upstream" {
+    let registered = "http://tico:8000"
+    let .Some(target) = parse_upstream(registered, registered) else { fail std.NotFound {} }
+    assert target.service && !target.tls && !target.own && target.port == 8000
+    assert upstream(registered).is_none()
+    assert parse_upstream("http://other:8000", registered).is_none()
+    assert parse_upstream("http://tico:8080", registered).is_none()
+    for url in ["http://tico.test", "http://10.0.0.1", "http://tico/path", "http://0x1234"] {
+        assert parse_upstream(url, url).is_none()
     }
 }

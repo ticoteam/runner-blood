@@ -222,7 +222,8 @@ priv fn serve_relays(mut console: Stream) needs { Sys, std.sys.Env, std.sys.Fs }
     // Only the runner's inherited setting may name a real trust file.
     // A command arriving on stdin can set one only in a synthetic fixture.
     let roots = if host.synthetic { "" } else { std.sys.Env.var("TICO_CA_BUNDLE") ?? "" }
-    let r = Relay { synthetic: host.synthetic, roots }
+    let service = std.sys.Env.var("TICO_RELAY_SERVICE") ?? ""
+    let r = Relay { synthetic: host.synthetic, roots, service }
     while Sys.stopping() == 0 && !console.failed {
         let next = next_line(mut console)
         if next.ended { break }

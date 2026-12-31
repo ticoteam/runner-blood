@@ -291,7 +291,7 @@ priv fn step_body(mut call: Call, l: Lease, mut room: u64) needs { Sys } {
 }
 
 priv fn call_connect(mut call: Call, l: Lease) needs { Sys } {
-    let own: i32 = if l.to.own { 1 } else { 0 }
+    let own: i32 = if l.to.service { 2 } else if l.to.own { 1 } else { 0 }
     let .Some(handle) = Sys.upstream(origin(l.to), l.roots, l.deny, own) else {
         call_refuse(mut call, l, 502, "The upstream could not be reached")
         return
@@ -565,6 +565,7 @@ priv fn lease_step(mut l: Lease, mut room: u64) -> bool needs { Sys } {
 }
 
 priv struct Relay {
+    service: str = ""
     roots: str = ""
     leases: Vec<Lease> = []
     room: u64 = BODY_ROOM
@@ -602,8 +603,8 @@ priv fn relay_end(mut r: Relay) needs { Sys } {
 // A credential goes into one header line, so it must be one.
 priv fn header_safe(s: str) -> bool { !s.is_empty() && s.len() <= 8192 && visible(s) }
 
-priv fn relay_target(command: std.json.Value) -> Option<Upstream> {
-    let .Some(to) = upstream(text(command, "upstream")) else { return .None }
+priv fn relay_target(command: std.json.Value, service: str) -> Option<Upstream> {
+    let .Some(to) = parse_upstream(text(command, "upstream"), service) else { return .None }
     if to.own && !flag(command, "local") { return .None }
     .Some(to)
 }
@@ -626,7 +627,7 @@ priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verd
     let key = text(command, if gateway { "key" } else { "token" })
     let bot = text(command, "bot")
     if !header_safe(key) || (!bot.is_empty() && !header_safe(bot)) { return faulted("bad_request", "The credential cannot be sent") }
-    let .Some(to) = relay_target(command) else { return faulted("bad_upstream", "The upstream must be an https address") }
+    let .Some(to) = relay_target(command, if gateway { "" } else { r.service.clone() }) else { return faulted("bad_upstream", "The upstream must be an https address") }
     let roots = text(command, "ca")
     if !roots.is_empty() && !r.synthetic { return faulted("bad_request", "Other certificate roots are for fixtures only") }
     if to.tls && !r.synthetic { roots = r.roots.clone() }
@@ -634,7 +635,7 @@ priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verd
     // Without a way to tell users apart, a promise to do so would be false.
     if Sys.darwin() == 1 && uid != Sys.uid() { return faulted("not_isolated", "This system cannot tell which user connects") }
     if lease_index(r, attempt, tool) is .Some(_) { return faulted("in_use", "This attempt already has this relay") }
-    if r.leases.len() >= 256 { return faulted("too_many", "Too many relays are open") }
+    if r.leases.len() >= 2048 { return faulted("too_many", "Too many relays are open") }
     let secret = text(command, "token")
     let requested = number(command, "port", 0)
     // The parent remembers only the local address and stand-in for this
@@ -692,7 +693,7 @@ priv fn relay_change(mut r: Relay, command: std.json.Value, op: str) -> Verdict 
         let key = text(command, if l.tool.is_empty() { "key" } else { "token" })
         let bot = text(command, "bot")
         let same = false
-        if relay_target(command) is .Some(to) { same = same_target(to, l.to) }
+        if relay_target(command, if l.tool.is_empty() { "" } else { r.service.clone() }) is .Some(to) { same = same_target(to, l.to) }
         if !same { result = faulted("bad_upstream", "A relay resumes with its own upstream only") }
         else if !header_safe(key) || (!bot.is_empty() && !header_safe(bot)) { result = faulted("bad_request", "The credential cannot be sent") }
         else {

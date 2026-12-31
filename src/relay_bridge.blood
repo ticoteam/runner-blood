@@ -30,6 +30,8 @@ priv struct RelayDesk {
     holders: Vec<RelayHolder> = []
     // Reusable loopback addresses, never upstream grants.
     saved: Vec<ToolSeat> = []
+    // Set only from the trusted registration, never a tool declaration.
+    service: str = ""
     // The address each new lease was given, or nothing for a refusal.
     answers: Map<str, str> = []
     // A program that keeps stopping is started again more and more slowly.
@@ -45,6 +47,7 @@ priv struct RelayHolder {
     port: u64 = 0
     owner: str = ""
     scope: str = ""
+    temporary: bool = false
     until: u64 = 0
 }
 
@@ -73,6 +76,8 @@ priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
     // It holds the company's key, so it is the runner's and never a bot's.
     let was = Local.act("")
     let vars = real_inherited()
+    let _ = vars.remove("TICO_RELAY_SERVICE")
+    if !desk.service.is_empty() { vars.insert("TICO_RELAY_SERVICE", desk.service.clone()) }
     let trust = choose_trust()
     if !trust.problem.is_empty() && vars.contains("TICO_CA_BUNDLE") {
         Local.act_back(was)
@@ -111,6 +116,7 @@ priv fn relay_request(t: Turn, key: str, user: u64) -> str {
 }
 
 priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool needs { Local } {
+    tool_service(mut desk, t.real.url)
     let ask = json(relay_request(t, key, if Local.users_on() == 0 { 0 } else { Local.users_number(turn_user(t)).to_u64() }))
     relay_send(mut desk, RelayHolder { id: t.id.clone(), owner: t.id.clone(), ask }, now)
 }

@@ -56,7 +56,7 @@ struct live {
     int state;              /* 0 connecting, 1 open, -1 failed */
     int why;                /* 1 address refused, 2 unreachable, 3 TLS */
     int browser_exit;       /* 1 while IPv4 is unknown, 2 when known */
-    int self;               /* upstream: only loopback may be dialled */
+    int self;               /* 1 for loopback, 2 for the registered Docker service */
     pid_t pid;
     int reaped;
     CURL *easy;
@@ -234,7 +234,7 @@ static int loopback(const struct address *a) {
 /* This computer's own addresses, and every network it is attached to. */
 static int nearby(const struct address *a) {
     struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) return 1;
+    if (getifaddrs(&list)) return -1;
     int found = 0;
     for (struct ifaddrs *i = list; i && !found; i = i->ifa_next) {
         struct address own, mask;
@@ -265,6 +265,14 @@ static int denied(const struct address *a, const char *list) {
 }
 
 static int permitted(const struct address *a, int self, const char *deny) {
+    if (self == 2) {
+        /* An HTTP service registered by name must resolve on the private
+         * Docker network. Never use a public or link-local result. */
+        const uint8_t *b = a->b;
+        int local = a->n == 4 ? b[0] == 10 || (b[0] == 172 && (b[1] & 240) == 16) ||
+                                (b[0] == 192 && b[1] == 168) : (b[0] & 254) == 252;
+        return local && nearby(a) == 1 && !denied(a, deny);
+    }
     if (self) return loopback(a);
     int open = a->n == 4 ? public4(carried(a->b)) : public6(a->b);
     return open && !nearby(a) && !denied(a, deny);
@@ -457,7 +465,7 @@ void *dev_live_upstream(const char *origin, size_t on, const char *ca, size_t cn
     struct live *h = track(UPSTREAM);
     if (!h) return NULL;
     h->state = 0;
-    h->self = self != 0;
+    h->self = self;
     h->tls = !strncmp(url, "https:", 6);
     if (dn) {
         h->deny = malloc(dn + 1);

@@ -327,10 +327,11 @@ priv fn watch_take(mut d: WatchDesk, bot: str, stamp: str, specs: Vec<WatchSpec>
 }
 
 // The watcher that has waited the longest, measured from start to start.
-priv fn watch_due(d: WatchDesk, now: u64) -> Option<(u64, u64)> {
+priv fn watch_due(d: WatchDesk, now: u64, held: Vec<str>) -> Option<(u64, u64)> {
     let best: Option<(u64, u64)> = .None
     let least = now + 1
     for i in 0..d.bots.len() {
+        if held.contains(d.bots[i].bot) { continue }
         for j in 0..d.bots[i].specs.len() {
             let key = "${d.bots[i].bot}/${d.bots[i].specs[j].name}"
             let at = d.next.lookup(key) ?? 0
@@ -346,12 +347,17 @@ priv fn watch_due(d: WatchDesk, now: u64) -> Option<(u64, u64)> {
 
 test "the longest waiting watcher is next, and never one that runs" {
     let d = WatchDesk { bots: [WatchBot { bot: "a", specs: [WatchSpec { name: "x" }, WatchSpec { name: "y" }] }] }
-    assert watch_due(d, 1000) == .Some((0, 0))
+    assert watch_due(d, 1000, []) == .Some((0, 0))
     d.next.insert("a/x", 900)
     d.next.insert("a/y", 800)
-    assert watch_due(d, 1000) == .Some((0, 1)) && watch_due(d, 700) is .None
+    assert watch_due(d, 1000, ["a"]) is .None
+    assert watch_due(d, 1000, []) == .Some((0, 1)) && watch_due(d, 700, []) is .None
     d.runs.push(WatchRun { key: "a/y" })
-    assert watch_due(d, 1000) == .Some((0, 0)) && watch_due(d, 899) is .None && watch_due(d, 900) == .Some((0, 0))
+    assert watch_due(d, 1000, []) == .Some((0, 0)) && watch_due(d, 899, []) is .None && watch_due(d, 900, []) == .Some((0, 0))
+    d.bots.push(WatchBot { bot: "b", specs: [WatchSpec { name: "z" }] })
+    d.next.insert("b/z", 950)
+    assert watch_due(d, 1000, ["a"]) == .Some((1, 0))
+    assert watch_due(d, 1000, []) == .Some((0, 0))
 }
 
 priv fn watch_start(mut d: WatchDesk, i: u64, j: u64, now: u64) needs { Local, std.sys.Stdio } {
@@ -386,7 +392,7 @@ priv fn watch_over(mut d: WatchDesk, key: str, step: str, text: str) needs { std
     if why.is_empty() { let _ = d.noted.remove(key) } else { watch_note(mut d, key, "watcher $key $why") }
 }
 
-priv fn watch_desk_tick(mut d: WatchDesk, assignments: std.json.Value, id: str, open: bool, now: u64)
+priv fn watch_desk_tick(mut d: WatchDesk, assignments: std.json.Value, id: str, open: bool, now: u64, held: Vec<str>)
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !d.on { return }
     let i: u64 = 0
@@ -406,7 +412,7 @@ priv fn watch_desk_tick(mut d: WatchDesk, assignments: std.json.Value, id: str, 
         watch_read(mut d, now)
     } else if !d.reading.is_empty() { watch_read(mut d, now) }
     while d.runs.len() < WATCH_PARALLEL {
-        let .Some(due) = watch_due(d, now) else { return }
+        let .Some(due) = watch_due(d, now, held) else { return }
         watch_start(mut d, due.0, due.1, now)
     }
 }

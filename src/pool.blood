@@ -383,12 +383,20 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     }
 }
 
+// Another thread can rewrite the sign-in in a shared Codex plan home.
+// External token plans share that home even without an auth.json file.
+priv fn shared_codex_home(t: Turn) -> bool {
+    t.real.active && t.provider.harness == "codex" && !t.real.plan.is_empty() &&
+        !t.real.home.is_empty() && !t.real.attempt_plan
+}
+
 // Whether this child can serve a later turn. The scheduler decides this
 // before settlement, so a child that cannot be kept is stopped without a wait.
 priv fn kept_host(pool: Pool, t: Turn) -> bool needs { Local } {
     // Files lent to one attempt are removed after it, so nothing may use them.
     // The same goes for the gateway relay, whose lease ends with the turn.
     if t.stopping || t.host.is_none() || !t.voice.call.is_empty() || t.real.private_files || t.loan.stage == "open" { return false }
+    if shared_codex_home(t) { return false }
     let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
         !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
             runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))

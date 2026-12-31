@@ -10,7 +10,8 @@ priv struct ToolSeat {
 }
 
 priv fn remember_tool(mut desk: RelayDesk, holder: RelayHolder) {
-    if holder.scope.is_empty() || holder.port == 0 { return }
+    if holder.temporary || holder.scope.is_empty() || holder.port == 0 { return }
+    for seat in desk.saved { if seat.scope == holder.scope { return } }
     let token = string(holder.ask, "stand_in")
     if token.is_empty() { return }
     if desk.saved.len() >= 256 { let _ = desk.saved.try_remove(0) }
@@ -21,6 +22,12 @@ priv fn tool_scope(t: Turn, key: str, tool: str, uid: u64) -> str {
     let conversation = if t.conversation.is_empty() || ephemeral(t.attempt) { t.id.clone() } else { t.conversation.clone() }
     let parts: Vec<str> = [t.real.url.clone(), t.bot.clone(), conversation, key.clone(), tool.clone(), "$uid"]
     digest_bytes(std.json.encode(parts))
+}
+
+priv fn tool_service(mut desk: RelayDesk, url: str) {
+    if !desk.service.is_empty() || !url.starts_with("http://") { return }
+    let checked = hub_origin(url)
+    if checked.problem.is_empty() { desk.service = checked.text.clone() }
 }
 
 // Each tool has its own lease id. Revoking one must not close another
@@ -37,7 +44,12 @@ priv fn open_tool(mut desk: RelayDesk, t: Turn, scope: str, tool: str, token: st
     ask.push("ttl_ms", std.json.Value.from_u64(RELAY_DAY))
     ask.push("local", .Bool(true))
     if uid > 0 { ask.push("uid", std.json.Value.from_u64(uid)) }
-    if reuse {
+    tool_service(mut desk, t.real.url)
+    // An overlapping turn has its own short-lived address. Only the first
+    // active lease of a scope can supply the next idle address.
+    let temporary = false
+    for holder in desk.holders { if holder.scope == scope { temporary = true } }
+    if reuse && !temporary {
         for i in 0..desk.saved.len() {
             if desk.saved[i].scope != scope { continue }
             let .Some(seat) = desk.saved.try_remove(i) else { break }
@@ -46,7 +58,7 @@ priv fn open_tool(mut desk: RelayDesk, t: Turn, scope: str, tool: str, token: st
             break
         }
     }
-    relay_send(mut desk, RelayHolder { id, ask: ask.finish(), owner: t.id.clone(), scope: scope.clone(), until: now + RELAY_WAIT }, now)
+    relay_send(mut desk, RelayHolder { id, ask: ask.finish(), owner: t.id.clone(), scope: scope.clone(), temporary, until: now + RELAY_WAIT }, now)
 }
 
 priv fn tool_refused(mut t: Turn) -> bool {
@@ -117,4 +129,16 @@ test "a tool address belongs to one user, hub, bot, conversation, grant and tool
     let other = tool_scope(t, "KEY", "maps", 42)
     t.real.url = "https://another.test"
     assert other != tool_scope(t, "KEY", "maps", 42)
+}
+
+test "an overlapping loan does not replace the conversation's seat" {
+    let desk = RelayDesk {}
+    let temporary = RelayHolder { id: "two", scope: "maps", port: 2, temporary: true,
+        ask: json(r#"{"stand_in":"second"}"#) }
+    remember_tool(mut desk, temporary)
+    assert desk.saved.is_empty()
+    let original = RelayHolder { id: "one", scope: "maps", port: 1, ask: json(r#"{"stand_in":"first"}"#) }
+    remember_tool(mut desk, original)
+    remember_tool(mut desk, temporary)
+    assert desk.saved.len() == 1 && desk.saved[0].port == 1 && desk.saved[0].token == "first"
 }

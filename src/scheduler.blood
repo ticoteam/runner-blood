@@ -721,7 +721,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     if live { bridge.drain.limit_ms = std.num.min<u64>(number(config, "drain_timeout_seconds", 0), 86400) * 1000 }
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || work_enabled(config)
-    let check_migration = live && claims_open && Local.darwin() == 0 && !is_synthetic()
+    let check_migration = live && claims_open && !is_synthetic()
     if live && claims_open { company_open(mut harnesses.company, checkup.base.registration) }
     let outage = Outage {}
     let room = true
@@ -861,7 +861,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
             if worktree_desk_tick(mut trees, active, open, chores.level == "low" || clearing.low, at / 1000) { beat_at = 0 }
-            watch_desk_tick(mut watching, negotiation.clock.snapshot, string(config, "runner_id"), open && claims_open && !hub_away(outage), at / 1000)
+            watch_desk_tick(mut watching, negotiation.clock.snapshot, string(config, "runner_id"),
+                open && claims_open && !hub_away(outage), at / 1000, negotiation.migration.pending)
             if sessions_tick(mut sessions, mut pool, active, jobs.publish, negotiation.clock.snapshot, port, open && recovering.is_empty(), at / 1000, mut scratch) { beat_at = 0 }
             if repository_desk_tick(mut repositories, open, at / 1000) { beat_at = 0 }
             if probe_desk_tick(mut probes, negotiation.clock.snapshot, open, at / 1000) { beat_at = 0 }
@@ -1171,7 +1172,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let enabled = bridge_ready(mut bridge, mut pool, mut active, jobs, at / 1000)
         if bridge.closing && !releases.closed && restart.since.is_empty() { beat_at = std.num.min<u64>(beat_at, at + 100000) }
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
-        // The first claim can precede the report, but a Linux registration
+        // The first claim can precede the report, but a real registration
         // must first learn which assignments still need migration.
         let can_claim = claims_open && (!check_migration || (assigned &&
             (!round.listed || round.migration_checked || negotiation.migration.unknown.is_empty())))

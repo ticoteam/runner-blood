@@ -51,6 +51,8 @@ class Relay:
             self.paths.append(path)
         if path == "config":
             return self.config_reply()
+        if path == "runner-credential-migration":
+            return 200, dict(bots=[])
         if path == "runners/assignments":
             return 200, self.assignments
         if path == ACTIONS:

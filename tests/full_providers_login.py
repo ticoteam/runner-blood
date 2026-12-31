@@ -502,6 +502,8 @@ class Hub(ThreadingHTTPServer):
                 grant = {name: value for name, value in grant.items() if name != "subscriptions"}
             return 200, grant
         assert token == RUNNER_TOKEN, path
+        if path == "runner-credential-migration":
+            return 200, dict(bots=[])
         if path == "runners/assignments":
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":

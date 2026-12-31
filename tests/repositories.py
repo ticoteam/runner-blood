@@ -106,6 +106,8 @@ class API(BaseHTTPRequestHandler):
             status, answer = 200, dict(link_id="offline-link", path="tasks/offline/site", branch="tico/offline", state="pending")
         elif path == "tasks/offline/links/offline-link":
             status = 200
+        elif path == "runner-credential-migration":
+            status, answer = 200, dict(bots=[])
         elif path == "runners/assignments":
             status, answer = 200, hub.bots
         elif path == "runners/eligible":

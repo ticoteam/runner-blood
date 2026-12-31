@@ -110,6 +110,8 @@ class Hub(ThreadingHTTPServer):
         self.offered, self.generation = None, 1
 
     def answer(self, path, body):
+        if path == "runner-credential-migration":
+            return 200, dict(bots=[])
         if path == "runners/assignments":
             return 200, [dict(bot="ops", runner_id="live-1", generation=self.generation, config=CONFIG)]
         if path == "runners/eligible":
