@@ -1336,9 +1336,53 @@ def full_disk(place):
         subprocess.run(["sudo", "-n", "umount", str(small)], check=True)
 
 
+def install_boundary(place):
+    """Never update Tico as a bot, including through aliases or shared refs."""
+    install = place.main
+    place.env["TICO_ROOT"] = str(install)
+    before = place.head()
+    place.elsewhere("new.txt", "should not be pulled")
+    alias = place.root / "install-alias"
+    alias.symlink_to(install, target_is_directory=True)
+    linked = place.root / "elsewhere"
+    place.git("worktree", "add", "-q", "--detach", linked, "HEAD")
+    for path in (install, alias, install / "memory"):
+        reply = place.ask("place", folder=path, refresh=True)
+        assert reply["kind"] == "installation" and "inside the Tico install" in reply["problem"], reply
+    for path in (linked, linked / "memory"):
+        reply = place.ask("place", folder=path)
+        assert "shares Git metadata" in reply["problem"], reply
+    for verb in ("clone", "heal", "behind", "remove", "publish", "scrub"):
+        reply = place.ask(verb, folder=alias / "new" / "bot", url=str(place.remote))
+        assert reply["kind"] == "installation", (verb, reply)
+    assert not (install / "new").exists()
+    assert place.head() == before and not (install / "new.txt").exists()
+    assert not (install / ".git" / "tico-lock").exists()
+    # A separate clone of the identical repository has independent refs.
+    independent = place.root / "bot-ops-other"
+    place.git("clone", "-q", install, independent, cwd=place.root)
+    assert place.ask("place", folder=independent)["head"] == before
+    for verb in ("place", "scrub"):
+        reply = place.ask(verb, folder=independent, checkouts=[str(linked)])
+        assert reply["kind"] == "installation" and reply["unread"] is True, reply
+    # The installation itself can be a linked checkout.
+    place.env["TICO_ROOT"] = str(linked)
+    assert "shares Git metadata" in place.place()["problem"]
+    # A bad config on either side must not be mistaken for an unrelated repo.
+    for repo in (independent, install):
+        config = repo / ".git/config"
+        original = config.read_bytes()
+        try:
+            config.write_text("[broken\n")
+            reply = place.ask("place", folder=independent)
+            assert "Cannot check repository identity" in reply["problem"], reply
+        finally:
+            config.write_bytes(original)
+
+
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, earlier_work, make_room, heal, killed, full_disk):
+    for case in (install_boundary, pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, earlier_work, make_room, heal, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

@@ -236,7 +236,7 @@ priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs
             stage == "needs_setup" || stage == "needs_onboarding" { continue }
         let folder = bot_folder(bot_projects(d.projects, bot), bot, field(entry, "config"))
         let was = Local.act(bot)
-        let manifest = if !bot_present(folder) { "" }
+        let manifest = if !install_problem(folder).is_empty() || !bot_present(folder) { "" }
             else { std.sys.Fs.resolve("$folder/bot.yaml") ?? (std.sys.Fs.resolve("$folder/employee.yaml") ?? "") }
         Local.act_back(was)
         if manifest.is_empty() { continue }

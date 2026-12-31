@@ -685,7 +685,13 @@ priv fn plan_folder(id: str, bot: str, runtime: str) -> bool needs { std.sys.Fs 
 
 // The folder a turn works in: its checkout, else the bot's own folder. The
 // runner's state folder is never one, because it holds plans and claims.
-priv fn real_folder(t: Turn) -> str needs { std.sys.Fs } {
+priv fn real_folder(t: Turn) -> str needs { Local, std.sys.Fs } {
+    let path = real_folder_candidate(t)
+    if path.is_empty() || !install_problem(path).is_empty() { return "" }
+    path
+}
+
+priv fn real_folder_candidate(t: Turn) -> str needs { std.sys.Fs } {
     if !t.place.folder.is_empty() {
         // Nothing else will do: the bot's own folder is not this turn's.
         let found = std.sys.Fs.resolve(t.place.folder) catch { std.sys.IoError { .. } => return "" }

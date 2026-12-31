@@ -518,7 +518,7 @@ priv fn clear_departed(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs
     for entry in std.sys.Fs.list(c.workspace) ?? [] {
         let owner = data_owner(entry.name)
         let data = "${c.workspace}/${entry.name}"
-        if owner.is_empty() || homes.contains(owner) || !is_folder(data) { continue }
+        if owner.is_empty() || homes.contains(owner) || !is_folder(data) || !install_problem(data).is_empty() { continue }
         if has_room(c) { return }
         let repos: Vec<str> = []
         let looked: u64 = 0
@@ -574,7 +574,7 @@ priv fn clear_temps(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, s
     let done: Vec<str> = []
     for temp in c.temps {
         let root = std.sys.Fs.resolve(temp) ?? ""
-        if root.is_empty() || root == "/" || done.contains(root) || runner.isolation.Probe.space(root, 2) != device { continue }
+        if root.is_empty() || root == "/" || !install_problem(root).is_empty() || done.contains(root) || runner.isolation.Probe.space(root, 2) != device { continue }
         done.push(root.clone())
         for entry in std.sys.Fs.list(root) ?? [] {
             let path = "$root/${entry.name}"
@@ -694,6 +694,7 @@ priv fn idle_refusal(path: str, task: str, common: str, env: Vec<str>) -> str ne
 // One session worktree goes under the lock that turns take, and Git itself
 // refuses one that changed.
 priv fn idle_cause(c: Clearing, tree: IdleTree) -> str needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    if !install_problem(tree.path).is_empty() { return "linked_worktree" }
     let common = common_folder(tree.path, c.env) catch { Kept { .. } => return "git_unreadable" }
     if off_limits(c, tree.path) { return "in_use" }
     if !common.starts_with("${c.workspace}/") || !common.ends_with("/.git") || common.starts_with("${c.workspace}/sessions/") { return "linked_worktree" }

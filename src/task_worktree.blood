@@ -362,7 +362,7 @@ priv fn work_folder(workspace: str, relative: str, private: bool) needs { std.sy
 
 // The hub names the folder. It stays in the workspace, outside the base
 // clones, and no part of it is a link.
-priv fn work_path(workspace: str, relative: str) -> str needs { std.sys.Fs } fails { Kept } {
+priv fn work_path(workspace: str, relative: str) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if relative.is_empty() || relative.len() > 1000 || relative.starts_with("/") {
         fail kept("Use a worktree inside the team workspace")
     }
@@ -374,6 +374,8 @@ priv fn work_path(workspace: str, relative: str) -> str needs { std.sys.Fs } fai
         at = "$at/$part"
         if is_present(at) && !is_folder(at) { fail kept("Worktree path must not contain symlinks") }
     }
+    let issue = install_git_problem(at)
+    if !issue.is_empty() { fail kept(issue) }
     at
 }
 
@@ -489,8 +491,10 @@ test "the remote names its own default branch" {
 }
 
 priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
-    work_folder(w.workspace, "repos", false)?
     let path = "${w.workspace}/repos/${repository_folder(w.name)}"
+    let issue = install_git_problem(path)
+    if !issue.is_empty() { fail kept(issue) }
+    work_folder(w.workspace, "repos", false)?
     let url = repository_address(w.name)
     if is_present(path) {
         if !is_folder(path) || !is_folder("$path/.git") { fail kept("Base clone folder is not a Git repository") }

@@ -60,7 +60,7 @@ priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bo
     defer Local.act_back(was)
     let program = own_program()
     let guest = random_name()
-    let vars = real_inherited()
+    let vars = checkout_vars()
     if !socket.is_empty() { vars.insert("TICO_CRED_SOCKET", socket.clone()) }
     vars.insert("HUB_BOT", bot.clone())
     vars.insert("HUB_TOKEN", guest.clone())
@@ -215,6 +215,10 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     let here = found && is_present("$main/.git")
     let made = is_present("$projects/sessions/bot-$bot/${place_task(attempt)}/.git")
     Local.act_back(was)
+    if !main.is_empty() {
+        let issue = install_problem(main)
+        if !issue.is_empty() { return place_fail(mut active[at], issue) }
+    }
     active[at].place.main = main.clone()
     let ask = std.json.object()
     if flag(attempt, "personal") {
@@ -369,6 +373,7 @@ priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, m
     }
     let problem = string(said, "problem")
     let kind = string(said, "kind")
+    if kind == "installation" { return place_fail(mut t, problem) }
     if !said.is_object() {
         if t.place.kind == "main" {
             // The files are here. Only whether they are the latest is unknown.
@@ -468,7 +473,7 @@ priv fn scrub_look(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         ask.push("run", .Str(t.id.clone()))
         ask.push("granted", json(std.json.encode(granted_ids(t.real))))
         let program = own_program()
-        if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + 180000) {
+        if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", checkout_vars(), ask.finish().encode(), now + 180000) {
             drop_turn_note(t)
             scrub_failed(mut pool, mut t)
             return true

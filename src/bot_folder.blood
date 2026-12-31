@@ -512,6 +512,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, 
     }
     let root = "$projects/sessions/bot-$bot"
     let path = "$root/$task"
+    let boundary = install_git_problem(path)
+    if !boundary.is_empty() { return tree_problem("installation", boundary) }
     let branch = task_branch(task)
     if is_folder(path) && is_present("$path/.git") {
         let theirs = work_git_for(path, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
@@ -716,6 +718,8 @@ priv fn folder_beside_base(origin: str) -> str {
 priv fn folder_beside(path: str, base: str, mut notes: Vec<str>)
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
     let leaf = folder_leaf(path)
+    let boundary = install_git_problem(path)
+    if !boundary.is_empty() { notes.push(boundary); return }
     if is_folder(path) {
         if !is_present("$path/.git") { return }
         // Nothing fetches it beside a turn, so it is fetched each time.
@@ -1490,6 +1494,21 @@ priv fn folder_command(text: str) -> u8
     let ask = json(text)
     let what = string(ask, "what")
     if !string(ask, "main").starts_with("/") { return usage_error("expected a request from the runner") }
+    let paths = texts(field(ask, "checkouts"))
+    for key in ["main", "folder", "copy"] {
+        let value = string(ask, key)
+        if !value.is_empty() && !paths.contains(value) { paths.push(value) }
+    }
+    for path in paths {
+        let why = install_git_problem(path)
+        if !why.is_empty() {
+            let refusal = std.json.object()
+            refusal.push("kind", .Str("installation"))
+            refusal.push("unread", .Bool(true))
+            refusal.push("problem", .Str(why))
+            return if output(refusal.finish().encode()) { 0 } else { 1 }
+        }
+    }
     if (what == "place" || what == "publish" || what == "remove" || what == "heal") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
         std.sys.Stdio.eprintln("Tico runner: an earlier run is still at work in this folder")
         return 1

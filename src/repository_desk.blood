@@ -228,6 +228,12 @@ priv fn base_kept(path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, st
 }
 
 priv fn retire_base(mut row: std.json.Value, path: str) needs { Local, std.sys.Fs, std.sys.Process } {
+    let issue = install_git_problem(path)
+    if !issue.is_empty() {
+        put(mut row, "state", .Str("failed"))
+        put(mut row, "error", .Str(issue))
+        return
+    }
     if is_present(path) {
         if flag(row, "adopted") {
             // A clone a person made stays theirs. Tico only stops looking after it.
@@ -276,6 +282,8 @@ priv fn bring_base(mut row: std.json.Value, repo: std.json.Value, workspace: str
     let full = string(repo, "full_name")
     let w = base_work(workspace, full)
     let path = "$workspace/repos/${repository_folder(full)}"
+    let issue = install_git_problem(path)
+    if !issue.is_empty() { fail kept(issue) }
     if flag(row, "partial") && is_present(path) && !base_marker(path).is_object() && half_clone(path, w, now) { let _ = try std.sys.Fs.remove_tree(path) }
     let here = is_present(path)
     if here && !base_marker(path).is_object() {

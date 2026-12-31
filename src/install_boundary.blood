@@ -1,0 +1,131 @@
+// Keep the installation out of bot repositories. A Git worktree can be
+// physically elsewhere and still have the very same refs as the installation.
+namespace runner
+
+priv fn install_path() -> str needs { Local, std.sys.Fs } {
+    let named = host_env("TICO_ROOT")
+    if !named.is_empty() { return absolute(named) }
+    for root in folders_above(team_program()) {
+        if is_present("$root/$TOOL_SERVER") { return root.clone() }
+    }
+    // A standalone runner has no installation checkout. Its helpers work
+    // from / or the registration state folder, neither is the install.
+    ""
+}
+
+// Resolve the part already on disk, before a clone or worktree creates
+// the rest. Never turn an unreadable directory into an absent one.
+priv fn existing_place(path: str) -> str needs { std.sys.Fs } {
+    if !path.starts_with("/") { return "" }
+    let here = path.clone()
+    while !maybe_there(here) {
+        if here.ends_with("/..") { return "" }
+        let up = parent_folder(here)
+        if up == here { return "" }
+        here = up
+    }
+    std.sys.Fs.resolve(here) ?? ""
+}
+
+priv fn install_overlap(real: str, root: str) -> bool needs { std.sys.Fs } {
+    if root == "/" || real == root || real.starts_with("$root/") { return true }
+    let install = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return true }
+    let here = real.clone()
+    while !here.is_empty() {
+        let part = std.sys.Fs.lstat(here) catch { std.sys.IoError { .. } => return true }
+        if part.dev == install.dev && part.inode == install.inode { return true }
+        if here == "/" { break }
+        here = parent_folder(here)
+    }
+    false
+}
+
+// Look from a subdirectory too. A bare repository has no .git marker.
+priv fn enclosing_git(place: str) -> str needs { std.sys.Fs } {
+    let here = place.clone()
+    while !here.is_empty() {
+        if maybe_there("$here/.git") || (is_present("$here/HEAD") && is_folder("$here/objects")) { return here }
+        if here == "/" { break }
+        here = parent_folder(here)
+    }
+    ""
+}
+
+priv fn install_git_place(repo: str) -> str needs { Local, std.sys.Fs } {
+    if !maybe_there("$repo/.git") { return repo.clone() }
+    let marker = std.sys.Fs.resolve("$repo/.git") ?? ""
+    if marker.is_empty() { return "" }
+    let dir = marker.clone()
+    if !is_folder(marker) {
+        let file = bot_text(marker) ?? ""
+        if !file.starts_with("gitdir: ") { return "" }
+        let target = file[8..file.len()].trim().clone()
+        if target.is_empty() { return "" }
+        let path = below(repo, target)
+        // The checkout of a removed worktree is handled as missing by Git.
+        if !maybe_there(path) { return "missing" }
+        dir = std.sys.Fs.resolve(path) ?? ""
+    }
+    if !is_folder(dir) { return "" }
+    if !maybe_there("$dir/commondir") { return dir }
+    let common = (bot_text("$dir/commondir") ?? "").trim().clone()
+    if common.is_empty() { return "" }
+    std.sys.Fs.resolve(below(dir, common)) ?? ""
+}
+
+// No subprocess or unbounded read on the scheduler. Folder workers also
+// check Git's own interpretation before they change a checkout.
+priv fn install_problem(path: str) -> str needs { Local, std.sys.Fs } {
+    let named = install_path()
+    if named.is_empty() { return "" }
+    let root = std.sys.Fs.resolve(named) ?? ""
+    let real = existing_place(path)
+    if real.is_empty() || !is_folder(root) { return "Cannot check repository path: $path" }
+    if install_overlap(real, root) { return "Repository path is inside the Tico install: $path" }
+    let one = enclosing_git(root)
+    let two = enclosing_git(real)
+    if one.is_empty() || two.is_empty() { return "" }
+    let a = install_git_place(one)
+    let b = install_git_place(two)
+    if a == "missing" || b == "missing" { return "" }
+    if a.is_empty() || b.is_empty() { return "Cannot check repository identity: $path" }
+    if install_overlap(b, a) || install_overlap(b, root) {
+        return "Repository shares Git metadata with the Tico install: $path"
+    }
+    ""
+}
+
+priv fn install_git_problem(path: str) -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    let why = install_problem(path)
+    if !why.is_empty() { return why }
+    let root = install_path()
+    if root.is_empty() { return "" }
+    let protected: Vec<str> = []
+    for item in [root.clone(), path.clone()] {
+        let repo = enclosing_git(existing_place(item))
+        if repo.is_empty() || install_git_place(repo) == "missing" { continue }
+        let said = work_git_for(repo, folder_alone(), ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], 10)
+        let dirs = folder_lines(said.out)
+        if !said.ok || dirs.len() != 2 { return "Cannot check repository identity: $item" }
+        for dir in dirs {
+            let real = std.sys.Fs.resolve(dir) ?? ""
+            if !dir.starts_with("/") || real.is_empty() { return "Cannot check repository identity: $item" }
+            if item == root { protected.push(real.clone()) }
+            else {
+                for own in protected {
+                    if install_overlap(real, own) { return "Repository shares Git metadata with the Tico install: $path" }
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Only the runner's own helpers need the root. Keep it out of the shared
+// environment builder used for all provider commands.
+priv fn checkout_vars() -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    let root = absolute(host_env("TICO_ROOT"))
+    if !root.is_empty() { vars.insert("TICO_ROOT", root) }
+    vars
+}

@@ -402,7 +402,7 @@ priv fn checkup_places(c: Checkup, assignments: std.json.Value) -> Map<str, str>
         let bot = string(entry, "bot")
         if !identifier(bot) { continue }
         let folder = if c.base.projects.starts_with("/") { bot_folder(bot_projects(c.base.projects, bot), bot, field(entry, "config")) } else { "" }
-        places.insert(bot, if !folder.is_empty() && bot_present(folder) { folder } else { "" })
+        places.insert(bot, if !folder.is_empty() && install_problem(folder).is_empty() && bot_present(folder) { folder } else { "" })
     }
     places
 }
@@ -443,6 +443,12 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
             let folder = bot_folder(bot_projects(c.base.projects, bot), bot, cfg)
+            let issue = install_problem(folder)
+            if !issue.is_empty() {
+                item = command_row(item, "repository_present", .Bool(false))
+                entries.push(command_row(item, "repository_problem", .Str(issue)))
+                continue
+            }
             present = bot_present(folder)
             if present { item = words_row(c.facts.words, folder, field(c.grants, bot), fact_row(c.facts, folder, item)) }
         }
