@@ -991,6 +991,15 @@ def held_in(place, path):
     return files, look("ls-files", "--stage"), look("status", "--porcelain", "--untracked-files=all"), place.head(path)
 
 
+def cut_down(child):
+    """Kills a process with its Git. One that ended just now is refused by macOS, and the wait after this tells."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+
+
 def make_room(place):
     """A worktree with unsaved work makes room, and its task gets back every file, also when that is cut off anywhere."""
     root = place.projects / "sessions/bot-ops"
@@ -1098,7 +1107,7 @@ def make_room(place):
         try:
             child.wait(lasts * 1.1 * moment / 40)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
+            cut_down(child)
         child.wait(20)
         ended["whole" if path.exists() else "moved"] += 1
         assert saved() if not path.exists() else held_in(place, path) == whole, moment
@@ -1123,7 +1132,7 @@ def make_room(place):
         try:
             child.wait(lasts * 1.1 * moment / 40)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
+            cut_down(child)
         child.wait(20)
         said = place.task("t-1")
         if said.get("problem"):
