@@ -42,7 +42,7 @@ class Mute(Broken):
             return None
         if mode == "refusing":
             return self.reply(503, b"<html>Bad gateway</html>", "text/html")
-        if path.endswith("/events"):
+        if Hub.point(path) == "events":
             with proxy.guard:
                 proxy.passed.append((path.split("/")[1], len(json.loads(raw)["events"])))
         return self.reply(*self.ask(raw))
