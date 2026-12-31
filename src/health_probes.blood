@@ -26,9 +26,10 @@ priv struct Ran {
     wrong: str = ""
 }
 
-priv fn probe_run(program: str, args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Clock, std.sys.Process } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.clone()
+// As the user of now. Without one the program keeps the runner's own rights.
+priv fn probe_run(program: str, args: Vec<str>, vars: Map<str, str>, seconds: u64) -> Ran needs { Local, std.sys.Clock, std.sys.Process } {
+    let cmd = bot_command(program, args)
+    cmd.env = .Some(environment_text(vars).split("\n"))
     cmd.timeout_ns = seconds * 1000000000
     let began = std.time.wall_ns()
     let done = std.sys.Process.run(cmd) catch {
@@ -63,7 +64,7 @@ priv fn probe_words(text: str) -> str {
 
 // The full ID of an image that is here, the likeliest to hold `true` first. An
 // ID cannot be pulled when its image has gone.
-priv fn probe_image(listed: str, wanted: str) -> str {
+priv fn container_image(listed: str, wanted: str) -> str {
     let names: Vec<str> = []
     let ids: Vec<str> = []
     for line in listed.split("\n") {
@@ -101,26 +102,27 @@ priv fn docker_trouble(ran: Ran, seconds: u64) -> Option<Probed> {
 }
 
 priv fn probe_container(wanted: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let docker = runner.catalog.locate("docker", runner.catalog.search_order(host_env("PATH"), ""))
+    let vars = safe_vars()
+    let docker = runner.catalog.locate("docker", runner.catalog.search_order(vars.lookup("PATH") ?? "", ""))
     if docker.is_empty() { return .None }
-    let listed = probe_run(docker, ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"], 10)
+    let listed = probe_run(docker, ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"], vars, 10)
     if docker_trouble(listed, 10) is .Some(trouble) { return .Some(trouble) }
     // A client without a daemon is no container trouble.
     if listed.code != 0 { return .None }
-    let image = probe_image(listed.out, wanted)
+    let image = container_image(listed.out, wanted)
     if image.is_empty() { return .Some(Probed {}) }
     // A wedged daemon leaves earlier ones behind. Only this label is touched.
-    let old = probe_run(docker, ["ps", "-aq", "--filter", "label=$PROBE_LABEL"], 10)
+    let old = probe_run(docker, ["ps", "-aq", "--filter", "label=$PROBE_LABEL"], vars, 10)
     if docker_trouble(old, 10) is .Some(trouble) { return .Some(trouble) }
     let clear: Vec<str> = ["rm", "-fv"]
     for id in old.out.split("\n") { if identifier(id.trim()) { clear.push(id.trim().clone()) } }
     if clear.len() > 2 {
-        if docker_trouble(probe_run(docker, clear, 20), 20) is .Some(trouble) { return .Some(trouble) }
+        if docker_trouble(probe_run(docker, clear, vars, 20), 20) is .Some(trouble) { return .Some(trouble) }
     }
     let name = "tico-probe-${short_line(random_name(), 8)}"
-    let ran = probe_run(docker, ["run", "--rm", "--name", name.clone(), "--label", PROBE_LABEL.clone(), "--network", "none", "--entrypoint", "true", image], 20)
+    let ran = probe_run(docker, ["run", "--rm", "--name", name.clone(), "--label", PROBE_LABEL.clone(), "--network", "none", "--entrypoint", "true", image], vars, 20)
     if ran.state == "late" {
-        let _ = probe_run(docker, ["rm", "-fv", name], 20)
+        let _ = probe_run(docker, ["rm", "-fv", name], vars, 20)
         return .Some(Probed { ok: false, error: "a container did not start within 20 s" })
     }
     if docker_trouble(ran, 20) is .Some(trouble) { return .Some(trouble) }
@@ -195,13 +197,23 @@ priv fn browser_outcome(ran: Ran) -> Probed {
 }
 
 priv fn probe_browser(set: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let program = installed_chromium(set, host_env("HOME"))
-    let here = std.sys.Fs.resolve(".") ?? ""
+    // A browser has no business with the runner's rights, and in the image a
+    // bot may have changed it.
+    let was = Local.act(CHECK_USER)
+    let ran = probe_chromium(set)
+    Local.act_back(was)
+    ran
+}
+
+priv fn probe_chromium(set: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let vars = real_inherited()
+    let program = installed_chromium(set, vars.lookup("HOME") ?? "")
+    let here = if Local.users_acting() == 0 { std.sys.Fs.resolve(".") ?? "" } else { users_told(1) }
     if program.is_empty() || !here.starts_with("/") { return .None }
-    // This is the private state folder. A copy cut off by a crash goes first.
+    // This is a private folder. A copy cut off by a crash goes first.
     let folder = "$here/$PROBE_FOLDER"
     if is_present(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
-    let ran = probe_run(program, ["--user-data-dir=$folder", "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", "about:blank"], 30)
+    let ran = probe_run(program, ["--user-data-dir=$folder", "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", "about:blank"], vars, 30)
     if is_present(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
     .Some(browser_outcome(ran))
 }
@@ -234,6 +246,8 @@ priv fn health_probes() -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.
     let ask = json(input())
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
     if !trouble.is_empty() { return give_up("this computer could not be checked: $trouble") }
+    let refused = users_begin(string(ask, "projects"), "")
+    if !refused.is_empty() { return give_up(refused) }
     let failing = texts(field(ask, "failing"))
     for name in texts(field(ask, "checks")) {
         let began = (std.time.wall_ns() / 1000).to_u64()
@@ -262,17 +276,18 @@ priv struct ProbeDesk {
     token: str = ""
     runner: str = ""
     root: str = ""
+    projects: str = ""
     run: RealRun = RealRun {}
     asked: Vec<str> = []
     due: Map<str, u64> = []
     found: Map<str, std.json.Value> = []
 }
 
-priv fn open_probe_desk(config: std.json.Value, root: str, live: bool) -> ProbeDesk needs { Local } {
+priv fn open_probe_desk(config: std.json.Value, projects: str, root: str, live: bool) -> ProbeDesk needs { Local } {
     if !live || !root.starts_with("/") { return ProbeDesk {} }
     // One old setting turns all three off.
     let on = host_env("TICO_RUNNER_CONTAINER_PROBE") != "off"
-    ProbeDesk { on, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"), root: root.clone() }
+    ProbeDesk { on, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"), root: root.clone(), projects: projects.clone() }
 }
 
 priv fn probe_desk_shut(mut d: ProbeDesk) needs { Local } {
@@ -330,6 +345,7 @@ priv fn probe_desk_tick(mut d: ProbeDesk, snapshot: std.json.Value, open: bool, 
     let ask = std.json.object()
     ask.push("url", .Str(d.url.clone()))
     ask.push("token", .Str(d.token.clone()))
+    ask.push("projects", .Str(d.projects.clone()))
     ask.push("checks", json(std.json.encode(checks)))
     ask.push("failing", json(std.json.encode(failing)))
     ask.push("bots", json(std.json.encode(hosted_here(snapshot, d.runner))))
@@ -338,7 +354,7 @@ priv fn probe_desk_tick(mut d: ProbeDesk, snapshot: std.json.Value, open: bool, 
     // A fixture stands in for GitHub on this computer and nowhere else.
     let stand_in = host_env("TICO_FIXTURE_GITHUB")
     ask.push("github", .Str(if stand_in.starts_with("http://127.0.0.1:") { stand_in } else { GITHUB_API.clone() }))
-    let vars = real_inherited()
+    let vars = pass_vars()
     for name in ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"] {
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
@@ -363,8 +379,8 @@ priv fn probe_readiness(d: ProbeDesk, root: str, ready: std.json.Value) -> std.j
 
 test "the image to start is a known small one, the one asked for, or the first with a name" {
     let listed = "sha256:1 custom/app:1\nsha256:2 <none>:<none>\nsha256:3 alpine:3\nsha256:4 busybox:1\n"
-    assert probe_image(listed, "") == "sha256:4" && probe_image(listed, "custom/app:1") == "sha256:1" && probe_image(listed, "gone:1").is_empty()
-    assert probe_image("sha256:1 custom/app:1\n", "") == "sha256:1" && probe_image("sha256:2 <none>:<none>\n", "").is_empty() && probe_image("", "").is_empty()
+    assert container_image(listed, "") == "sha256:4" && container_image(listed, "custom/app:1") == "sha256:1" && container_image(listed, "gone:1").is_empty()
+    assert container_image("sha256:1 custom/app:1\n", "") == "sha256:1" && container_image("sha256:2 <none>:<none>\n", "").is_empty() && container_image("", "").is_empty()
 }
 
 test "a container that was made counts as started and a vanished image says nothing" {

@@ -27,6 +27,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/capability.h>
+#include <sys/fsuid.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -42,6 +43,10 @@ int dev_own_group(pid_t pid); /* src/host.c */
 /* The users of the bots, in users.c. */
 int32_t dev_users_on(void);
 int dev_users_foreign(uint32_t owner);
+uint32_t dev_users_acting(void);
+
+/* Whose files this process makes and may change now. */
+static uid_t file_user(void) { return dev_users_acting() ? (uid_t)dev_users_acting() : geteuid(); }
 
 /* The first group acts only on a private slot or a child created in the call. */
 
@@ -339,7 +344,7 @@ static int survey_at(int parent, const char *leaf, const char *path, struct surv
     struct stat around;
     if (fstat(parent, &around)) return 0;
     s->device = root->st_dev;
-    s->owner = geteuid();
+    s->owner = file_user();
     if (around.st_dev != root->st_dev || mounted_below(path)) s->blockers |= MOUNTED;
     survey_entry(parent, leaf, 0, s);
     return 1;
@@ -401,7 +406,12 @@ static int32_t held_now(const char *path, size_t n) {
         int pid = openat(dirfd(all), entry->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         struct stat info;
         if (pid < 0) continue;
-        int mine = !fstat(pid, &info) && info.st_uid == geteuid() && !service_manager(pid);
+        int known = !fstat(pid, &info), mine = known && info.st_uid == file_user();
+        /* Where the runner is no root, only a bot's own user sees where its
+         * programs work. */
+        int other = known && !mine && dev_users_on() == 2 && dev_users_acting() && dev_users_foreign(info.st_uid);
+        uid_t before = other ? (uid_t)setfsuid(info.st_uid) : 0;
+        mine = (mine || other) && !service_manager(pid);
         static const char *const links[] = {"cwd", "root", "exe"};
         for (int i = 0; i < 3 && answer != 1; ++i) {
             int used = link_below(pid, links[i], full, size);
@@ -428,6 +438,7 @@ static int32_t held_now(const char *path, size_t n) {
             }
             fclose(maps);
         } else if (map >= 0) close(map);
+        if (other) setfsuid(before);
         close(pid);
     }
     closedir(all);
@@ -460,7 +471,7 @@ static int remove_entry(int parent, const char *name, dev_t device, unsigned dep
     if (!S_ISDIR(info.st_mode)) return !unlinkat(parent, name, 0);
     int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
-    if (fstat(fd, &opened) || opened.st_dev != device || opened.st_ino != info.st_ino || opened.st_uid != geteuid() ||
+    if (fstat(fd, &opened) || opened.st_dev != device || opened.st_ino != info.st_ino || opened.st_uid != file_user() ||
         ((opened.st_mode & 0700) != 0700 && fchmod(fd, 0700))) { close(fd); return 0; }
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return 0; }
@@ -519,7 +530,7 @@ int32_t dev_lock_take(const char *path, size_t n, uint64_t timeout) {
     close(parent);
     if (fd < 0) return -1;
     uint64_t deadline = now_ms() + timeout;
-    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink == 1 && info.st_uid == geteuid())
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_nlink == 1 && info.st_uid == file_user())
         for (;;) {
             if (!flock(fd, LOCK_EX | LOCK_NB)) return fd;
             if ((errno != EWOULDBLOCK && errno != EINTR) || now_ms() >= deadline) break;

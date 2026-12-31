@@ -29,6 +29,8 @@ priv struct ErrorLog {
     masks: Vec<str> = []
     forms: Vec<str> = []
     learn_at: u64 = 0
+    // Bots have users of their own, so what one of them named is not told.
+    apart: bool = false
     // Whether the event stream was there at the last look, and since when not.
     streaming: bool = false
     lost_at: u64 = 0
@@ -87,6 +89,42 @@ priv fn plain_word(word: str) -> str {
     word.clone()
 }
 
+// Git and other programs repeat what a bot named: a branch, a file or a hook's
+// own words. Where bots have users of their own, one must not read another's
+// here. What the runner says itself has none of these marks.
+priv fn runner_words(raw: str) -> str {
+    let line = raw.clone()
+    for mark in ["fatal: ", "error: ", "remote: ", "warning: ", "hint: ", " failed: "] {
+        let (before, after) = cut_at(line, mark)
+        if !after.is_empty() { line = "$before$mark[left out]" }
+    }
+    let bytes: [u8] = line
+    let first = bytes.len()
+    let last: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let quote = b == 39 || b == 34 || b == 96
+        let opens = i == 0 || bytes[i-1] == ' ' || bytes[i-1] == '('
+        if (b == '(' || (quote && opens)) && i < first { first = i }
+        if b == ')' || (quote && !opens) { last = i }
+    }
+    if first == bytes.len() { return line }
+    // One that never ends takes the rest of the line with it.
+    if last <= first { return "${line[0..first]}[left out]" }
+    "${line[0..first]}[left out]${line[last+1..line.len()]}"
+}
+
+test "what a bot named stays out of the runner's lines, however it is written" {
+    assert runner_words("Tico runner: demo: could not ask (500)") == "Tico runner: demo: could not ask [left out]"
+    assert runner_words("Tico runner: demo's pull failed: SALARY") == "Tico runner: demo's pull failed: [left out]"
+    for said in ["Git merge: fatal: SALARY", "cannot use 'x' SALARY' now", "cannot use (a) SALARY) now", "failed for \"SALARY", "cannot (it's SALARY", "error: SALARY fatal: SALARY"] {
+        assert !runner_words("Tico runner: demo: $said").contains("SALARY")
+    }
+    let log = ErrorLog { on: true, apart: true }
+    errors_keep(mut log, "Tico runner: demo: its worktree stays, because Git status failed: fatal: SALARY", 5)
+    assert log.lines.len() == 1 && log.lines[0].ends_with("because Git status failed: [left out]")
+}
+
 // What may be kept of one line, or nothing.
 priv fn trouble_line(raw: str, forms: Vec<str>) -> str {
     if own_lead(raw).is_empty() || !tells_trouble(raw) { return "" }
@@ -112,7 +150,7 @@ priv fn trouble_line(raw: str, forms: Vec<str>) -> str {
 }
 
 priv fn errors_keep(mut log: ErrorLog, raw: str, now_s: u64) {
-    let shown = trouble_line(raw, log.forms)
+    let shown = trouble_line(if log.apart { runner_words(raw) } else { raw.clone() }, log.forms)
     if shown.is_empty() { return }
     let at = std.time.format_rfc3339(std.time.Timestamp { ns: now_s.to_i64() * 1000000000 })
     log.lines.push("$at $shown")

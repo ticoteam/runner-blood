@@ -13,6 +13,8 @@ priv const ROOM_LOW_AGE: u64 = 14400
 // One dependency folder can take a minute to look through.
 priv const ROOM_BUILDS: u64 = 10
 priv const ROOM_WALK: u64 = 500000
+// Seconds for each bot with a user of its own.
+priv const ROOM_SHARE: u64 = 120
 priv const DOCKER_SOCKET: str = "/var/run/docker.sock"
 
 priv struct Clearing {
@@ -41,11 +43,20 @@ priv struct Clearing {
     // Where the AI commands are: the ones in use, new ones and the ones before.
     tools: str = ""
     pass: Sweep = Sweep {}
+    // The folder on the disk that is to get room. `workspace` is one bot's
+    // where each has a user of its own.
+    disk: str = ""
+    // The temporary folder of the user of now, inside the state folder.
+    scratch: str = ""
+    // A bot can make its own checkouts slow to read. The others get their
+    // turn after this moment. Nothing limits it when it is 0.
+    until: u64 = 0
 }
 
 // The runner's own files are never anybody's leftovers, wherever they are.
 priv fn off_limits(c: Clearing, path: str) -> bool {
-    if !c.state.is_empty() && same_folder_line(path, c.state) { return true }
+    let own = !c.scratch.is_empty() && path.starts_with("${c.scratch}/")
+    if !own && !c.state.is_empty() && same_folder_line(path, c.state) { return true }
     if !c.tools.is_empty() && same_folder_line(path, c.tools) { return true }
     for folder in c.own { if folder == path || folder.starts_with("$path/") { return true } }
     false
@@ -56,6 +67,9 @@ test "nothing that holds the runner's state or a program of it may go, and nothi
     for path in ["/w/bot-x.data", "/w/bot-x.data/state", "/w/bot-x.data/state/reserve", "/w/bot-x.data/state/update-trial.json", "/tmp/pip-tools", "/tmp/pip-tools/bin"] { assert off_limits(c, path) }
     for path in ["/w/bot-x.data/site", "/w/bot-x.data/state-2", "/tmp/pip-tool", "/tmp/pip-tools/binary"] { assert !off_limits(c, path) }
     assert !off_limits(Clearing { workspace: "/w" }, "/w/a")
+    c.scratch = "/w/bot-x.data/state/users/one/tmp"
+    assert !off_limits(c, "/w/bot-x.data/state/users/one/tmp/pip-a")
+    for path in ["/w/bot-x.data/state/users/one/tmp", "/w/bot-x.data/state/users/one/home", "/w/bot-x.data/state/users/two/tmp/pip-a"] { assert off_limits(c, path) }
 }
 
 test "no copy of an AI command may go, whether it is in use, new or the one before" {
@@ -106,7 +120,7 @@ priv fn used_cause(folder: str, loose: bool) -> str needs { Local, std.sys.Fs, s
     let held = runner.isolation.Probe.held(folder)
     if held == 0 { return "" }
     if held == 1 || !loose || Local.darwin() == 0 { return "in_use" }
-    let .Some(used) = folders_in_use() else { return "in_use" }
+    let .Some(used) = folders_in_use(0, 0) else { return "in_use" }
     let real = std.sys.Fs.resolve(folder) ?? ""
     if real.is_empty() || used_below(real, used) { "in_use" } else { "" }
 }
@@ -131,8 +145,10 @@ test "programs that start all the time do not make an unused folder look used" {
     }
 }
 
-priv fn has_room(c: Clearing) -> bool needs { runner.isolation.Probe } {
-    let free = runner.isolation.Probe.space(c.workspace, 1)
+// Also when the time for this user is over.
+priv fn has_room(c: Clearing) -> bool needs { std.sys.Clock, runner.isolation.Probe } {
+    if c.until > 0 && wall_s() >= c.until { return true }
+    let free = runner.isolation.Probe.space(c.disk, 1)
     free != std.u64.MAX && free >= c.target
 }
 
@@ -217,7 +233,7 @@ test "a task folder is finished only when every row of it says so" {
 }
 
 // Nothing in the checkout is only here, and the folder is none of its files.
-priv fn build_cause(checkout: str, path: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn build_cause(checkout: str, path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let rest = std.text.strip_prefix(path, "$checkout/") ?? ""
     if rest.is_empty() { return "changed" }
     if !asked_git(checkout, env, ["ls-files", "--", ":(literal)$rest"])?.is_empty() || hides_edits(checkout, env)? { return "unsaved_work" }
@@ -228,7 +244,7 @@ priv fn build_cause(checkout: str, path: str, env: Vec<str>) -> str needs { std.
 }
 
 // The same for a folder that may stand in a checkout below `top`, or in none.
-priv fn scratch_cause(top: str, path: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn scratch_cause(top: str, path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     let at = std.path.parent(path) ?? ""
     while at == top || at.starts_with("$top/") {
         if is_present("$at/.git") { return build_cause(at, path, env) catch { Kept { .. } => "git_unreadable" } }
@@ -366,7 +382,7 @@ priv fn generated_project(project: str, name: str) -> bool needs { std.sys.Fs } 
 
 // Projects stand in the data folder or up to two folders below it. What a link
 // there leads to is in somebody's use.
-priv fn find_builds(project: str, depth: u64, mut found: Vec<Built>, mut linked: Vec<str>) needs { std.sys.Fs } {
+priv fn find_builds(project: str, depth: u64, mut found: Vec<Built>, mut linked: Vec<str>) needs { Local, std.sys.Fs } {
     for item in std.sys.Fs.list(project) ?? [] {
         let path = "$project/${item.name}"
         if item.kind is .Symlink {
@@ -380,8 +396,14 @@ priv fn find_builds(project: str, depth: u64, mut found: Vec<Built>, mut linked:
     }
 }
 
+// Without such a folder the hub is not asked about the bots.
+priv fn keeps_data(workspace: str) -> bool needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(workspace) ?? [] { if !data_owner(entry.name).is_empty() { return true } }
+    false
+}
+
 priv fn clear_builds(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
-    if Local.darwin() != 0 { return }
+    if Local.darwin() != 0 || !keeps_data(c.workspace) { return }
     let .Some(homes) = homes_here(c) else { return }
     let found: Vec<Built> = []
     let linked: Vec<str> = []
@@ -448,7 +470,7 @@ priv fn far_origin(url: str) -> bool {
 }
 
 // Why a checkout stays, or nothing when its origin has all there is in it.
-priv fn checkout_cause(repo: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn checkout_cause(repo: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if !is_present("$repo/.git") { return "bare_repository" }
     if !is_folder("$repo/.git") { return "linked_worktree" }
     let top = asked_git(repo, env, ["rev-parse", "--show-toplevel"])?
@@ -481,7 +503,7 @@ test "only an address on another computer counts as a second home" {
 
 priv fn clear_departed(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     // Only Linux can say whether a program still has something open in there.
-    if Local.darwin() != 0 { return }
+    if Local.darwin() != 0 || !keeps_data(c.workspace) { return }
     let .Some(homes) = homes_here(c) else { return }
     for entry in std.sys.Fs.list(c.workspace) ?? [] {
         let owner = data_owner(entry.name)
@@ -533,12 +555,12 @@ priv fn tool_temp(name: str) -> bool {
     false
 }
 
-priv fn clear_temps(mut c: Clearing) needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+priv fn clear_temps(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     if c.since == 0 || Local.darwin() != 0 { return }
     let age = if c.low { ROOM_LOW_AGE } else { ROOM_DAY }
     // A running turn may still count on what was there when it began.
     let cutoff = std.num.min<u64>(c.now - age, c.since)
-    let device = runner.isolation.Probe.space(c.workspace, 2)
+    let device = runner.isolation.Probe.space(c.disk, 2)
     let done: Vec<str> = []
     for temp in c.temps {
         let root = std.sys.Fs.resolve(temp) ?? ""
@@ -546,8 +568,10 @@ priv fn clear_temps(mut c: Clearing) needs { Local, std.sys.Fs, std.sys.Process,
         done.push(root.clone())
         for entry in std.sys.Fs.list(root) ?? [] {
             let path = "$root/${entry.name}"
-            if entry.kind is .Symlink || entry.name.starts_with(".") || same_folder_line(path, c.workspace) { continue }
+            if entry.kind is .Symlink || entry.name.starts_with(".") || same_folder_line(path, c.disk) { continue }
             if !tool_temp(entry.name) && !(is_folder(path) && runner.worktrees.cache_folder(path, entry.name)) { continue }
+            // Everybody's temporary files lie beside each other.
+            if Local.users_on() != 0 && look_over(path).bits / 64 % 2 == 1 { continue }
             if c.low && has_room(c) { return }
             take_away(mut c, "tmp", path, path, cutoff, false)
         }
@@ -602,20 +626,20 @@ priv fn clear_docker(mut c: Clearing) needs { Local, std.sys.Fs, std.sys.Process
         if is_present(DOCKER_SOCKET) { disk_note(mut c.pass, "docker_build_cache", "shared_builder", 0) }
         return
     }
-    let path = empty_or(host_env("PATH"), "/usr/bin:/bin")
+    let path = safe_path(empty_or(host_env("PATH"), "/usr/bin:/bin"))
     let docker = runner.catalog.locate("docker", runner.catalog.search_order(path, ""))
     if docker.is_empty() { return }
-    let before = runner.isolation.Probe.space(c.workspace, 1)
+    let before = runner.isolation.Probe.space(c.disk, 1)
     let cmd = std.sys.command(docker)
     cmd.args = ["builder", "prune", "-af", "--filter", "until=1h"]
     cmd.cwd = "/"
     cmd.timeout_ns = 60000000000
-    let env: Vec<str> = ["PATH=$path", "HOME=${empty_or(c.home, "/")}", "LC_ALL=C", "DOCKER_HOST=unix://$DOCKER_SOCKET", "BUILDX_BUILDER=default"]
+    let env: Vec<str> = ["PATH=$path", "HOME=${if c.home.is_empty() || Local.users_safe(c.home) != 1 { "/" } else { c.home.clone() }}", "LC_ALL=C", "DOCKER_HOST=unix://$DOCKER_SOCKET", "BUILDX_BUILDER=default"]
     let config = host_env("DOCKER_CONFIG")
-    if !config.is_empty() { env.push("DOCKER_CONFIG=$config") }
+    if !config.is_empty() && Local.users_safe(config) == 1 { env.push("DOCKER_CONFIG=$config") }
     cmd.env = .Some(env)
     let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return }
-    let after = runner.isolation.Probe.space(c.workspace, 1)
+    let after = runner.isolation.Probe.space(c.disk, 1)
     if before != std.u64.MAX && after != std.u64.MAX && after > before { disk_note(mut c.pass, "docker_build_cache", "", after - before) }
 }
 
@@ -639,7 +663,7 @@ priv struct IdleTree {
 // Why an idle task's worktree must stay, or nothing when all of it is saved
 // elsewhere. A new task may take the place of one with unsaved work, which then
 // goes into Git. On a full disk nothing is written, so such a one stays.
-priv fn idle_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn idle_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let why = spare_refusal(path, task, common, env)?
     if !why.is_empty() { return why }
     let own = git_folder(path, env)
@@ -675,7 +699,7 @@ priv fn idle_cause(c: Clearing, tree: IdleTree) -> str needs { Local, std.sys.Fs
     why
 }
 
-priv fn clear_idle(mut c: Clearing) needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+priv fn clear_idle(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     let root = "${c.workspace}/sessions"
     if !is_folder(root) { return }
     let idle: Vec<IdleTree> = []
@@ -718,7 +742,7 @@ priv fn volumes_here(c: Clearing) -> Vec<Measured> needs { std.sys.Fs, runner.is
     let devices: Vec<u64> = []
     let temp = if c.temps.is_empty() { "" } else { c.temps[0].clone() }
     let names: Vec<str> = ["workspace", "home", "tmp", "docker"]
-    let paths: Vec<str> = [c.workspace.clone(), c.home.clone(), temp, "/var/lib/docker"]
+    let paths: Vec<str> = [c.disk.clone(), c.home.clone(), temp, "/var/lib/docker"]
     for i in 0..names.len() {
         if paths[i].is_empty() { continue }
         let device = runner.isolation.Probe.space(paths[i], 2)
@@ -731,7 +755,7 @@ priv fn volumes_here(c: Clearing) -> Vec<Measured> needs { std.sys.Fs, runner.is
 }
 
 priv fn room_report(c: Clearing, low: u64, before: u64, volumes: Vec<Measured>) -> std.json.Value needs { runner.isolation.Probe } {
-    let after = runner.isolation.Probe.space(c.workspace, 1)
+    let after = runner.isolation.Probe.space(c.disk, 1)
     if after == std.u64.MAX { after = before }
     let told: Vec<str> = []
     for item in volumes {
@@ -753,38 +777,127 @@ priv fn room_report(c: Clearing, low: u64, before: u64, volumes: Vec<Measured>) 
     out.finish()
 }
 
+// Whose folders one pass looks at, one user after the other. The runner is the
+// first and has no name.
+priv struct RoomUser {
+    name: str = ""
+    workspace: str = ""
+    home: str = ""
+    scratch: str = ""
+    slow: bool = false
+}
+
+// Without users the runner looks at everything itself. Otherwise it does so as
+// the user that may have planted something there, and never with its own rights.
+priv fn room_users(shared: str, home: str) -> Vec<RoomUser> needs { Local } {
+    let on = Local.users_on()
+    let found: Vec<RoomUser> = [RoomUser { workspace: if on == 0 { shared.clone() } else { "" }, home: home.clone() }]
+    let i: u64 = 0
+    loop {
+        let there = Local.act_next(i)
+        if there == 0 { break }
+        i += 1
+        if there != 1 || Local.users_acting() == 65534 { continue }
+        let scratch = users_told(1)
+        let parts = scratch.split("/")
+        if parts.len() < 3 { continue }
+        let name = parts[parts.len()-2].clone()
+        // In the image all bots are one user, and this name stands for it.
+        let all = on == 2 && name == CHECK_USER
+        if on == 2 && !name.starts_with(".") { continue }
+        let user = RoomUser { name: name.clone(), scratch }
+        if all || !name.starts_with(".") {
+            user.workspace = bot_projects(shared, name)
+            user.home = users_told(0)
+        }
+        found.push(user)
+    }
+    let _ = Local.act("")
+    found
+}
+
+// The caches in one home folder, cleaned by a child that is its user.
+priv fn home_cleaned(home: str) -> std.json.Value needs { Local, std.sys.Process } {
+    let clean = bot_command(own_program(), ["housekeeping", "disk"])
+    clean.env = .Some(environment_text(real_inherited()).split("\n"))
+    clean.cwd = home.clone()
+    clean.timeout_ns = 300000000000
+    let done = std.sys.Process.run(clean) catch { _ => return .Null }
+    json(done.stdout.trim())
+}
+
+priv fn room_enter(mut c: Clearing, who: RoomUser, temps: Vec<str>) needs { Local, std.sys.Clock } {
+    c.workspace = who.workspace.clone()
+    c.home = who.home.clone()
+    c.scratch = who.scratch.clone()
+    c.temps = temps.clone()
+    if !who.scratch.is_empty() { c.temps.push(who.scratch.clone()) }
+    c.env = folder_alone()
+    for i in 0..c.env.len() { if c.env[i].starts_with("HOME=") { c.env[i] = "HOME=${empty_or(work_setting("HOME"), "/")}" } }
+    c.until = if Local.users_on() == 0 { 0 } else { wall_s() + ROOM_SHARE }
+}
+
+// All that one user has which can go before Docker's cache and idle sessions.
+priv fn clear_first(mut c: Clearing, level: str) needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !c.workspace.is_empty() {
+        if c.low { clear_departed(mut c) }
+        clear_builds(mut c)
+        if c.low { clear_finished(mut c) }
+    }
+    if c.low && !has_room(c) || c.daily && level == "daily" { clear_temps(mut c) }
+    // On a low disk the run loop has those caches cleaned by itself.
+    if !c.daily || !c.home.starts_with("/") || c.home == "/" { return }
+    let (at_home, _, _) = runner.worktrees.disk_state(c.home)
+    if at_home != "daily" { return }
+    if Local.users_on() != 0 { caches_told(mut c.pass, home_cleaned(c.home)) }
+    else if (std.sys.Fs.resolve(".") ?? "") == c.home { caches_told(mut c.pass, json(runner.worktrees.clean_home())) }
+}
+
 // Started by the run loop alone, in the home folder, with the hub's address and
-// token and what is at work on its input. It prints what the hub should hear,
-// or an empty object when nothing happened that is worth a word.
+// token and what is at work on its input. Where bots have users of their own
+// it starts in the state folder, from which it learns who they are. It prints
+// what the hub should hear, or an empty object when nothing happened that is
+// worth a word.
 priv fn room_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let ask = json(input())
-    let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
+    let shared = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
-    if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the projects' disk could not be cleaned: $trouble") }
-    let (level, total, before) = runner.worktrees.disk_state(workspace)
+    if !trouble.is_empty() || !shared.starts_with("/") || shared == "/" { return give_up("the projects' disk could not be cleaned: $trouble") }
+    let refused = users_begin(shared, "")
+    if !refused.is_empty() { return give_up(refused) }
+    let (level, total, before) = runner.worktrees.disk_state(shared)
     if level == "unknown" { return give_up("the size of the projects' disk is not known") }
     let (low, _) = runner.worktrees.disk_marks(total)
     let home = std.sys.Fs.resolve(string(ask, "home")) ?? ""
-    let c = Clearing { workspace, home, runner: string(ask, "runner"), low: level == "low", daily: flag(ask, "daily"), cloud: flag(ask, "cloud"),
-        target: low + 5368709120, now: wall_s(), since: moment(ask, "since"), temps: texts(field(ask, "temps")), busy: texts(field(ask, "busy")),
-        held: texts(field(ask, "held")), bots: texts(field(ask, "bots")), env: folder_alone() }
+    let temps = texts(field(ask, "temps"))
+    let c = Clearing { workspace: shared.clone(), disk: shared.clone(), home: home.clone(), runner: string(ask, "runner"), low: level == "low", daily: flag(ask, "daily"),
+        cloud: flag(ask, "cloud"), target: low + 5368709120, now: wall_s(), since: moment(ask, "since"), temps: temps.clone(), busy: texts(field(ask, "busy")),
+        held: texts(field(ask, "held")), bots: texts(field(ask, "bots")) }
     c.state = std.sys.Fs.resolve(string(ask, "state")) ?? string(ask, "state")
     c.tools = std.sys.Fs.resolve(string(ask, "tools")) ?? string(ask, "tools")
     for folder in texts(field(ask, "own")) { c.own.push(std.sys.Fs.resolve(folder) ?? folder.clone()) }
     let volumes = volumes_here(c)
     caches_told(mut c.pass, field(ask, "caches"))
-    if c.low { clear_departed(mut c) }
-    clear_builds(mut c)
-    if c.low { clear_finished(mut c) }
-    if c.low && !has_room(c) || c.daily && level == "daily" { clear_temps(mut c) }
-    // On a low disk the run loop has those caches cleaned by itself.
-    let here = std.sys.Fs.resolve(".") ?? ""
-    if c.daily && !c.home.is_empty() && here == c.home && here != "/" {
-        let (at_home, _, _) = runner.worktrees.disk_state(c.home)
-        if at_home == "daily" { caches_told(mut c.pass, json(runner.worktrees.clean_home())) }
+    let users = room_users(shared, home)
+    for i in 0..users.len() {
+        let was = Local.act(users[i].name)
+        room_enter(mut c, users[i], temps)
+        clear_first(mut c, level)
+        users[i].slow = c.until > 0 && wall_s() >= c.until
+        Local.act_back(was)
     }
+    c.home = home.clone()
+    c.until = 0
     if c.low && !has_room(c) { clear_docker(mut c) }
-    if c.low && !has_room(c) { clear_idle(mut c) }
+    if c.low && !has_room(c) {
+        for who in users {
+            if who.workspace.is_empty() || who.slow { continue }
+            let was = Local.act(who.name)
+            room_enter(mut c, who, temps)
+            clear_idle(mut c)
+            Local.act_back(was)
+        }
+    }
     let report = if c.low || c.pass.removed > 0 { room_report(c, low, before, volumes).encode() } else { "{}" }
     if output(report) { 0 } else { 1 }
 }

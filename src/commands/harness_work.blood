@@ -11,6 +11,13 @@ namespace runner
 //   <tools>/bin/<command>    leads through `current` to its program
 //
 // The old runner keeps the same places, so either one can take over.
+//
+// Where bots have users of their own, a user that is no bot runs npm and the
+// install scripts, in a new folder lent to it. The runner then takes the whole
+// folder back, so every bot can run a command and none can change it.
+priv const TOOLS_USER: str = ".tools"
+// Names a folder that is lent, for a runner that stops before it is back.
+priv const LENT: str = "harness-lent"
 priv const COPY_MARK: str = ".tico-checked"
 priv const HARNESS_LOOK_MS: u64 = 60000
 // Longer than all that the child may wait for, one after the other.
@@ -95,6 +102,7 @@ priv fn copy_point(tools: str, id: str, copy: str) -> str needs { Local, std.sys
         return "the new copy is not whole"
     }
     std.sys.Fs.make_dir_all("$tools/bin") catch { std.sys.IoError { .. } => return "the folder $tools/bin could not be made" }
+    if Local.users_open("$tools/bin") != 1 { return "the agents' users cannot reach $tools/bin" }
     if Local.point("$tools/bin", exe, "../$id/current/$bin") != 1 { return "$tools/bin/$exe could not be replaced" }
     let name = copy[root.len()+1..copy.len()].clone()
     if Local.point(root, "current", name) != 1 { return "$root/current could not be replaced" }
@@ -193,9 +201,15 @@ priv fn harness_round(mut host: HarnessHost, mut checkup: Checkup, pool: Pool, j
     let order = runner.commands.harness_ask(mut host.tools, harness_users(pool, jobs, accounts, checkup, active))
     let .Some(ask) = order else { return changed }
     let words: Vec<str> = ["harness-work"]
-    let whole = command_row(ask, "tools", .Str(host.work.base.tools.clone()))
+    let whole = command_row(command_row(ask, "tools", .Str(host.work.base.tools.clone())), "projects", .Str(host.work.base.projects.clone()))
+    let vars = work_vars()
+    if Local.users_on() != 0 {
+        // Only the runner itself gives out a user.
+        Local.act_back(Local.act(TOOLS_USER))
+        vars.insert(BOT_USERS.clone(), users_range())
+    }
     let limit = if string(ask, "kind") == "check" { HARNESS_CHECK_MS } else { HARNESS_INSTALL_MS }
-    host.work.busy = real_run_open(mut host.work.run, own_program(), words, host.work.base.root, work_vars(), whole.encode(), now + limit)
+    host.work.busy = real_run_open(mut host.work.run, own_program(), words, host.work.base.root, vars, whole.encode(), now + limit)
     if !host.work.busy { runner.commands.harness_answer(mut host.tools, work_error("it could not be started")) }
     changed
 }
@@ -234,11 +248,28 @@ priv fn last_words(text: str) -> str {
     std.text.join(kept, " | ")
 }
 
-priv fn copy_child(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { std.sys.Process } {
+// What the child works with. Without users both folders are the same.
+priv struct WorkPlace {
+    vars: Map<str, str> = []
+    // Where the runner puts what it fetched itself.
+    own: str = ""
+    // Where the commands run.
+    theirs: str = ""
+    state: str = ""
+}
+
+// Not one of these commands gets the runner's rights where bots have users.
+priv fn copy_child(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { Local, std.sys.Process } {
+    let was = Local.act(TOOLS_USER)
+    let said = copy_command(exe, args, vars, cwd, seconds)
+    Local.act_back(was)
+    said
+}
+
+priv fn copy_command(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { Local, std.sys.Process } {
     let parts = exe.split("/")
     let name = parts[parts.len()-1].clone()
-    let c = std.sys.command(exe)
-    c.args = args.clone()
+    let c = bot_command(exe, args)
     c.env = .Some(environment_text(vars).split("\n"))
     c.cwd = cwd.clone()
     c.timeout_ns = seconds * 1000000000
@@ -258,24 +289,27 @@ priv fn work_program(name: str, vars: Map<str, str>) -> str needs { std.sys.Fs }
 }
 
 // Which version a copy answers with. Empty when it does not start.
-priv fn copy_answer(id: str, program: str, vars: Map<str, str>, scratch: str) -> str
-    needs { std.sys.Fs, std.sys.Process } {
-    let own = settings_copy(vars)
+priv fn copy_answer(id: str, program: str, at: WorkPlace) -> str
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let own = settings_copy(at.vars)
     let extra = runner.catalog.manifest_environment(id)
     for name in extra.keys_view() { own.insert(name.clone(), extra.lookup(name) ?? "") }
     // Antigravity unpacks itself into the temporary folder and leaves it there.
-    let place = "$scratch/try-$id"
-    drop_tree(place)
-    if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return "" }
+    let place = "${at.theirs}/try-$id"
+    let was = Local.act(TOOLS_USER)
+    let ready = drop_tree(place) && (try std.sys.Fs.create_dir_mode(place, 448)) is .Ok(_)
+    Local.act_back(was)
+    if !ready { return "" }
     own.insert("TMPDIR", place.clone())
     let said = copy_child(program, runner.catalog.version_arguments(id), own, place, 60)
-    drop_tree(place)
+    let before = Local.act(TOOLS_USER)
+    let _ = drop_tree(place)
+    Local.act_back(before)
     if said.why.is_empty() { runner.catalog.release_text(said.out) } else { "" }
 }
 
-priv fn change_mode(path: str, mode: str) -> bool needs { std.sys.Process } {
-    let c = std.sys.command("/bin/chmod")
-    c.args = ["-R", mode.clone(), path.clone()]
+priv fn change_mode(path: str, mode: str) -> bool needs { Local, std.sys.Process } {
+    let c = bot_command("/bin/chmod", ["-R", mode.clone(), path.clone()])
     c.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     c.timeout_ns = 60000000000
     let _ = std.sys.Process.run(c) catch { _ => return false }
@@ -283,7 +317,7 @@ priv fn change_mode(path: str, mode: str) -> bool needs { std.sys.Process } {
 }
 
 // True once nothing is there. A sealed copy has to be opened first.
-priv fn drop_tree(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn drop_tree(path: str) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
     if !is_present(path) { return true }
     if !is_folder(path) { return (try std.sys.Fs.remove(path)) is .Ok(_) }
     if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return true }
@@ -295,7 +329,7 @@ priv fn drop_tree(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
 // `keep`. A whole copy of the wanted version is kept and returned: an earlier
 // process made it and was stopped before the switch.
 priv fn clear_copies(root: str, bin: str, keep: str, leave: bool, wanted: str) -> (str, bool)
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process } {
     let found = ""
     let clean = true
     let now = std.sys.Fs.resolve("$root/current") ?? ""
@@ -332,17 +366,17 @@ priv fn fetch_problem(status: i32) -> str {
 }
 
 // The newest release that the maker offers, or why it is not known.
-priv fn newest_release(install: std.json.Value, vars: Map<str, str>, scratch: str) -> WorkSaid
+priv fn newest_release(install: std.json.Value, at: WorkPlace) -> WorkSaid
     needs { Local, std.sys.Fs, std.sys.Process } {
     if string(install, "method") == "npm" {
-        let npm = work_program("npm", vars)
+        let npm = work_program("npm", at.vars)
         if npm.is_empty() { return WorkSaid { why: NO_NPM.clone() } }
         let words: Vec<str> = ["view", string(install, "package"), "version"]
-        let said = copy_child(npm, words, npm_vars(vars), scratch, 60)
+        let said = copy_child(npm, words, npm_vars(at.vars), at.theirs, 60)
         if said.why.is_empty() { said.out = runner.catalog.release_text(said.out) }
         return said
     }
-    let file = "$scratch/newest"
+    let file = "${at.own}/newest"
     let status = Local.fetch(string(install, "latest_url"), file, choose_trust().path, 1000000)
     let why = fetch_problem(status)
     let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -359,36 +393,80 @@ priv fn npm_vars(vars: Map<str, str>) -> Map<str, str> {
 }
 
 // Put one release into an empty folder. Empty when it worked.
-priv fn fill_copy(install: std.json.Value, copy: str, version: str, vars: Map<str, str>) -> str
+priv fn fill_copy(install: std.json.Value, copy: str, version: str, at: WorkPlace) -> str
     needs { Local, std.sys.Fs, std.sys.Process } {
     if string(install, "method") == "npm" {
-        let npm = work_program("npm", vars)
+        let npm = work_program("npm", at.vars)
         if npm.is_empty() { return NO_NPM.clone() }
         let pack = string(install, "package")
         let wanted = if version.is_empty() { "latest" } else { version.clone() }
         let words: Vec<str> = ["install", "--prefix", copy.clone(), "--no-audit", "--no-fund", "--loglevel=error", "$pack@$wanted"]
-        return copy_child(npm, words, npm_vars(vars), copy, 900).why
+        return copy_child(npm, words, npm_vars(at.vars), copy, 900).why
     }
     if !version.is_empty() { return "this harness's installer only installs the newest release, so it cannot be moved to $version" }
     for tool in rows(field(install, "requires")) {
         let name = tool.as_str() ?? ""
-        if work_program(name, vars).is_empty() { return "$name is not installed on this computer, and this harness needs it" }
+        if work_program(name, at.vars).is_empty() { return "$name is not installed on this computer, and this harness needs it" }
     }
-    let script = "$copy/install.sh"
+    let script = "${at.own}/install.sh"
     let why = fetch_problem(Local.fetch(string(install, "url"), script, choose_trust().path, 1000000))
     if !why.is_empty() { return why }
     let bytes = std.sys.Fs.read(script) catch { std.sys.IoError { .. } => return "download failed" }
     if !script_accepts(bytes, string(install, "sha256")) { return "the install script does not match its pinned checksum" }
-    let own = settings_copy(vars)
+    if at.theirs != at.own {
+        script = "${at.theirs}/install.sh"
+        let was = Local.act(TOOLS_USER)
+        let written = (try std.sys.write_text(script, std.text.from_utf8_slice(bytes) ?? "exit 1")) is .Ok(_)
+        Local.act_back(was)
+        if !written { return "the install script could not be kept" }
+    }
+    let own = settings_copy(at.vars)
     own.insert("NO_COLOR", "1")
     own.insert(string(install, "prefix_env"), copy.clone())
     let words: Vec<str> = [script.clone()]
-    let said = copy_child("/bin/sh", words, own, copy, 900)
-    discard(script)
-    said.why
+    copy_child("/bin/sh", words, own, copy, 900).why
 }
 
-priv fn stage_copy(ask: std.json.Value, vars: Map<str, str>, scratch: str) -> std.json.Value
+// Ends all that this user still runs. False when something is left.
+priv fn tools_quiet() -> bool needs { Local } {
+    if Local.users_on() == 0 { return true }
+    let was = Local.act(TOOLS_USER)
+    let quiet = Local.users_end() == 1
+    Local.act_back(was)
+    quiet
+}
+
+// Fill a new folder as the user that installs, and have it back as the
+// runner's own. Nothing of that user is left to change it when it is checked.
+priv fn lent_copy(install: std.json.Value, copy: str, version: str, at: WorkPlace) -> str
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    if Local.users_on() == 0 { return fill_copy(install, copy, version, at) }
+    let user = Local.users_number(TOOLS_USER).to_u64()
+    if (try std.sys.Fs.write_durable("${at.state}/$LENT", copy, .Stable)) is .Err(_) || Local.users_lend(copy, user) != 1 {
+        return "the folder $copy could not be lent to the user that installs"
+    }
+    let was = Local.act(TOOLS_USER)
+    let reached = (try std.sys.Fs.list(copy)) is .Ok(_)
+    Local.act_back(was)
+    if !reached { return "the agents' users cannot reach $copy; name a folder in TICO_TOOLS_DIR that everyone may enter" }
+    let why = fill_copy(install, copy, version, at)
+    if !tools_quiet() { return "a program of the install could not be stopped" }
+    if !why.is_empty() { return why }
+    if Local.users_keep(copy, user) != 1 { return "the new copy holds something that is not a file of the install" }
+    ""
+}
+
+// A folder that was still lent when an earlier process stopped.
+priv fn lent_back(tools: str, state: str) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
+    let note = "$state/$LENT"
+    if !is_present(note) { return true }
+    let copy = std.sys.Fs.read_text(note) ?? ""
+    if copy.starts_with("$tools/") && !copy.contains("/../") && !drop_tree(copy) { return false }
+    discard(note)
+    !is_present(note)
+}
+
+priv fn stage_copy(ask: std.json.Value, at: WorkPlace) -> std.json.Value
     needs { Local, std.sys.Fs, std.sys.Process } {
     let id = string(ask, "id")
     let manifest = runner.catalog.manifest(id)
@@ -400,11 +478,11 @@ priv fn stage_copy(ask: std.json.Value, vars: Map<str, str>, scratch: str) -> st
     let note = ""
     let broken = field(field(manifest, "version"), "broken")
     if take.is_empty() && !rows(broken).is_empty() {
-        let newest = newest_release(install, vars, scratch)
+        let newest = newest_release(install, at)
         if !newest.why.is_empty() { return work_error(newest.why) }
         let words: Vec<str> = ["view", string(install, "package"), "versions", "--json"]
-        let npm = work_program("npm", vars)
-        let listed = if string(install, "method") == "npm" && !npm.is_empty() { copy_child(npm, words, npm_vars(vars), scratch, 60).out } else { "" }
+        let npm = work_program("npm", at.vars)
+        let listed = if string(install, "method") == "npm" && !npm.is_empty() { copy_child(npm, words, npm_vars(at.vars), at.theirs, 60).out } else { "" }
         let (pick, why) = runner.commands.harness_pick(id, broken, newest.out, json(listed.trim()))
         if !why.is_empty() {
             if pick.is_empty() { return work_error("$why and no earlier release can be taken") }
@@ -413,28 +491,36 @@ priv fn stage_copy(ask: std.json.Value, vars: Map<str, str>, scratch: str) -> st
         }
     }
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return work_error("the folder $root could not be made") }
+    if Local.users_open(string(ask, "tools")) != 1 || Local.users_open(root) != 1 || Local.users_safe(root) != 1 {
+        return work_error("the agents could change what is in $root, so nothing is installed there")
+    }
     let wanted = if take.is_empty() { string(ask, "known") } else { take.clone() }
     let (left, _) = clear_copies(root, bin, string(ask, "keep"), flag(ask, "leave"), wanted)
     if !left.is_empty() {
-        if copy_answer(id, "$left/$bin", vars, scratch) == wanted { return copy_done(wanted, left, note) }
+        if copy_answer(id, "$left/$bin", at) == wanted { return copy_done(wanted, left, note) }
         let _ = drop_tree(left)
     }
     let fresh = random_name()
     let copy = "$root/${fresh[0..10]}"
     if (try std.sys.Fs.create_dir_mode(copy, 493)) is .Err(_) { return work_error("the folder $copy could not be made") }
-    let why = fill_copy(install, copy, take, vars)
+    let why = lent_copy(install, copy, take, at)
     if why.is_empty() && !runner.catalog.runnable("$copy/$bin") { why = "the install did not produce $bin" }
+    if why.is_empty() && !(std.sys.Fs.resolve("$copy/$bin") ?? "").starts_with("${std.sys.Fs.resolve(copy) ?? copy}/") { why = "the install's $bin leads out of its folder" }
     let version = ""
     if why.is_empty() {
-        version = copy_answer(id, "$copy/$bin", vars, scratch)
+        version = copy_answer(id, "$copy/$bin", at)
         if version.is_empty() { why = "$exe does not answer --version" }
     }
+    if why.is_empty() && is_present("$copy/$COPY_MARK") { why = "the install wrote the runner's own mark" }
     // Only a copy that answered is marked, so a cut-off one is never used.
     if why.is_empty() && (try std.sys.write_text("$copy/$COPY_MARK", version)) is .Err(_) { why = "the new copy could not be marked" }
     if why.is_empty() && flag(install, "read_only") && !change_mode(copy, "a-w") { why = "the new copy could not be made read-only" }
-    if why.is_empty() { return copy_done(version, copy, note) }
-    let _ = drop_tree(copy)
-    work_error(why)
+    if !why.is_empty() {
+        let _ = tools_quiet() && drop_tree(copy)
+        return work_error(why)
+    }
+    discard("${at.state}/$LENT")
+    copy_done(version, copy, note)
 }
 
 priv fn copy_done(version: str, copy: str, note: str) -> std.json.Value {
@@ -445,13 +531,47 @@ priv fn copy_done(version: str, copy: str, note: str) -> std.json.Value {
     row.finish()
 }
 
-priv fn harness_work() -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let ask = json(input())
+// The first folder that is there, on the way up from this one.
+priv fn folder_there(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    while at.len() > 1 && !is_present(at) { at = std.path.parent(at) ?? "/" }
+    at
+}
+
+// Empties the home, the temporary and the work folder of the user that
+// installs, so that no install finds what another one's scripts left. With
+// `again` they are made anew, and its settings are told.
+priv fn tools_home(again: bool) -> Option<WorkPlace> needs { Local, std.sys.Fs, std.sys.Process } {
+    // The runner's own settings for npm, which may name a company's registry.
+    // No bot can have written the file.
+    let named = empty_or(host_env("npm_config_userconfig"), host_env("NPM_CONFIG_USERCONFIG"))
+    let file = empty_or(named, "${host_env("HOME")}/.npmrc")
+    let settings = if again && plain_file(file) && Local.users_safe(file) == 1 { bot_text(file) ?? "" } else { "" }
+    let was = Local.act(TOOLS_USER)
+    defer Local.act_back(was)
+    if Local.users_acting() == 0 || Local.users_acting() == 65534 { return .None }
+    let base = std.path.parent(users_told(1)) ?? ""
+    if !base.ends_with("/$TOOLS_USER") { return .None }
+    for name in ["home", "tmp", "work"] { if !drop_tree("$base/$name") { return .None } }
+    if !again { return .Some(WorkPlace {}) }
+    let vars = work_vars()
+    vars.insert("PATH", safe_path(vars.lookup("PATH") ?? ""))
+    for name in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG", "npm_config_cache", "NPM_CONFIG_CACHE"] { let _ = vars.remove(name) }
+    if (try std.sys.Fs.create_dir_mode("$base/work", 448)) is .Err(_) { return .None }
+    if !settings.is_empty() && (try std.sys.write_text("${users_told(0)}/.npmrc", settings)) is .Err(_) { return .None }
+    .Some(WorkPlace { vars, theirs: "$base/work" })
+}
+
+priv fn work_answer(ask: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Process } {
     let id = string(ask, "id")
     let tools = string(ask, "tools")
-    if !runner.catalog.harnesses().contains(id) || !tools.starts_with("/") { return usage_error("expected harness-work and a request") }
-    let vars = work_vars()
     let kind = string(ask, "kind")
+    let state = std.sys.Fs.resolve(".") ?? ""
+    let refused = users_begin(string(ask, "projects"), "")
+    if !refused.is_empty() { return work_error(refused) }
+    if kind != "check" && Local.users_safe(folder_there(tools)) != 1 { return work_error("the agents could change what is in $tools, so nothing is done there") }
+    if !tools_quiet() { return work_error("a program of an earlier install could not be stopped") }
+    if !lent_back(tools, state) { return work_error("an install that was cut off could not be removed") }
     if kind == "tidy" {
         let root = "$tools/$id"
         let clean = false
@@ -460,20 +580,36 @@ priv fn harness_work() -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys
             let (_, all) = clear_copies(root, "", string(ask, "keep"), false, "")
             clean = all
         }
-        let said = if clean { std.json.object().finish() } else { work_error("some of its files in $root could not be removed") }
-        return if output(said.encode()) { 0 } else { 1 }
+        return if clean { std.json.object().finish() } else { work_error("some of its files in $root could not be removed") }
     }
-    let scratch = "${std.sys.Fs.resolve(".") ?? ""}/harness-work"
+    let scratch = "$state/harness-work"
     if !scratch.starts_with("/") || !drop_tree(scratch) || (try std.sys.Fs.create_dir_mode(scratch, 448)) is .Err(_) {
-        return if output(work_error("the folder $scratch could not be made").encode()) { 0 } else { 1 }
+        return work_error("the folder $scratch could not be made")
     }
+    let at = WorkPlace { theirs: scratch.clone() }
+    if Local.users_on() == 0 { at.vars = work_vars() }
+    else {
+        let .Some(place) = tools_home(true) else { return work_error("the user that installs has no folder of its own") }
+        at = place
+    }
+    at.own = scratch.clone()
+    at.state = state
     let said: std.json.Value = .Null
     if kind == "check" {
-        let newest = newest_release(field(runner.catalog.manifest(id), "install"), vars, scratch)
+        let newest = newest_release(field(runner.catalog.manifest(id), "install"), at)
         said = if newest.why.is_empty() { copy_done(newest.out, "", "") } else { work_error(newest.why) }
-    } else { said = stage_copy(ask, vars, scratch) }
+    } else { said = stage_copy(ask, at) }
     let _ = drop_tree(scratch)
-    if output(said.encode()) { 0 } else { 1 }
+    if Local.users_on() != 0 { let _ = tools_quiet() && tools_home(false).is_some() }
+    said
+}
+
+priv fn harness_work() -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ask = json(input())
+    if !runner.catalog.harnesses().contains(string(ask, "id")) || !string(ask, "tools").starts_with("/") {
+        return usage_error("expected harness-work and a request")
+    }
+    if output(work_answer(ask).encode()) { 0 } else { 1 }
 }
 
 test "a command changes its place in one step and only copies that nothing needs are removed" {

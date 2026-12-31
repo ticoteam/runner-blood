@@ -256,6 +256,33 @@ priv fn as_bot(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
     give_up("this command did not start, because it could not become its bot's user")
 }
 
+// The folders of a search path in which no bot can put or change a program.
+// What the runner starts with its own rights comes from these alone.
+priv fn safe_path(path: str) -> str needs { Local, std.sys.Fs } {
+    if Local.users_on() == 0 { return path.clone() }
+    let kept: Vec<str> = []
+    for folder in path.split(":") {
+        let real = if folder.starts_with("/") { std.sys.Fs.resolve(folder) ?? "" } else { "" }
+        if !real.is_empty() && !kept.contains(real) && Local.users_safe(real) == 1 { kept.push(real) }
+    }
+    if kept.is_empty() { "/usr/bin:/bin" } else { std.text.join(kept, ":") }
+}
+
+// The settings of such a program. In the image the runner's home is the bots'
+// too, and Docker would start a helper that a bot put there.
+priv fn safe_vars() -> Map<str, str> needs { Local, std.sys.Fs } {
+    let vars = real_inherited()
+    for name in ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    if Local.users_on() == 0 { return vars }
+    vars.insert("PATH", safe_path(vars.lookup("PATH") ?? ""))
+    if Local.users_safe(vars.lookup("HOME") ?? "/nonexistent") != 1 { vars.insert("HOME", "/") }
+    if Local.users_safe(vars.lookup("DOCKER_CONFIG") ?? "/") != 1 { let _ = vars.remove("DOCKER_CONFIG") }
+    vars
+}
+
 // A file in a bot's reach, or nothing when it is larger than `most`. The run
 // loop serves every bot, and reading a pipe that one of them left there would
 // stop it for good.

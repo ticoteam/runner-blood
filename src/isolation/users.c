@@ -126,7 +126,7 @@ static int plain_name(const char *name) {
     size_t n = strlen(name);
     if (!n || n > NAME) return 0;
     /* The runner's own names. The hub has no bot whose name starts with a dot. */
-    if (*name == '.' && strcmp(name, ".check") && strcmp(name, ".browser") && strcmp(name, ".prompts") && strncmp(name, ".tico-", 6) && strncmp(name, ".job-", 5)) return 0;
+    if (*name == '.' && strcmp(name, ".check") && strcmp(name, ".browser") && strcmp(name, ".prompts") && strcmp(name, ".tools") && strncmp(name, ".tico-", 6) && strncmp(name, ".job-", 5)) return 0;
     return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == n;
 }
 
@@ -516,6 +516,103 @@ int32_t dev_users_hand(const char *path, size_t n, uint64_t from, uint64_t to, u
     if (lstat(name, &info) || !S_ISDIR(info.st_mode)) return 0;
     tend(AT_FDCWD, name, (uid_t)from, (uid_t)to, (gid_t)group, info.st_dev, 0);
     return 1;
+}
+
+/* ---- What bots may run and never change ---- */
+
+static int bot_writes(const struct stat *info) {
+    gid_t gid = info->st_gid;
+    int theirs = (gid >= users.first && gid <= users.last) || (users.shared && (gid == users.group || (gid >= FIRST_GROUP && gid <= LAST_GROUP)));
+    return dev_users_foreign(info->st_uid) || info->st_uid == NO_USER || (info->st_mode & 0002) || ((info->st_mode & 0020) && theirs);
+}
+
+/* 1 when no bot can change or replace what is at this path. Each folder on the
+ * way counts. In a sticky one only the owner of an entry can take it away, so
+ * that is enough on the way, and not for the folder that is asked about. */
+int32_t dev_users_safe(const char *path, size_t n) {
+    char name[PATH_MAX], full[PATH_MAX];
+    struct stat info;
+    if (!users.on) return 1;
+    if (!n || n >= sizeof name || memchr(path, 0, n)) return 0;
+    memcpy(name, path, n);
+    name[n] = 0;
+    if (!realpath(name, full)) return 0;
+    for (size_t at = 0, end = strlen(full); at <= end; ++at) {
+        if (at < end && (full[at] != '/' || !at)) continue;
+        char kept = full[at];
+        full[at] = 0;
+        int found = !lstat(full, &info);
+        full[at] = kept;
+        if (!found || (bot_writes(&info) && (at == end || !(info.st_mode & S_ISVTX) || !S_ISDIR(info.st_mode) || dev_users_foreign(info.st_uid) || info.st_uid == NO_USER))) return 0;
+    }
+    return 1;
+}
+
+static int own_folder(const char *path, size_t n, struct stat *info) {
+    char name[PATH_MAX];
+    if (!users.on || users.acting != RUNNER || !n || n >= sizeof name || *path != '/' || memchr(path, 0, n)) return -1;
+    memcpy(name, path, n);
+    name[n] = 0;
+    int dir = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir >= 0 && fstat(dir, info)) { close(dir); dir = -1; }
+    return dir;
+}
+
+/* Lets every bot pass through and read one folder of the runner's. */
+int32_t dev_users_open(const char *path, size_t n) {
+    struct stat info;
+    if (!users.on) return 1;
+    int dir = own_folder(path, n, &info);
+    int ok = dir >= 0 && !bot_writes(&info) && ((info.st_mode & 0055) == 0055 || (info.st_uid == users.me && !fchmod(dir, 0755)));
+    if (dir >= 0) close(dir);
+    return ok;
+}
+
+/* Gives an empty folder of the runner's to one user, who alone may enter it. */
+int32_t dev_users_lend(const char *path, size_t n, uint64_t to) {
+    struct stat info;
+    int dir = to <= INT32_MAX && dev_users_foreign((uint32_t)to) ? own_folder(path, n, &info) : -1;
+    int ok = dir >= 0 && info.st_uid == users.me && !fchmod(dir, 0700) && !fchown(dir, (uid_t)to, group_of((uid_t)to));
+    if (dir >= 0) close(dir);
+    return ok;
+}
+
+/* A folder becomes the runner's before anything in it is looked at, so what
+ * was checked cannot be swapped. The first thing that is somebody else's, or
+ * no file, folder or link, ends it. */
+static int keep_entry(int parent, const char *name, uid_t from, dev_t device, unsigned depth) {
+    struct stat info;
+    int entry = openat(parent, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int ok = entry >= 0 && !fstat(entry, &info) && info.st_dev == device && depth <= 128;
+    /* A second name of a file that was taken already. */
+    if (ok && info.st_uid == users.me && S_ISREG(info.st_mode) && info.st_nlink > 1) { close(entry); return 1; }
+    ok = ok && info.st_uid == from && (S_ISDIR(info.st_mode) || S_ISREG(info.st_mode) || S_ISLNK(info.st_mode)) &&
+        !fchownat(entry, "", users.me, group_of(users.me), AT_EMPTY_PATH);
+    if (entry >= 0) close(entry);
+    if (!ok || S_ISLNK(info.st_mode)) return ok;
+    int folder = S_ISDIR(info.st_mode);
+    if (fchmodat(parent, name, folder || (info.st_mode & 0111) ? 0755 : 0644, 0)) return 0;
+    if (!folder) return 1;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *dir = fd < 0 ? NULL : fdopendir(fd);
+    if (!dir) { if (fd >= 0) close(fd); return 0; }
+    struct dirent *item;
+    while (ok && (item = readdir(dir)))
+        if (strcmp(item->d_name, ".") && strcmp(item->d_name, "..")) ok = keep_entry(dirfd(dir), item->d_name, from, device, depth + 1);
+    closedir(dir);
+    return ok;
+}
+
+/* Takes a lent folder back with all that its user made there. From then on
+ * everyone may read and run it and only the runner may change it. The user
+ * must have no process left. */
+int32_t dev_users_keep(const char *path, size_t n, uint64_t from) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!users.on || users.acting != RUNNER || !n || n >= sizeof name || *path != '/' || memchr(path, 0, n) || from > INT32_MAX || !dev_users_foreign((uint32_t)from)) return 0;
+    memcpy(name, path, n);
+    name[n] = 0;
+    return !lstat(name, &info) && S_ISDIR(info.st_mode) && keep_entry(AT_FDCWD, name, (uid_t)from, info.st_dev, 0);
 }
 
 /* ---- A group for each checkout ---- */
@@ -940,6 +1037,10 @@ int32_t dev_users_hand(const char *path, size_t n, uint64_t from, uint64_t to, u
     (void)path; (void)n; (void)from; (void)to; (void)group;
     return 0;
 }
+int32_t dev_users_safe(const char *path, size_t n) { (void)path; (void)n; return 1; }
+int32_t dev_users_open(const char *path, size_t n) { (void)path; (void)n; return 1; }
+int32_t dev_users_lend(const char *path, size_t n, uint64_t to) { (void)path; (void)n; (void)to; return 0; }
+int32_t dev_users_keep(const char *path, size_t n, uint64_t from) { (void)path; (void)n; (void)from; return 0; }
 uint32_t dev_users_acting(void) { return 0; }
 int dev_users_foreign(uint32_t owner) { (void)owner; return 0; }
 void dev_users_thread(void) {}

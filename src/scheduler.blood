@@ -673,13 +673,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer sessions_shut(mut sessions, mut pool)
     let repositories = open_repository_desk(config, checkup.base, live)
     defer repository_desk_shut(mut repositories)
-    let probes = open_probe_desk(config, checkup.base.root, live)
+    let probes = open_probe_desk(config, checkup.base.projects, checkup.base.root, live)
     defer probe_desk_shut(mut probes)
     let clearing = open_room_desk(config, checkup.base, chores, checkup.cloud)
     defer room_desk_shut(mut clearing)
     let idle_load = open_idle_load(live)
     defer idle_load_stop(mut idle_load)
     let trouble = open_error_log(string(config, "token"), live)
+    trouble.apart = Local.users_on() != 0
     let clones = CheckoutDesk {}
     defer clones_stop(mut clones)
     // A registration can only make this shorter, which costs fetches and no work.
