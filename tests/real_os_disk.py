@@ -581,7 +581,7 @@ def installs(suite):
             bench.start(**env)
             try:
                 bench.wait(stopped.is_set, 90, "the cleaner to begin")
-                bench.wait(lambda: state() == "installing", 90, "Codex to be due")
+                bench.wait(lambda: state() == "installing" or asked(), 90, "Codex to be due")
                 bench.beat()
                 assert not asked(), "an install began while the disk was cleared"
             finally:
