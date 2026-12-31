@@ -102,6 +102,26 @@ priv fn used_cause(folder: str, loose: bool) -> str needs { Local, std.sys.Fs, s
     if real.is_empty() || used_below(real, used) { "in_use" } else { "" }
 }
 
+// Linux lets nobody look into a program in the moment it starts another one.
+test "programs that start all the time do not make an unused folder look used" {
+    provide { std.sys.Host, Local, runner.isolation.Probe } {
+        if Local.darwin() == 0 {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let starters: Vec<RealRun> = []
+            defer { for i in 0..starters.len() { real_run_stop(mut starters[i]) } }
+            for _ in 0..4 {
+                let run = RealRun {}
+                assert real_run_open(mut run, "/bin/sh", ["-c", "while :; do /bin/true; done"], "/", real_inherited(), "", now_us() / 1000 + 120000)
+                starters.push(move run)
+            }
+            let unsure: u64 = 0
+            for _ in 0..500 { if runner.isolation.Probe.held(dir.path()) != 0 { unsure += 1 } }
+            assert unsure == 0
+        }
+    }
+}
+
 priv fn has_room(c: Clearing) -> bool needs { runner.isolation.Probe } {
     let free = runner.isolation.Probe.space(c.workspace, 1)
     free != std.u64.MAX && free >= c.target
