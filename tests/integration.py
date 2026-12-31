@@ -324,7 +324,9 @@ def upload_retries(delay_ms=None, *, controls=False):
         run(hub)
         attempts = 2 if delay_ms is None else 3
         posts = hub.posts["a1"]
-        assert posts[:attempts] == [posts[0]] * attempts
+        # A retry also carries what the turn wrote since. The hub compares the rows it already has.
+        ranges = [tuple(map(int, key.split(":")[2:])) for key in posts[:attempts]]
+        assert all(first == 1 for first, _ in ranges) and ranges == sorted(ranges), ranges
         gaps = [(arrivals[i] - arrivals[i-1]) / 1e6 for i in range(1, attempts)]
         # Include HTTP and scheduler overhead. A hard-coded second must fail
         # the short-delay case even if the runner otherwise recovers.

@@ -135,7 +135,9 @@ def deliver(binary, policy):
         assert hub.acks and hub.acks == sorted(hub.acks)
         if adaptive:
             assert len(hub.attempts) >= 3
-            assert hub.attempts[0] == hub.attempts[1] == hub.attempts[2]
+            # A retry starts at the same row and also carries what was written since.
+            tries = [json.loads(body)["events"] for _, body in hub.attempts[:3]]
+            assert all(after[:len(before)] == before for before, after in zip(tries, tries[1:]))
             assert hub.replayed == list(range(1, hub.acks[0] + 1))
         else:
             assert not hub.replayed
