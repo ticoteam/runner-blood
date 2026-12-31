@@ -78,6 +78,7 @@ class Updater(BaseHTTPRequestHandler):
             if answer.get("counted"):
                 answer = dict(answer, message=f"look {len(server.looks)}")
         elif self.command == "POST" and self.path == "/update":
+            server.post_rounds.append(len(server.looks))
             server.asked.append(json.loads(raw))
             status, answer = server.code, {}
             # A 409 here means another caller started this pull between GET and POST.
@@ -131,6 +132,7 @@ class Box:
         self.port = self.sidecar.server_port
         self.sidecar.status, self.sidecar.code, self.sidecar.asked = self.status, self.code, self.asked
         self.sidecar.looks = self.looks
+        self.sidecar.post_rounds = []
         threading.Thread(target=self.sidecar.serve_forever, kwargs=dict(poll_interval=.05), daemon=True).start()
 
     def down(self):
@@ -267,7 +269,14 @@ def answers():
             this.up()
             this.start(OLD, **env)
             this.says(state, error)
-            assert len(this.asked) == asked and all(row == dict(version=NEW) for row in this.asked), this.asked
+            posts = this.asked.copy()
+            if code == 500:
+                # A 500 leaves the updater idle. Like Rust, retry only after a fresh status check.
+                rounds = this.sidecar.post_rounds[:len(posts)]
+                assert len(posts) >= asked and all(rounds) and len(set(rounds)) == len(posts), rounds
+            else:
+                assert len(posts) == asked, posts
+            assert all(row == dict(version=NEW) for row in posts), posts
             if code == 409:
                 # A later pulling status must not hide a launch reported as a failure.
                 saved = this.hub.state / "update-status.json"
