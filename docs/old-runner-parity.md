@@ -93,13 +93,19 @@ These two are on `ai-commands`.
 | --- | --- | --- | --- | --- |
 | An image with this runner, for the updater beside it | The runner asks an updater, but no image of it is published | Docker computers | M | `follow.rs`; `docker_updater.blood` |
 
-## Integration checks still required
+## Linux functional results, 31 December 2026
 
-The historical combined revision passed ten suites. The 72 common cases have passed across development builds. A fresh pass on one revision is still required. Run [focused regressions](../ci/parity.sh) and the [common hub cases](../ci/parity-hub.sh) on separate disposable VMs. The [hub driver](../tests/parity_hub.py) does not mark a particular Rust failure as a success. Confirm any fixture differences on both Rust versions.
+One work-enabled binary passed all 72 common cases on Tico Cloud against the hub at `995d5ccb`. [Shards 1, 3 and 4](https://github.com/ticoteam/tico/actions/runs/52978510361) passed 37 cases. [Shards 2, 5 and 7](https://github.com/ticoteam/tico/actions/runs/52978594773) passed 22 cases and four additional handovers with v0.6.618. [Shard 6](https://github.com/ticoteam/tico/actions/runs/52978145382) passed 13 cases and a separate test that restarts the runner after the hub commits the answer but before its reply arrives. That job also passed 891 Blood unit tests.
+
+The [CLI checks](https://github.com/ticoteam/tico/actions/runs/52978723213) used published commands and simulated providers. The [image check](https://github.com/ticoteam/tico/actions/runs/52979596921) used a disposable offline image. All five runs logged the same SHA-256, `64dfec27db1f02a1e71c5e2360f0044355f914e08220c19c9430362ff832547e`. The source at `eb9e12d` differs from `e295a79` only in a Docker updater test. The [comparison build](../ci/claim-build.sh) enables claiming on enrollment. Development builds require explicit opt-in. This result does not establish compatibility with a live vendor, macOS or a production Docker rollout.
+
+## How to repeat the checks
+
+Run [focused regressions](../ci/parity.sh) and the [common hub cases](../ci/parity-hub.sh) on separate disposable VMs. The [hub driver](../tests/parity_hub.py) counts failures on the reference runner too.
 
 The common driver selects 50 cases on the first four shards, one 67.5 MB history case on the seventh, eight AI command cases and 13 background job cases for each runner. The second shard sends six deferred messages through the real hub, then checks that one resumed Codex turn gets the full 4.32 MB in order. The stop and slow-fetch checks retain their functional assertions and repetitions. Their latency comparisons wait for the benchmark. The fifth shard also tests handover with a clean shutdown and a hard kill. The sixth includes the large event previously omitted on Rust. The old runner may fail a case. Record that result separately from a regression in either candidate. Keep the hub fixed while testing a new Rust revision. [Linux host checks](../ci/parity-os.sh) and the [offline container trial](../ci/parity-image.sh) require fresh VMs. The container trial needs a preloaded image for full mode. No version is published by these scripts.
 
-| User-visible behavior | Relevant source or test | What remains to verify |
+| User-visible behavior | Relevant source or test | Checks and limits |
 | --- | --- | --- |
 | Long conversations | [History](../tests/full_real_scheduler.py), [reply boundaries](../tests/real_network_faults.py), [pipe](../tests/native/turn_pipe.c) | Verify the complete visible page on resume, Unicode, stop and retry behavior on large replies, and a slow provider. The [transport limits](real-mode.md) remain a difference from Rust. |
 | Published provider commands | [Offline CLI driver](../ci/parity-hub.sh), [cases](../tests/real_clis.py) | Run the separate `clis` shard for all three versions. Published commands use a simulated provider in a loopback-only namespace. This does not exercise live accounts. |
