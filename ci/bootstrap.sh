@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
-test "$RUNNER_ENVIRONMENT" = github-hosted
+# Tico's pool accepts remote-run on main. Its checkout is pinned to the
+# exact runner source requested by the developer and carries no secrets.
+if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+  test "${RUNNER_ENVIRONMENT:-}" = self-hosted
+  test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
+  test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+fi
 case "$RUNNER_OS-$RUNNER_ARCH" in
   Linux-X64) arch=linux-x86_64; digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
   Linux-ARM64) arch=linux-arm64; digest=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
