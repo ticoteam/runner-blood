@@ -8,6 +8,15 @@ priv fn pi_gateway_model(entry: std.json.Value) -> bool {
     text(child(entry, "config"), "model").starts_with("tico-")
 }
 
+// The key that signs a real computer's command in: its name and where it is
+// kept, never the key.
+priv fn own_key(probe: std.json.Value) -> std.json.Value {
+    let key = child(probe, "own_key")
+    let source = text(key, "source")
+    if !variable(text(key, "name")) || (source != "computer" && source != "terminal" && source != "shared") { return .Null }
+    key
+}
+
 // The test hub supplies a synthetic probe, never an executable path to inspect.
 priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let probe = child(entry, "probe")
@@ -26,6 +35,9 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     } else if yes(probe, "rejected") || auth == "rejected" {
         auth = "rejected"
         description = "Sign-in rejected"
+    } else if own_key(probe).is_object() {
+        auth = "ready"
+        description = "Signed in with ${text(own_key(probe), "name")}"
     } else if evidence.is_object() && !id.is_empty() {
         let (state, detail) = sign_in_observation(id, entry, evidence)
         auth = state
@@ -51,7 +63,12 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     if !problem.is_empty() { output.push("data_problem", .Str(problem)) }
     if auth == "ready" {
         let account = profile_account(entry)
+        // A real computer checked its own answer. See own_account.blood.
+        let measured = child(probe, "own_account")
         if account.len() > 0 { output.push("account", account) }
+        else if measured.is_object() { output.push("account", measured) }
+        let key = own_key(probe)
+        if key.is_object() { output.push("key", key) }
     }
     let models = child(probe, "models")
     output.push("models", if models.is_array() { models.clone() } else { decode("[]") })

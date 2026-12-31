@@ -1,0 +1,101 @@
+// Contract adapted from Tico runner-rs/src/subscription_refresh.rs at 975f354299.
+namespace runner.accounts
+
+// Only fixed words and checked numbers go back to the hub. What a provider
+// wrote never does.
+pub fn refresh_state(profile: str, runtime: str, plan: str, state: str) -> str {
+    let out = std.json.object()
+    out.push("profile", .Str(profile.clone()))
+    out.push("runtime", .Str(runtime.clone()))
+    if !plan.is_empty() { out.push("subscription", .Str(plan.clone())) }
+    out.push("state", .Str(state.clone()))
+    out.finish().encode()
+}
+
+priv fn refresh_with(base: str, name: str, value: std.json.Value) -> str {
+    let out = std.json.object()
+    if decode(base) is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    }
+    out.push(name.clone(), value.clone())
+    out.finish().encode()
+}
+
+// `micros` is the time of the answer. The hub takes a reading only from after
+// its request, which may be in the same second.
+pub fn refresh_codex(profile: str, reply: std.json.Value, micros: u64) -> str {
+    let windows = Windows {}
+    let state = codex(mut windows, reply, micros / 1000000)
+    let base = refresh_state(profile, "codex", "", state)
+    if state != "succeeded" { return base }
+    let .Some(week) = windows.weekly else { return base }
+    let at = std.time.Timestamp { ns: micros.to_i64() * 1000 }
+    let row = std.json.object()
+    row.push("used_percent", week.used.clone())
+    row.push("resets_at", stamp(week.reset))
+    row.push("reported_at", .Str(std.time.format_rfc3339(at).replace("Z", "+00:00")))
+    row.push("status", if week.status.is_empty() { .Null } else { .Str(week.status.clone()) })
+    refresh_with(base, "weekly", row.finish())
+}
+
+// Two decimals, and never 100 below full, because 100 reads as spent.
+priv fn shown_percent(used: std.json.Value) -> std.json.Value {
+    let raw = used.as_f64() ?? 0.0
+    let near = (raw * 100.0 + 0.5).to_u64().to_f64() / 100.0
+    std.json.Value.from_f64(if raw < 100.0 && near >= 100.0 { 99.99 } else { near })
+}
+
+pub fn refresh_claude(plan: str, output: str, seconds: u64) -> str {
+    let events: Vec<std.json.Value> = []
+    for line in output.split("\n") {
+        let event = decode(line)
+        if text(event, "type") == "rate_limit_event" { events.push(event) }
+    }
+    let windows = Windows {}
+    let state = claude(mut windows, decode(std.json.encode(events)), seconds)
+    let base = refresh_state("", "claude", plan, state)
+    let .Some(week) = windows.weekly else { return base }
+    let row = std.json.object()
+    row.push("used_percent", shown_percent(week.used))
+    row.push("resets_at", stamp(week.reset))
+    refresh_with(base, "plan", row.finish())
+}
+
+// Every window of a Codex limits answer, as a turn would report it.
+pub fn codex_windows(reply: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let grouped = get(reply, "rateLimitsByLimitId")
+    let bucket = if grouped.is_object() { get(grouped, "codex") } else { get(reply, "rateLimits") }
+    if !bucket.is_object() || (!get(bucket, "limitId").is_null() && text(bucket, "limitId") != "codex") { return found }
+    for key in ["primary", "secondary"] {
+        let row = get(bucket, key)
+        if !row.is_object() || !get(row, "usedPercent").is_number() { continue }
+        let event = std.json.object()
+        event.push("used_percent", get(row, "usedPercent"))
+        event.push("window_minutes", get(row, "windowDurationMins"))
+        event.push("resets_at", stamp(epoch(get(row, "resetsAt"))))
+        event.push("plan_type", get(bucket, "planType"))
+        found.push(event.finish())
+    }
+    found
+}
+
+test "a refresh reports the week and nothing a provider wrote" {
+    let reply = decode(r#"{"rateLimits":{"limitId":"codex","note":"provider words","secondary":{"windowDurationMins":10080,"usedPercent":100,"resetsAt":1800003600}}}"#)
+    let body = refresh_codex("team", reply, 1800000000250000)
+    let week = get(decode(body), "weekly")
+    assert text(decode(body), "state") == "succeeded" && text(decode(body), "profile") == "team" && !body.contains("provider words")
+    assert text(week, "resets_at") == "2027-01-15T09:00:00+00:00" && text(week, "status") == "rejected"
+    assert text(week, "reported_at").starts_with("2027-01-15T08:00:00.25") && text(week, "reported_at").ends_with("+00:00")
+    assert text(decode(refresh_codex("team", decode(r#"{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":1,"resetsAt":1799999999}}}"#), 1800000000000000)), "state") == "failed"
+    assert text(decode(refresh_codex("team", decode(r#"{"rateLimitsByLimitId":{"other":{}}}"#), 1800000000000000)), "state") == "unavailable"
+}
+
+test "a Claude plan's week is the last one its turn told" {
+    let lines = "{\"type\":\"system\"}\nnot json\n{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"resetsAt\":1795000000,\"unifiedWindows\":{\"five_hour\":{\"utilization\":0.03,\"resetsAt\":1795000000},\"seven_day\":{\"utilization\":0.42,\"resetsAt\":1795400000}}}}\n"
+    let body = decode(refresh_claude("plan-one", lines, 1794990000))
+    assert text(body, "state") == "succeeded" && text(body, "subscription") == "plan-one" && text(body, "profile").is_empty()
+    assert (get(get(body, "plan"), "used_percent").as_f64() ?? 0.0) == 42.0 && text(get(body, "plan"), "resets_at").starts_with("2026-")
+    assert text(decode(refresh_claude("plan-one", "an error with words", 1794990000)), "state") == "failed"
+    assert (shown_percent(std.json.Value.from_f64(99.999)).as_f64() ?? 0.0) == 99.99
+}

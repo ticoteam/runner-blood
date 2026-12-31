@@ -18,10 +18,16 @@ priv struct CodexTalk {
     complete: bool = false
 }
 
+// Without a store the command keeps its login where its owner told it to.
 priv fn talk_arguments(store: str) -> Vec<str> {
-    ["app-server", "--listen", "stdio://", "-c", "cli_auth_credentials_store=\"$store\"", "-c", "features.plugins=false",
+    let args: Vec<str> = ["app-server", "--listen", "stdio://", "-c", "features.plugins=false",
         "-c", "features.remote_plugin=false", "-c", "features.apps=false", "-c", "analytics.enabled=false",
         "-c", "check_for_update_on_startup=false"]
+    if !store.is_empty() {
+        args.push("-c")
+        args.push("cli_auth_credentials_store=\"$store\"")
+    }
+    args
 }
 
 priv fn talk_line(pending: u64, method: str, params: str) -> str {
@@ -43,6 +49,10 @@ priv fn talk_open(mut talk: CodexTalk, program: str, home: str, settings: Map<st
     vars.insert("CODEX_HOME", home.clone())
     let store = if talk.login.is_empty() { "file" } else { "ephemeral" }
     if !real_run_begin(mut talk.run, program, talk_arguments(store), home, vars, until) { return false }
+    talk_hello(mut talk)
+}
+
+priv fn talk_hello(mut talk: CodexTalk) -> bool needs { Local } {
     talk.pending = 1
     let hello = r#"{"clientInfo":{"name":"tico-runner","version":"0.1"},"capabilities":{"experimentalApi":true}}"#
     talk_send(mut talk, [talk_line(1, "initialize", hello)])

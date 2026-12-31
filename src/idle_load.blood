@@ -117,16 +117,17 @@ priv fn idle_load_tick(mut load: IdleLoad, port: u64, open: bool, now: u64, mut 
     }
 }
 
+// The checks of the logins on this computer run now and then, and are no load of its own.
 test "only a program that was busy in two samples in a row is named, and never its path" {
     let load = open_idle_load(true)
-    load.ps = "90.0 1024 02:00:00 /opt/private place/worker\n99.0 10 01:00 /usr/bin/claude\n80.0 10 00:30 /bin/new\n0.1 1024 01:00:00 calm\n"
+    load.ps = "90.0 1024 02:00:00 /opt/private place/worker\n99.0 10 01:00 /usr/bin/claude\n95.0 10 01:20 /usr/bin/codex\n90.0 10 00:09 node\n80.0 10 00:30 /bin/new\n0.1 1024 01:00:00 calm\n"
     load.docker = "db\t75.5%\t3GiB / 8GiB\n"
     load_sampled(mut load, "", "", 1800000000)
     assert load.doing == "post" && field(json(load.body), "busy").len() == 0 && string(json(load.body), "sampled_at") == "2027-01-15T08:00:00+00:00"
     load_sampled(mut load, "", "", 1800003600)
     let busy = rows(field(json(load.body), "busy"))
     assert busy.len() == 2 && string(busy[0], "name") == "process:worker" && string(busy[1], "name") == "container:db"
-    assert !load.body.contains("private") && !load.body.contains("claude") && !load.body.contains("calm")
+    assert !load.body.contains("private") && !load.body.contains("claude") && !load.body.contains("codex") && !load.body.contains("node") && !load.body.contains("calm")
 }
 
 test "the limits come from numbers only and an unknown route is said once" {

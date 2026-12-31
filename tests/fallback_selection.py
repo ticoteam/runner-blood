@@ -160,6 +160,10 @@ def verify(config, route, *, end="completed", notes=(), limited=(), primary_limi
         expected += [["spawn", row["runtime"]], ["prompt", row["runtime"], routed, held or i > 0]]
     assert journal == expected, journal
     assert moves(rows) == [dict(text=text, fallback=host) for host, text in notes], moves(rows)
+    # The hub holds a spent login by the error that comes before the note.
+    for i, (kind, payload) in enumerate(rows):
+        if kind == "diagnostic" and "hit its usage limit; running" in payload.get("text", ""):
+            assert any(name == "error" and row["limit"] is True for name, row in rows[:i]), rows
     assert result["outcome"] == end, result
     hops = route if held else route[1:]
     assert result.get("fallback") == (hops[-1]["runtime"] if hops else None), result

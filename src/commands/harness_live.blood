@@ -74,6 +74,8 @@ priv struct HarnessHost {
     config_read: Flight = Flight {}
     roster_read: Flight = Flight {}
     post: Flight = Flight {}
+    // A real computer's part, which needs none of the above.
+    company: CompanyFallback = CompanyFallback {}
 }
 
 priv fn harness_host(config: std.json.Value) -> HarnessHost needs { std.sys.Fs } {
@@ -87,6 +89,7 @@ priv fn harness_host(config: std.json.Value) -> HarnessHost needs { std.sys.Fs }
 }
 
 priv fn harness_hints(mut host: HarnessHost, feed: Feed) {
+    if feed.wake.contains("config") { host.company.asks.wake = true }
     if !host.enabled || host.closed { return }
     if feed.wake.contains("harness") { host.action_wake = true }
     if feed.wake.contains("config") { host.config_wake = true }
@@ -109,6 +112,7 @@ priv fn harness_reading(host: HarnessHost) -> bool {
 }
 
 priv fn harness_shutdown(mut host: HarnessHost) needs { Local } {
+    abandon(mut host.company.call)
     if !host.enabled || host.closed { return }
     host.closed = true
     abandon(mut host.actions_read)
@@ -441,6 +445,7 @@ priv fn harness_post(mut host: HarnessHost, port: u64, now: u64, mut scratch: st
 priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: std.json.Value, fetched: u64,
                      live: bool, pushed: bool, active: Vec<Turn>, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    company_tick(mut host.company, mut host.holds, port, now, pushed, mut scratch)
     if !host.enabled || host.closed { return false }
     if host.started == 0 {
         host.started = now
@@ -500,6 +505,7 @@ priv fn harness_assignments(host: HarnessHost, assignments: std.json.Value) -> s
 
 // Fallback choices read the last report and never probe during a turn.
 priv fn harness_remember(mut host: HarnessHost, ready: std.json.Value) {
+    host.company.runtimes = field(ready, "runtimes")
     if !host.enabled { return }
     host.runtimes = field(ready, "runtimes")
     harness_signed_out(mut host.holds, host.profiles, host.roster)
@@ -560,6 +566,7 @@ priv fn harness_fixed(offered: Vec<std.json.Value>, current: str) -> u64 {
 // applies to it.
 priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
     if t.done { return }
+    if host.company.on { company_select(host.company, host.holds, mut t, std.time.wall_ns().to_u64()); return }
     let config = field(t.attempt, "config")
     let before = field(config, "fallback_models")
     if !host.enabled && !before.is_array() { return }
