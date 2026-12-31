@@ -23,6 +23,7 @@ happens is written to a journal the suite reads. With a file `own-login` beside 
 journal it keeps a login of its own in auth.json as Codex does, and has one only then. A
 ChatGPT login there has an account and limits, until a file `login-ended` says that it can
 no longer be renewed. `login status` never notices that, as with the real Codex."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,13 @@ class Server:
         env = {**os.environ, **((config.get("shell_environment_policy") or {}).get("set") or {})}
         journal("start", name=name, thread=thread, turn=turn, resumed=thread in self.resumed, cwd=cwd,
                 prompt=text[-3000:], servers=sorted(config.get("mcp_servers") or {}))
+        if name == "widefollowup":
+            # The normal journal keeps only a suffix. Read the actual decoded
+            # turn/start frame and record compact fingerprints in arrival order.
+            parts = re.finditer(r"BEGIN-WIDE-(\d+)\n(.*?)\nEND-WIDE-\1\b", text, re.S)
+            journal("history", name=name, thread=thread,
+                    parts=[[p[1], hashlib.sha256(p[2].encode()).hexdigest()] for p in parts],
+                    starts=text.count("BEGIN-WIDE-"), ends=text.count("END-WIDE-"))
 
         def piece(value):
             send({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn,

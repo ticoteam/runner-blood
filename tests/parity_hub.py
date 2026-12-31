@@ -3,6 +3,7 @@
 The historical --reference fixture requires a specific failure and silently
 skips some tests on Rust. Keep those expectations out of this comparison.
 """
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,37 @@ import real_hub as hub
 import real_tools as tools
 
 
+def resumed_large_conversation(company):
+    """Check the hub's real claim and the provider's decoded input together."""
+    api = company.hub
+    computer = company.computer("longchat").enrol().start()
+    bot = computer.bot("longchat")
+    seed = bot.do("wideseed")
+    first = hub.one_answer(api, seed, "wideseed")
+    address = dict(to="bot:" + bot.slug, conversation_id=seed["conversation_id"])
+    expected, deferred = [], []
+    for index in range(6):
+        # The hub separately includes a 1,500-character summary per deferral.
+        # Place the complete test span beyond it, so a summary cannot pass.
+        payload = ("ordinary words " * 48000) + f'line {index} 東京 🧭 e\u0301\n"quoted"\\path'
+        text = ("context " * 220) + f"BEGIN-WIDE-{index}\n{payload}\nEND-WIDE-{index}"
+        message = api.call("POST", "messages", dict(**address, text=text, delivery="defer", defer_for="never"))
+        assert message["conversation_id"] == seed["conversation_id"]
+        assert message["sent_as"]["delivery"] == "defer", message["id"]
+        assert message["body"] == text, message["id"]
+        deferred.append(message["id"])
+        expected.append([str(index), hashlib.sha256(payload.encode()).hexdigest()])
+    wake = api.call("POST", "messages", dict(**address, text="acme-do widefollowup"))
+    second = hub.one_answer(api, wake, "widefollowup", seconds=120)
+    assert first["thread_id"] and second["thread_id"] == first["thread_id"]
+    assert hub.result(second)["session"]["kind"] == "resumed"
+    assert [row["name"] for row in computer.journal("start")] == ["wideseed", "widefollowup"]
+    assert all(not api.rows("SELECT id FROM jobs WHERE message_id=?", mid) for mid in deferred)
+    [seen] = computer.journal("history", "widefollowup")
+    assert seen["thread"] == first["thread_id"]
+    assert seen["starts"] == seen["ends"] == len(expected) and seen["parts"] == expected, seen
+
+
 def main():
     runner, role, shard = Path(sys.argv[1]).resolve(strict=True), sys.argv[2], int(sys.argv[3])
     assert role in ("old", "rust", "blood") and 1 <= shard <= 6
@@ -20,6 +52,8 @@ def main():
     old = Path(sys.argv[4]).resolve(strict=True) if shard == 5 else None
     if shard < 5:
         cases = list(hub.CASES)[shard - 1::4]
+        if shard == 2:
+            cases.append(resumed_large_conversation)
     elif shard == 5:
         cases = list(tools.CASES)
     else:
@@ -32,6 +66,7 @@ def main():
     def run(batch, binary, other=None, direction=""):
         with tempfile.TemporaryDirectory(prefix="parity-", dir=os.environ["RUNNER_TEMP"]) as tmp:
             company = hub.Company(Path(tmp), binary, other, False)
+            company.functional_only = True
             company.native_enrollment = True
             company.migration_candidate = runner if role == "blood" else None
             company.rust_layout = role != "blood" if not direction else binary == old or role == "rust"

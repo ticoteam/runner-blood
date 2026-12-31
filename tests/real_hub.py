@@ -983,6 +983,7 @@ def a_stop_shows_at_once(company):
     one_answer(hub, first, "prompt")
     viewer, waits = Viewer(hub, first["conversation_id"]), dict(stopped=[], finished=[])
     known, pressed = dict(stopped=[], finished=[]), []
+    functional = getattr(company, "functional_only", False)
     try:
         for number in range(5):
             for how in waits:
@@ -991,27 +992,33 @@ def a_stop_shows_at_once(company):
                 eventually(lambda: computer.journal("hold", name), 60, "the command never began")
                 run = attempts(hub, message)[0]
                 time.sleep(1)
-                asked = time.time()
+                if not functional:
+                    asked = time.time()
                 if how == "stopped":
                     hub.call("POST", "bots/prompt/stop", dict(run_id=run["id"]))
                 else:
                     computer.release(name)
                 shown = eventually(lambda: viewer.ended(run, OPEN), 60, f"{name} was never shown as over")
-                over = computer.journal("stopped" if how == "stopped" else "done", name)[0]["at"]
-                waits[how].append(round((shown - over) * 1000))
+                end = computer.journal("stopped" if how == "stopped" else "done", name)
+                assert len(end) == 1, (name, len(end))
                 [run] = answered(hub, message)
-                known[how].append(round((datetime.fromisoformat(run["finished_at"]).timestamp() - over) * 1000))
-                if how == "stopped":
-                    pressed.append(round((shown - asked) * 1000))
+                if not functional:
+                    over = end[0]["at"]
+                    waits[how].append(round((shown - over) * 1000))
+                    known[how].append(round((datetime.fromisoformat(run["finished_at"]).timestamp() - over) * 1000))
+                    if how == "stopped":
+                        pressed.append(round((shown - asked) * 1000))
                 in_order(hub, run)
                 assert (run["state"] in GOOD) == (how == "finished"), run
     finally:
         viewer.close()
         line.close()
-        print("  ms from the model's end until the hub has the result:", known)
-        print("  ms from the model's end until the person sees the turn as over:", waits)
-        print("  ms from pressing Stop until the person sees the turn as over:", pressed)
-    assert sorted(known["stopped"])[2] < 150 and sorted(pressed)[2] < 400, (known, pressed)
+        if not functional:
+            print("  ms from the model's end until the hub has the result:", known)
+            print("  ms from the model's end until the person sees the turn as over:", waits)
+            print("  ms from pressing Stop until the person sees the turn as over:", pressed)
+    if not functional:
+        assert sorted(known["stopped"])[2] < 150 and sorted(pressed)[2] < 400, (known, pressed)
 
 
 @case
@@ -1369,21 +1376,25 @@ def a_turn_with_a_slow_remote(company):
     hub.call("POST", "bots", dict(slug="slow", display_name="Slow", status="active", harness="codex",
                                   runner_id=computer.id, repo="acme/bot-slow"))
     bot, waits = Bot(hub, "slow", computer), []
+    functional = getattr(company, "functional_only", False)
     for number in range(8):
         if number == 2:
             # The runner has committed and pushed Tico's section of AGENTS.md by now.
             git("pull", "-q", "origin", "main", cwd=elsewhere)
             push(elsewhere, "knowledge/new.md", "forty two\n")
-        said = time.time()
+        if not functional:
+            said = time.time()
         run = one_answer(hub, bot.do(f"slow{number}", sh="cat knowledge/new.md || true"), f"slow{number}",
                          f"done slow{number} sh=0", seconds=120)
-        began = computer.journal("start", f"slow{number}")[0]["at"]
-        waits.append((round(began - datetime.fromisoformat(run["created_at"]).timestamp(), 3), round(began - said, 3)))
+        if not functional:
+            began = computer.journal("start", f"slow{number}")[0]["at"]
+            waits.append((round(began - datetime.fromisoformat(run["created_at"]).timestamp(), 3), round(began - said, 3)))
         time.sleep(3)
-    print("  seconds to the provider's start, from the claim and from the message:", waits)
-    claim, message = (sorted(column[1:])[len(column) // 2 - 1] for column in zip(*waits))
-    print(f"  median after the first {claim:.3f} from the claim and {message:.3f} from the message, "
-          f"fetches {len(fetches.read_text().splitlines())}")
+    if not functional:
+        print("  seconds to the provider's start, from the claim and from the message:", waits)
+        claim, message = (sorted(column[1:])[len(column) // 2 - 1] for column in zip(*waits))
+        print(f"  median after the first {claim:.3f} from the claim and {message:.3f} from the message, "
+              f"fetches {len(fetches.read_text().splitlines())}")
     assert "forty two" in computer.journal("sh", "slow3")[0]["out"]
 
 
