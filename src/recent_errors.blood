@@ -106,7 +106,9 @@ priv fn runner_words(raw: str) -> str {
         let quote = b == 39 || b == 34 || b == 96
         let opens = i == 0 || bytes[i-1] == ' ' || bytes[i-1] == '('
         if (b == '(' || (quote && opens)) && i < first { first = i }
-        if b == ')' || (quote && !opens) { last = i }
+        // Not the one in "it's".
+        let inside = i + 1 < bytes.len() && std.text.is_ascii_alnum(bytes[i+1])
+        if b == ')' || (quote && !opens && !inside) { last = i }
     }
     if first == bytes.len() { return line }
     // One that never ends takes the rest of the line with it.
