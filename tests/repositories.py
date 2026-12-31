@@ -454,7 +454,11 @@ def mirrors(world):
     # No turn socket is available. Use the last mirror, including the renamed
     # branch. No fetch from the origin should be attempted for a local copy.
     requests = len(world.github.asked)
-    env = dict(world.env, HUB_API_URL=world.url, HUB_TOKEN=TOKEN, HUB_WORKSPACE=str(world.work),
+    # The worktree command reads the turn lease on every hub request.
+    lease = world.state / "offline-lease"
+    lease.write_text(TOKEN)
+    lease.chmod(0o600)
+    env = dict(world.env, HUB_API_URL=world.url, HUB_TOKEN=f"tico-file:{lease}", HUB_WORKSPACE=str(world.work),
                HUB_BOT="demo", HUB_TASK_ID="offline")
     result = subprocess.run([RUNNER, "worktree", "add", name], cwd=world.work, env=env,
                             capture_output=True, text=True, timeout=60)

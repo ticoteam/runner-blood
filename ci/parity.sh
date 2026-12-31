@@ -69,7 +69,19 @@ if [[ "${1:-}" == --extended ]]; then
     finish
     exit 0
 fi
-check lint blood lint
+# verify.yml treats lint findings as advisory. Keep the full report and
+# reject a timeout, compiler error or any other unexpected lint failure.
+lint_log="$RUNNER_TEMP/blood-lint.log"
+lint_status=0
+timeout --kill-after=30s 5m blood lint >"$lint_log" 2>&1 || lint_status=$?
+cat "$lint_log"
+if (( lint_status == 1 )) && grep -q 'warning lint\[' "$lint_log" &&
+    ! grep -Ev '^[^:]+:[0-9]+:[0-9]+: (advice|warning) lint\[|^[[:space:]]*$' "$lint_log" >/dev/null; then
+    echo "::warning::Advisory Blood lint reported $(grep -c 'warning lint\[' "$lint_log") warnings"
+elif (( lint_status != 0 )); then
+    failed+=(lint)
+    echo "::error::Blood lint ended unexpectedly ($lint_status)"
+fi
 check unit blood test
 check turn-pipe-build cc -std=gnu11 -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/native/turn_pipe.c src/isolation/users.c -o "$RUNNER_TEMP/turn-pipe"
