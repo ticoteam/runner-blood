@@ -51,15 +51,15 @@ jobs:
           key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
       - if: steps.relay.outputs.cache-hit != 'true'
         run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
-      - name: One-off, the two cases
-        run: |
-          two="an_ai_turned_off_takes_no_company_turn an_ai_turned_off_is_not_signed_in_with_a_key"
-          if [ "${{ matrix.runner }}" = rust ]; then python3 tests/real_hub.py "$RUST_RUNNER" --reference $two; else python3 tests/real_hub.py "$BLOOD_RUNNER" $two; fi
-      - name: One-off, the same without the switch
+      - name: AI commands, Rust runner
+        if: matrix.runner == 'rust'
+        run: python3 tests/real_tools.py "$RUST_RUNNER"
+      - name: AI commands, Blood runner
+        if: matrix.runner == 'blood'
+        run: python3 tests/real_tools.py "$BLOOD_RUNNER"
+      - name: Rust runner
+        if: "!cancelled() && matrix.runner == 'rust'"
+        run: python3 tests/real_hub.py "$RUST_RUNNER" --reference --other "$BLOOD_RUNNER"
+      - name: Blood runner
         if: "!cancelled() && matrix.runner == 'blood'"
-        run: |
-          sed -i '/host.company.off = /d' src/commands/harness_live.blood
-          sed -i -e 's/let off = runner.commands.harness_unused(host.tools)/let off: Vec<str> = []/' -e 's/real.unsure = .*/real.unsure = false/' src/commands/harness_work.blood
-          git diff --stat
-          blood build --release runner.main -o "$RUNNER_TEMP/without"
-          python3 tests/real_hub.py "$RUNNER_TEMP/without" an_ai_turned_off_takes_no_company_turn an_ai_turned_off_is_not_signed_in_with_a_key || echo "ended with $?"
+        run: python3 tests/real_hub.py "$BLOOD_RUNNER" --other "$RUST_RUNNER"
