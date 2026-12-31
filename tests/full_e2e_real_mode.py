@@ -598,7 +598,7 @@ def check_downloads(hub, wait):
         hub.browse(name, "download", args={})
 
     data = bytes(range(256)) * 4096
-    known = len(hub.pages)
+    known = set(hub.pages)
     hub.refusals.update(got=[503], unwanted=[413], broken=[400])
     ask("early", 0)
     ask("got", 700000, "report.csv")
@@ -607,8 +607,8 @@ def check_downloads(hub, wait):
     ask("big", 50000001, "big.bin")
     ask("unwanted", 9, "nine.bin")
     ask("broken", 9, "nine.bin")
-    wait(lambda: len(hub.pages) == known + 17, 60, "download reports")
-    refused = {name: row.get("error") for name, row in hub.pages.items() if not row["ok"]}
+    wait(lambda: len(hub.pages) == len(known) + 17, 60, "download reports")
+    refused = {name: row.get("error") for name, row in hub.pages.items() if name not in known and not row["ok"]}
     assert refused == dict(early="no_download", big="too_large", unwanted="too_large", broken="upload_failed"), hub.pages
     assert hub.files == dict(got=(["report.csv"], data[:700000]), again=(["report.csv"], data[:700000]),
                              empty=(["[redacted].txt"], b"")), {name: (row[0], len(row[1])) for name, row in hub.files.items()}

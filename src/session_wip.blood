@@ -46,7 +46,15 @@ priv fn restore_free(folder: str, env: Vec<str>, sha: str) -> Option<bool> needs
     let added = work_git_for(folder, env, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", sha.clone()], 60)
     if !added.ok { return .None }
     for name in restore_names(added.out) { names.push(name.clone()) }
-    for name in names { if is_present("$folder/$name") { return .Some(false) } }
+    for name in names {
+        if !is_present("$folder/$name") { continue }
+        // The bot told Git to forget a file, or wrote one where a folder was.
+        // What is there now is only the commit's, and the saved work removes it.
+        if restore_blob(folder, env, "HEAD:$name").is_empty() { return .Some(false) }
+        let own = work_git_for(folder, env, ["ls-files", "--others", "-z", "--", ":(top,literal)$name"], 60)
+        if !own.ok { return .None }
+        if !own.out.is_empty() { return .Some(false) }
+    }
     .Some(true)
 }
 
@@ -67,15 +75,16 @@ priv fn restore_undone(folder: str, env: Vec<str>, sha: str, head: str) -> bool 
             if !names.contains(change.name) { names.push(change.name.clone()) }
             continue
         }
-        if !restore_same(folder, env, change.name, [sha.clone(), head.clone(), "$sha^2"]) { return false }
+        if !restore_same(folder, env, change.name, [sha.clone(), head.clone(), "$sha^2", "$sha^3"]) { return false }
         let staged = restore_blob(folder, env, ":${change.name}")
         let known = staged.is_empty()
         for from in [sha.clone(), head.clone(), "$sha^2"] { if staged == restore_blob(folder, env, "$from:${change.name}") { known = true } }
         if !known { return false }
     }
     for name in names {
-        // Followed by the commit itself, so it was looked at above.
-        if !restore_blob(folder, env, "$head:$name").is_empty() || !is_present("$folder/$name") { continue }
+        let stat = std.sys.Fs.lstat("$folder/$name") catch { std.sys.IoError { .. } => continue }
+        // What is followed, or in a folder, has a name of its own above.
+        if stat.kind is .Dir || work_git_for(folder, env, ["cat-file", "blob", "$head:$name"], 60).ok { continue }
         if !restore_same(folder, env, name, ["$sha^3", sha.clone()]) { return false }
         put.push(name.clone())
     }
