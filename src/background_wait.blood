@@ -238,22 +238,37 @@ priv fn leave_commands(db: runner.storage.Db, mut work: LeftWork, mut t: Turn, n
     apply_batch(db, mut t, batch)?
 }
 
-// Read what an earlier runner of this computer left. A turn that was still on
-// its way out then is given out again or was cut off, so its commands go too.
-priv fn left_load(mut work: LeftWork) needs { std.sys.Fs } {
+// The hub may already have accepted a turn whose reply never reached
+// this runner. Its saved completion distinguishes it from an interrupted
+// turn. Hold its mark until replay resolves, before allowing any wake.
+priv fn left_restore(db: runner.storage.Db, mut work: LeftWork, record: LeftRecord)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !identifier(record.aid) { return }
+    let run = LeftRun { record: record.clone(), restored: true }
+    if !record.settled {
+        let phase = db.background_phase(record.aid)?
+        if phase.is_empty() { work.dirty = true; return }
+        if phase == "synced" { run.record.settled = true; work.dirty = true }
+    }
+    work.runs.push(run)
+}
+
+priv fn left_load(db: runner.storage.Db, mut work: LeftWork)
+    needs { std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
     let text = std.sys.Fs.read_text(LEFT_FILE) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     let records = std.json.decode<Vec<LeftRecord>>(text) catch { std.json.Bad { .. } => return }
-    for record in records {
-        if !identifier(record.aid) { continue }
-        let run = LeftRun { record: record.clone(), restored: true }
-        if !run.record.settled {
-            run.record.settled = true
-            for item in mut run.record.commands {
-                if !item.ended { item.ended = true; item.killed = true }
-            }
-            work.dirty = true
-        }
-        work.runs.push(run)
+    for record in records { left_restore(db, mut work, record)? }
+}
+
+// A refusal releases the mark to ordinary cleanup. Acknowledgement enables
+// the existing idempotent report, even if the command ended during replay.
+priv fn left_resolved(mut work: LeftWork, aid: str, accepted: bool) {
+    for i in 0..work.runs.len() {
+        if work.runs[i].record.aid != aid || work.runs[i].record.settled { continue }
+        if accepted { work.runs[i].record.settled = true }
+        else { let _ = work.runs.try_remove(i) }
+        work.dirty = true
+        return
     }
 }
 
@@ -365,20 +380,11 @@ priv fn left_tick(mut work: LeftWork, active: Vec<Turn>, port: u64, now: u64, mu
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if work.runs.is_empty() && work.strays.is_empty() && !work.dirty { return }
     let leaving = false
-    let settled = false
-    for run in mut work.runs {
-        let here = false
+    for run in work.runs {
         for t in active {
-            // A turn whose result the hub has can stay for its last push.
-            if t.id != run.record.aid || t.done { continue }
-            here = true
-            if t.child.is_some() { leaving = true }
+            if t.id == run.record.aid && !t.done && t.child.is_some() { leaving = true }
         }
-        if !here && !run.record.settled { run.record.settled = true; settled = true }
     }
-    // At once: a runner that restarts ends the commands of a turn it cannot
-    // tell from one that was cut off.
-    if settled { work.dirty = !left_save(work) || work.dirty }
     if !leaving && work.adopting {
         // Claude is gone, and what it left belongs to this runner now.
         work.adopting = false
@@ -462,5 +468,47 @@ test "a command that ends just before Claude is killed keeps its exit code" {
         Local.adopt(0)
         let _ = Local.reap(child)
         assert code == -9
+    }
+}
+
+test "a restart protects finished background work until the saved completion is settled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, runner.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = runner.storage.open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer runner.storage.Db.close(move db)
+        let work = LeftWork {}
+        let record = LeftRecord { aid: "bg", bot: "demo", session: "s", mark: "mark", commands: [LeftCommand { title: "Check" }] }
+        db.record("bg", "{}")?
+        left_restore(db, mut work, record)?
+        assert work.runs.is_empty()
+        let _ = db.finish("bg", r#"{"outcome":"completed"}"#)?
+        left_restore(db, mut work, record)?
+        assert left_holds(work, "mark") && !work.runs[0].record.settled
+        left_resolved(mut work, "bg", false)
+        assert !left_holds(work, "mark")
+        left_restore(db, mut work, record)?
+        left_resolved(mut work, "bg", true)
+        assert work.runs[0].record.settled && work.runs[0].restored
+        work.runs.clear()
+        db.phase("bg", "synced")?
+        left_restore(db, mut work, record)?
+        assert left_holds(work, "mark") && work.runs[0].record.settled
+        work.runs.clear()
+        db.phase("bg", "historical")?
+        left_restore(db, mut work, record)?
+        assert work.runs.is_empty()
+        // A previously acknowledged record can outlive the receipt in SQLite.
+        record.aid = "pruned"
+        record.settled = true
+        left_restore(db, mut work, record)?
+        assert left_holds(work, "mark") && work.runs[0].record.settled
+        work.runs.clear()
+        record.settled = false
+        db.record("cut", "{}")?
+        let _ = db.finish("cut", r#"{"outcome":"interrupted"}"#)?
+        record.aid = "cut"
+        left_restore(db, mut work, record)?
+        assert work.runs.is_empty()
     }
 }

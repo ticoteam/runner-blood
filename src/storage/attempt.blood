@@ -97,6 +97,17 @@ pub fn Db.seen(db: Db, aid: str) -> bool needs { SQLite } fails { Error } {
     result.is_some()
 }
 
+// The background-command journal can lag behind the durable turn result.
+// Read only that result, even when its acknowledgement is already recorded.
+pub fn Db.background_phase(db: Db, aid: str) -> str needs { SQLite } fails { Error } {
+    let sql = "SELECT phase,completion FROM attempts WHERE id=? AND phase IN ('uploading','synced') AND completion IS NOT NULL"
+    let found = query(db, sql, [aid.clone()])?
+    if found.is_empty() { return "" }
+    let answer = std.json.Value.parse(found[0][1]) catch { _ => fail Error.Invalid }
+    if (answer.get("outcome") ?? .Null) != .Str("completed") { return "" }
+    found[0][0].clone()
+}
+
 pub fn Db.pending_acks(db: Db, aid: str) -> Vec<str> needs { SQLite } fails { Error } {
     let ids: Vec<str> = []
     for row in query(db, "SELECT message_id FROM inputs WHERE attempt_id=? AND phase='accepted' ORDER BY rowid", [aid.clone()])? {

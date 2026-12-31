@@ -52,9 +52,10 @@ priv fn saved_marks(text: str) -> Vec<str> {
 // Runs before any turn is taken up again, so no process of this runner can
 // carry one of these marks. A random mark names the turn. Its processes are
 // then signalled by number and start time.
-priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
+priv fn sweep_crashed(db: runner.storage.Db, mut chores: Chores, mut pool: Pool)
+    needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe, runner.storage.SQLite } fails { runner.storage.Error } {
     if !chores.enabled { return }
-    left_load(mut pool.left)
+    left_load(db, mut pool.left)?
     let text = std.sys.Fs.read_text(MARKS) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     let marks = saved_marks(text)
     if marks.is_empty() { return }

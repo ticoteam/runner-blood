@@ -163,7 +163,11 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn settle_detached(db: runner.storage.Db, mut pool: Pool, attempt: str, accepted: bool)
-    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if !pool.left.runs.is_empty() {
+        left_resolved(mut pool.left, attempt, accepted)
+        if pool.left.dirty { pool.left.dirty = !left_save(pool.left) }
+    }
     for wake in mut pool.wakes {
         if wake.watch.record.aid != attempt || wake.synced { continue }
         if accepted { wake.synced = true }
