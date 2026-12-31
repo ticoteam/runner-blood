@@ -44,6 +44,8 @@ class API(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         assert self.path.startswith("/api/v2/"), self.path
         path = self.path[8:]
+        if path == "runner-credential-migration":
+            assert self.command == "GET" and not body
         with hub.guard:
             hub.seen.append((time.monotonic(), path, body, dict(self.headers)))
         status, answer = hub.answer(path, body)
@@ -270,7 +272,19 @@ def check_commands():
         report = json.loads(call(root, "doctor", TICO_RUNNER_CONFIG=str(path)).stdout)
         assert report["runner_id"] == "live-1" and report["credentials_directory"] == str(root / "work/secrets")
         assert "Synthetic" not in report["note"]
+        initial = path.read_bytes()
         plain = hub.answer
+        for result, payload, code in [(200, {"bots": []}, 0), (200, {"bots": ["private-name"]}, 1),
+                                      (403, {"detail": "private-name"}, 1), (200, {}, 1), (200, {"bots": None}, 1)]:
+            hub.seen.clear()
+            hub.answer = lambda route, body: (result, payload)
+            check = call(root, "--config", path, "doctor", "--check-migration", expected=code)
+            assert [row[1] for row in hub.seen] == ["runner-credential-migration"]
+            assert path.read_bytes() == initial and "private-name" not in check.stdout + check.stderr
+            if not code:
+                assert json.loads(check.stdout) == {"credential_migration": "clear"}
+            elif payload.get("bots"):
+                assert "pending" in check.stderr
         hub.answer = lambda path, body: (403, {"error": {"detail": "This machine was removed"}})
         assert "This machine was removed" in call(root, "--config", path, "status", expected=1).stderr
         hub.answer = plain

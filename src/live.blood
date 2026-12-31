@@ -27,6 +27,19 @@ priv fn split_options(args: Vec<str>, options: Vec<str>) -> Vec<str> {
     words
 }
 
+// Before replacing a Rust runner, check the hub's assignment-scoped
+// migration queue. Read no local grants and never acknowledge the migration.
+priv fn migration_check(port: u64) -> u8 needs { Local, std.sys.Stdio } {
+    let answer = command_request(port, "runner-credential-migration", "", "")
+    if !success(answer) || !field(answer.body, "bots").is_array() {
+        return give_up("Cannot confirm the credential migration status. Keep the existing runner until the hub can confirm it.")
+    }
+    if !rows(field(answer.body, "bots")).is_empty() {
+        return give_up("Credential migration is pending. Finish it with the existing Rust runner before switching.")
+    }
+    if output(r#"{"credential_migration":"clear"}"#) { 0 } else { 1 }
+}
+
 priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let assigned = command_request(r.port, "runners/assignments", "", "")
     if !success(assigned) { return command_error("reading assignments", assigned) }
@@ -144,7 +157,8 @@ priv fn live_dispatch(args: Vec<str>, named: str) -> u8
     let path = absolute(if named.is_empty() { default_registration() } else { named.clone() })
     if path.is_empty() { return usage_error("there is no default registration without HOME; use --config PATH") }
     if command == "enroll" { return enroll(path, args) }
-    if args.len() != 1 && (command == "run" || command == "status" || command == "doctor") {
+    let migration = command == "doctor" && args.len() == 2 && arg(args, 1) == "--check-migration"
+    if !migration && args.len() != 1 && (command == "run" || command == "status" || command == "doctor") {
         return usage_error("$command takes no arguments")
     }
     let r = read_registration(path)
@@ -157,6 +171,7 @@ priv fn live_dispatch(args: Vec<str>, named: str) -> u8
     let announce = command == "run" || command == "doctor"
     let problem = connect_hub(r.origin, string(r.data, "token"), announce)
     if !problem.is_empty() { return give_up(problem) }
+    if migration { return migration_check(r.port) }
     match command {
         "status" => status(r.port, string(r.data, "runner_id")),
         "adopt" => adopt(r.port, r.data, args),

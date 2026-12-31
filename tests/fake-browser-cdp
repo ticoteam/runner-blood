@@ -14,6 +14,10 @@ import subprocess
 import sys
 from urllib.parse import parse_qs, urlsplit
 
+if sys.argv[1:] == ["--version"]:
+    print("Chromium 140.0.0.0")
+    raise SystemExit(0)
+
 flags = dict((a[2:].split("=", 1) + [""])[:2] for a in sys.argv[1:] if a.startswith("--"))
 profile = Path(flags["user-data-dir"])
 root = profile.parent
@@ -33,6 +37,7 @@ class Browser:
     def __init__(self):
         self.tabs, self.sessions, self.contexts = {}, {}, {}
         self.number, self.scrambled, self.news = 0, None, []
+        self.downloads, self.named = None, False
         self.create("about:blank")
 
     def fresh(self, prefix):
@@ -83,8 +88,16 @@ class Browser:
         return {"product": "Chrome/140.0.0.0", "protocolVersion": "1.3"}
 
     def do_Browser_setDownloadBehavior(self, params, target):
-        assert params["behavior"] == "allowAndName" and params["eventsEnabled"] is True
-        assert Path(params["downloadPath"]) == profile / "downloads", params
+        # Both modes are part of CDP. One writes by GUID and announces the
+        # filename in events. The other writes under the suggested name.
+        self.named = params["behavior"] == "allowAndName"
+        if self.named:
+            assert params["eventsEnabled"] is True
+            self.downloads = profile / "downloads"
+        else:
+            assert params["behavior"] == "allow" and not params.get("eventsEnabled")
+            self.downloads = profile.parent / "files/downloads"
+        assert Path(params["downloadPath"]) == self.downloads, params
         note("downloads")
         return {}
 
@@ -125,6 +138,12 @@ class Browser:
         return {"sessionId": session}
 
     def do_Emulation_setFocusEmulationEnabled(self, params, target):
+        return {}
+
+    def do_Runtime_releaseObjectGroup(self, params, target):
+        return {}
+
+    def do_Page_bringToFront(self, params, target):
         return {}
 
     def do_Page_getFrameTree(self, params, target):
@@ -194,12 +213,17 @@ class Browser:
         return {}
 
     def fetch(self, url):
-        """A click on a page `/files?name=NAME&size=N` downloads that file, under a name the browser makes up."""
+        """A click on a page `/files?name=NAME&size=N` downloads that file."""
         asked = parse_qs(urlsplit(url).query)
         guid, size = self.fresh("fetched-"), int(asked["size"][0])
-        with open(profile / "downloads" / guid, "wb") as file:
+        filename = guid if self.named else asked["name"][0]
+        if not filename or filename in (".", "..") or Path(filename).name != filename:
+            raise Fault("invalid file name")
+        with open(self.downloads / filename, "xb") as file:
             file.write((bytes(range(256)) * 4096)[:size])
             file.truncate(size)
+        if not self.named:
+            return
         self.news += [("downloadWillBegin", dict(guid=guid, url=url, suggestedFilename=asked["name"][0], frameId="F")),
                       ("downloadProgress", dict(guid=guid, totalBytes=size, receivedBytes=0, state="inProgress")),
                       ("downloadProgress", dict(guid=guid, totalBytes=size, receivedBytes=size, state="completed"))]
@@ -221,6 +245,14 @@ class Browser:
             return self.value("complete")
         if "__runnerRefs = refs" in script:
             return self.value({"text": '# Sign in\n[e1] textbox "Password" (filled)\n[e2] button "Go"\n[e3] textbox "Name"', "more": False})
+        if "globalThis.__ticoRefs = refs" in script:
+            return self.value({"items": [{"k": "h", "s": "Sign in", "l": 1},
+                                         {"k": "e", "r": 1, "role": "textbox", "name": "Password", "st": ["filled"]},
+                                         {"k": "e", "r": 2, "role": "button", "name": "Go"},
+                                         {"k": "e", "r": 3, "role": "textbox", "name": "Name"}], "cut": False})
+        if "const r = globalThis.__ticoRefs;" in script:
+            index = re.search(r"r && r\[(\d+)\]", script)
+            return self.object({0: "password", 1: "button", 2: "name"}.get(int(index.group(1))), number)
         if found:
             kind = {1: "password", 2: "button", 3: "name", 4: "file"}.get(int(found.group(1)))
             return self.object(kind, number)
@@ -245,7 +277,7 @@ class Browser:
     def object(kind, number):
         if kind is None:
             return {"result": {"type": "object", "subtype": "null", "value": None}}
-        return {"result": {"type": "object", "objectId": "%s:%d" % (kind, number)}}
+        return {"result": {"type": "object", "subtype": "node", "objectId": "%s:%d" % (kind, number)}}
 
     def do_Runtime_callFunctionOn(self, params, _):
         kind, number = params["objectId"].split(":")
@@ -275,8 +307,9 @@ class Browser:
         except Fault as fault:
             reply = {"id": call["id"], "error": {"code": -32000, "message": str(fault)}}
         reply = json.dumps(reply).encode()
-        # Two calls travel together at the start. Answer the second one first.
-        if call["method"] == "Emulation.setFocusEmulationEnabled":
+        # The GUID client sends focus and frame-tree together. Answer those in
+        # reverse. The ordinary filename client waits for focus before proceeding.
+        if self.named and call["method"] == "Emulation.setFocusEmulationEnabled":
             self.scrambled = reply
             return []
         out = [b'{"method":"Target.targetInfoChanged","params":{}}', b'{"id":987654,"result":{"text":"nobody asked"}}', reply]

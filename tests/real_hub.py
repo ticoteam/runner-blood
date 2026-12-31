@@ -90,6 +90,10 @@ class Computer:
         self.env["TICO_ROOT"] = str(runner_root(self.runner))
         (self.bin / "tico-runner").unlink()
         (self.bin / "tico-runner").symlink_to(self.runner)
+        if self.runner == getattr(self, "migration_candidate", None):
+            check = self.command("doctor", "--check-migration")
+            assert check.returncode == 0, check.stderr
+            assert json.loads(check.stdout) == {"credential_migration": "clear"}
 
     def command(self, *words, config=None):
         return subprocess.run([self.runner, "--config", config or self.config, *words], env=self.env, cwd=self.home,
@@ -462,11 +466,24 @@ def tools_from_inside_a_turn(company):
 def browser_download(company):
     """A bot gets the file that its browser downloaded, and is told in words when it cannot have it."""
     if company.reference:
-        # Rust finds Chrome by itself, and asks it for more than the stand-in knows.
-        print("  not run: the stand-in browser is made for the other runner")
+        # Preserve the legacy --reference case list. parity_hub uses the same
+        # strict assertions for all three binaries, including both Rust builds.
+        print("  not run by --reference: use parity_hub for the three-way download check")
         return
+    if company.rust_layout and not sys.platform.startswith("linux"):
+        raise RuntimeError("Rust requires Linux PATH discovery to select a synthetic browser")
     hub, computer, site = company.hub, company.computer("browsing").enrol(), "shop.acme.example"
-    computer.env["TICO_BROWSER_PATH"] = str(HERE / "fake-browser-cdp")
+    # Rust discovers the executable by name. Blood also accepts an explicit
+    # path. Refuse the case before launch if either would select real Chrome.
+    browser = (HERE / "fake-browser-cdp").resolve(strict=True)
+    if not os.access(browser, os.X_OK):
+        raise RuntimeError("the synthetic browser must be executable")
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        (computer.bin / name).symlink_to(browser)
+        found = shutil.which(name, path=computer.env["PATH"])
+        if not found or not browser.samefile(found):
+            raise RuntimeError(f"{name} must resolve to the synthetic browser")
+    computer.env["TICO_BROWSER_PATH"] = str(browser)
     computer.start(browser=True)
     bot = computer.bot("browsing")
     tool = hub.call("POST", "website-tools", dict(name="Acme shop", sites=[site]))["id"]
@@ -489,11 +506,14 @@ def browser_download(company):
     assert (folder / "report.csv").read_bytes() == data[:700000]
     # Tico takes no request this large, whatever the size it names.
     large = fetch("large", "large.bin", 30_000_000)
-    assert large["code"] != 0 and "exceeds the size limit" in large["out"] + large["err"], large
+    assert large["code"] != 0, large
     # The browser is still of use.
     empty = fetch("small", "small.bin", 1)
     assert empty["code"] == 0 and (folder / "small.bin").read_bytes() == data[:1], empty
     assert sorted(path.name for path in folder.iterdir()) == ["report.csv", "small.bin"]
+    # Keep the user-facing error check after recovery so an incorrect reason
+    # for a rejected download does not hide a second failure on the next one.
+    assert "exceeds the size limit" in large["out"] + large["err"], large
 
 
 @case
@@ -1928,6 +1948,7 @@ def handed_over(company):
     """One state folder used by one binary, then the other, then the first again. The provider goes on with
     the same session each time, whoever saved it."""
     hub, computer = company.hub, company.computer("hand-over").enrol()
+    computer.migration_candidate = getattr(company, "migration_candidate", None)
     shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
     computer.start()
     settings = hub.call("GET", "providers")
@@ -1965,6 +1986,7 @@ def handed_over(company):
 def handed_over_after_a_kill(company):
     """The first binary dies in a turn, and the other one finds what it left."""
     hub, computer = company.hub, company.computer("hand-crash").enrol().start()
+    computer.migration_candidate = getattr(company, "migration_candidate", None)
     bot = computer.bot("heir")
     one_answer(hub, bot.do("before"), "before")
     message = bot.do("cut", stream=10, hold="cut")
