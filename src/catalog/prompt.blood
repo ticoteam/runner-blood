@@ -454,8 +454,14 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
     labels(mut lines, "Current references", current_references(refs, assistant))
     let deferred = text(attempt, "deferred")
     if !deferred.is_empty() { lines.push(deferred) }
-    labels(mut lines, "Deferred tasks for this run", child(attempt, "next_run"))
-    labels(mut lines, "Deferred notes for context", child(attempt, "notes"))
+    // Bot Desk recognizes these first lines in live transcripts (Rust 975f3542995b).
+    if yes(attempt, "_cursor_history") {
+        labels(mut lines, "Deferred tasks, carried into this run (filed for your next run instead of waking you). Handle each one in this turn as well as the current message; each is its own task, so mark each done or declined with `tico task update`:", child(attempt, "next_run"))
+        labels(mut lines, "Deferred messages left for you since your last run, each with the time it was sent. They ask nothing and need no reply; use what bears on your work, and keep what you will need later:", child(attempt, "notes"))
+    } else {
+        labels(mut lines, "Deferred tasks for this run", child(attempt, "next_run"))
+        labels(mut lines, "Deferred notes for context", child(attempt, "notes"))
+    }
     if human && !setup {
         if visible(child(refs, "voice")) { lines.push("Speak in one to three short plain sentences.") }
         else { lines.push("Give the answer in the first sentence. Be concise by default. Include the full list, table, or draft requested, even when a longer reply is needed.") }
@@ -485,6 +491,13 @@ pub fn fallback_prompt(attempt: std.json.Value, cfg: std.json.Value, reason: str
     let header = text(attempt, "run_header")
     if !header.trim().is_empty() { body.push("\n\n$header") }
     body
+}
+
+test "fixture prompts keep their short deferred labels" {
+    let a = decode(r#"{"message":{"body":"now"},"next_run":[{"id":"t1"}],"notes":[{"body":"東京"}]}"#)
+    let built = prompt(a)
+    assert built.contains("Deferred tasks for this run\n") && built.contains("Deferred notes for context\n")
+    assert !built.contains("Deferred tasks, carried") && !built.contains("Deferred messages left")
 }
 
 test "a real cursor includes the entire visible delta, including rows after the triggering message" {

@@ -91,7 +91,7 @@ git -C "${TICO_SRC:?missing Tico checkout}" show 975f3542995bfadd5a729e461fe0a55
 suite docker_real_updater "$RUNNER_TEMP/updater.py"
 suite full_providers_login
 suite full_e2e_real_mode
-suite full_real_scheduler wide_history long_line long_answer handed_back gateway_limit command_words run_limit relay_restart
+suite full_real_scheduler followups wide_history long_line long_answer handed_back gateway_limit command_words run_limit relay_restart
 check command-paths python3 -B ci/command_paths.py "${TICO_SRC:?missing Tico checkout}/runner-rs/src/hosts/hub_paths.rs" --check
 suite bot_folder
 suite repositories

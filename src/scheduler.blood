@@ -86,20 +86,24 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
         if phase == "acked" || phase == "refused" || phase == "steered" { continue }
         if phase == "carried" && t.provider.harness == "pi" { continue }
         if phase != "accepted" {
-            let text = string(message, "body")
             if t.provider.harness == "codex" && (carrying || phase == "carried") {
                 carrying = true
-                if !t.followups.contains(mid) { t.followups.insert(mid.clone(), text.clone()) }
+                if !t.followups.contains(mid) {
+                    t.followups.insert(mid.clone(), runner.providers.input_text(message, t.real.active, true))
+                }
                 if phase != "carried" { let _ = db.input_phase(id, mid, .Some("carried"))? }
                 continue
             }
+            let text = runner.providers.input_text(message, t.real.active, false)
             let batch = runner.providers.steer_input(mut t.provider, mid, text)
             if !batch.accepted {
                 if t.provider.harness == "pi" { let _ = db.input_phase(id, mid, .Some("carried"))? }
                 else { t.inputs_clock.pending = true }
                 continue
             }
-            if t.provider.harness == "codex" { t.followups.insert(mid.clone(), text.clone()) }
+            if t.provider.harness == "codex" {
+                t.followups.insert(mid.clone(), runner.providers.input_text(message, t.real.active, true))
+            }
             // A crash between dispatch and Pi's receipt must leave the input
             // unresolved. save_result reports it without repeating the send.
             if t.provider.harness == "pi" { let _ = db.input_phase(id, mid, .Some("steered"))? }
@@ -260,7 +264,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         ids.sort()
         let bodies: Vec<str> = []
         for mid in ids { bodies.push(t.followups.lookup(mid) ?? "") }
-        let next = runner.providers.carry_codex(mut t.provider, ids, bodies)
+        let next = runner.providers.carry_codex(mut t.provider, ids, bodies, t.real.active)
         if next.accepted {
             t.outcome = ""
             t.earlier = both_answers(t.earlier, empty_or(t.text, t.deltas))

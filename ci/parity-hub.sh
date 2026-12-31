@@ -12,7 +12,7 @@ case "${1:-}" in old|rust|blood) ;; *) exit 2 ;; esac
 cd "$(dirname "$0")/.."
 old=975f3542995bfadd5a729e461fe0a5568e2b037e
 current=995d5ccbcec0dd7545181745e7b6becce4fae029
-candidate=a996f2bb41e0c8b84bbc5b0df80e06aef3ea81c2
+candidate=bbea5bbff600d6f5ed8bf33ea9fea802fd6effab
 export TICO_SOURCE="${TICO_SRC:?missing Tico checkout}"
 test "$(git -C "$TICO_SOURCE" rev-parse HEAD)" = "$current"
 # The runner can advance independently of the hub. A missing candidate
