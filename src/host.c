@@ -610,6 +610,17 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
         dev_drop(t);
         return NULL;
     }
+    /* What a turn's result waits for. A request that a cut network lost is given
+     * up after ten seconds, as the old runner did, and not after the usual 15. */
+    static const char *const result[] = {"/events", "/complete", "/capture", "/thread", "/ack"};
+    for (size_t i = 0; live.active && i < sizeof result / sizeof *result; ++i) {
+        size_t n = strlen(result[i]);
+        if (pn <= 9 + n || memcmp(path, "attempts/", 9) || memcmp(path + pn - n, result[i], n)) continue;
+        if (curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 10000L)) {
+            dev_drop(t);
+            return NULL;
+        }
+    }
     t->widens = live.active && pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7);
     if (!start(t)) {
         dev_drop(t);

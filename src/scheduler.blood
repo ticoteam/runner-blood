@@ -380,7 +380,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if t.done { return true }
     if !t.completion.is_empty() && displacing(pool, t.id) { return worked }
     if !t.completion.is_empty() && !send_rotation(mut pool, mut t, now, mut scratch) { return worked }
-    let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
+    // The answer to a renewal comes first, unless the network lost it.
+    let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms && now < t.renewal.started + 1000
     if (t.settlement.handle.is_none() || t.capturing) && !renewing && thread_known && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
