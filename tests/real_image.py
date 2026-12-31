@@ -24,6 +24,8 @@ NAME, HOME = "tico-real-image", "/home/runner"
 RUNNER, SHARED, GROUP = 10002, 10003, 10002
 CAPS = ("CHOWN", "DAC_OVERRIDE", "KILL", "SETGID", "SETUID")
 PI = dict(runtime="pi", harness="pi", model="kimi-k3")
+# As a second choice Pi needs a key of the agent's own.
+OWN_PI = {**PI, "bot_key": True}
 TICO = {**PI, "model": "tico-medium-1.0"}
 WHO = r"""
 status=$(cat /proc/self/status)
@@ -366,7 +368,7 @@ def personal(suite):
             eventually(lambda: not bench.there(place[len(HOME) + 1:]), 30, "the end of the copy")
 
         # That it could go on with Pi changes nothing until it does.
-        shared("stay", fallback=PI)
+        shared("stay", fallback=OWN_PI)
         bench.halt()
         (bench.root / "bin/pi").unlink()
         bench.start()
@@ -497,18 +499,19 @@ def profile(suite):
     with image(suite) as bench:
         added = []
         states, read, notes = signing(bench, "team", lambda: added)
-        command = lambda *words: call("docker", "exec", NAME, bench.runner, "--config", f"{HOME}/runner.json", "profile", *words)
+        # Only the runner's user may replace its registration, because the folder is sticky and root has no FOWNER here.
+        command = lambda user, *words: call("docker", "exec", "--user", user, NAME, bench.runner, "--config", f"{HOME}/runner.json", "profile", *words)
         bench.script("look", 'cat "$HOME/../codex/auth.json"\ntrue\n')
         bench.start()
         bench.wait(lambda: bench.beats, 120, "the runner")
-        command("add", "team")
+        command(RUNNER, "add", "team")
         added.append(True)
         bench.wait(lambda: read, 120, "the sign-in and the reading of its limits")
         assert states[-1] == "signed_in", states
         assert bench.ended(bench.send("look"))["outcome"] == "completed"
         holds("synthetic-" in journal(bench, "look")["out"], "the agents cannot read the login that was made for them")
         # The person signs in again in the container, as root.
-        command("login", "team", "codex")
+        command(0, "login", "team", "codex")
         rows = [line.split() for line in notes.read_text().splitlines()]
         assert [row[1] for row in rows].count("login") == 2 and {row[0] for row in rows} == {str(SHARED)}, rows
         for place, who in (("profiles", f"{RUNNER} 711"), ("profiles/team", f"{RUNNER} 711"),
@@ -547,7 +550,7 @@ def chat_hop(suite):
                      "pwd > @/notes/copy; chmod 644 @/notes/copy\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
         bench.script("look", 'read -r copy < @/notes/copy; cat "$copy/mine.txt" 2>/dev/null; ls "$copy" 2>/dev/null\ntrue\n')
         bench.start()
-        chat = bench.send("chat", extra=dict(personal=True), runtime="codex", harness="codex", model="gpt-test", fallback=PI)
+        chat = bench.send("chat", extra=dict(personal=True), runtime="codex", harness="codex", model="gpt-test", fallback=OWN_PI)
         note = bench.root / "notes/copy"
         bench.wait(lambda: (note.exists() and note.read_text().strip()) or chat in bench.completions, 120, "the chat on Pi")
         assert note.exists(), bench.completions[chat]
