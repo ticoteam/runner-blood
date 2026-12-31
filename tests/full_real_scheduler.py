@@ -137,7 +137,8 @@ def pi():
             slow_look()
             pi_end("hello")
         elif case == "gateway":
-            journal("model", said=model_call())
+            from urllib.parse import urlsplit
+            journal("model", said=model_call(), port=urlsplit(os.environ["TICOAI_GATEWAY_URL"]).port)
             while not (HOME / "finish").exists():
                 time.sleep(.05)
             journal("model", said=model_call())
@@ -890,11 +891,20 @@ def relay_restart():
         hub.turns = [row]
         with runner(hub) as process:
             until(hub, lambda: said(hub, "model"), process=process)
+            port = said(hub, "model")[0]["port"]
+
+            def listening():
+                import socket
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        return True
+                except OSError:
+                    return False
+
             for _ in range(2):
                 first, = relays(process.pid)
                 os.kill(first, signal.SIGKILL)
-                until(hub, lambda: relays(process.pid) not in ([], [first]), process=process)
-            time.sleep(1)
+                until(hub, lambda: relays(process.pid) not in ([], [first]) and listening(), seconds=10, process=process)
             (hub.root / "finish").touch()
             until(hub, lambda: hub.completions, process=process)
             process.send_signal(signal.SIGTERM)

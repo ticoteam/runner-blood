@@ -47,8 +47,14 @@ if [[ "${1:-}" == --extended ]]; then
     # Run on a separate VM from the focused checks. The complete scheduler
     # driver also exercises cancellation, restart and delayed providers.
     for name in full_real_scheduler full_git_creds_disk folder_fetch full_update_trial \
-        full_browser_cdp full_gateway_relay computer_health harness_live crash_report; do
+        computer_health harness_live crash_report; do
         suite "$name"
+    done
+    # As in verify.yml, these line protocols belong to the standalone
+    # service entry point. The runner itself expects a preceding "live".
+    blood build --release runner.live.main -o "$RUNNER_TEMP/live"
+    for name in full_browser_cdp full_gateway_relay; do
+        check "$name" python3 -B "tests/$name.py" "$RUNNER_TEMP/live"
     done
     # A release identifies itself in a crash report. Never stamp the source
     # used by the development checks, or publish this throwaway build.

@@ -181,6 +181,38 @@ def gateway(live, up, attempt, **more):
     return live.good("gateway", attempt=attempt, **fields)["port"]
 
 
+def check_restart(binary, up, home):
+    """The relay closes first. A new process must recover its exact port."""
+    port = 0
+    for generation in range(3):
+        root = home / f"restart-{generation}"
+        root.mkdir()
+        relay = Live(binary, "relay", root)
+        try:
+            opened = gateway(relay, up, "restart", port=port)
+            assert opened and (not port or opened == port)
+            port = opened
+            relay.bad("relay_failed", "gateway", attempt="busy", token=OTHER, key=KEY,
+                      bot="bot-1", ttl_ms=60000, local=True, port=port,
+                      upstream=f"http://127.0.0.1:{up.port}/v1")
+            link = connect(port)
+            client = link.getsockname()[1]
+            link.sendall(request())
+            data, clean = rest(link)
+            assert clean and status(data) == 200
+            if sys.platform.startswith("linux"):
+                def waiting():
+                    pair = [f"0100007F:{port:04X}", f"0100007F:{client:04X}", "06"]
+                    with open("/proc/net/tcp") as rows:
+                        return any(row.split()[1:4] == pair for row in rows)
+                assert eventually(waiting), "the relay did not actively close the test connection"
+        finally:
+            relay.kill()
+            relay.process.stdin.close()
+            relay.process.stdout.close()
+            relay.errors.close()
+
+
 def check_gateway(live, up):
     port = gateway(live, up, "g1")
     hop = ["X-Tico-Bot: forged", "User-Agent: client", "Connection: close, X-Secret-Hop", "X-Secret-Hop: 1", "TE: trailers",
@@ -437,6 +469,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         home = Path(temp).resolve()
         up = Upstream()
+        check_restart(binary, up, home)
         live = Live(binary, "relay", home)
         try:
             check_gateway(live, up)
