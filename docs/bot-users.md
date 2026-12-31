@@ -56,15 +56,15 @@ The limits of a turn do not count what its containers use. The daemon has no `no
 
 The image starts its runner as `ticorun` and names the one user of all bots in `TICO_RUNNER_BOT_UID`. This runner then does as the Rust one:
 
-* Every turn is that user, except a turn on Pi or on a Tico model. Such a turn has a user that no other bot has, so nobody reads the key in its settings. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn.
+* Every turn is that user, except a turn on Pi or on a Tico model. Such a turn has a user that no other bot has, so nobody reads the key in its settings. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn. That keeps two such turns of one bot apart only on paper: they have the same checkout, key and memory. What a turn leaves running is found by its mark here.
 * Each checkout has a group of its own, from 30000 on, and nobody else gets in. A turn with a user of its own gets the groups of the checkouts it works in. The shared user owns every checkout, so ordinary turns can still reach those of other bots. The base repositories in `repos` stay open to the group of all bots.
 * The runner cannot see where a program of another user works. While one of a turn with a user of its own runs, no idle worktree and no unused clone that it might be in is removed.
 * Before such a turn and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed.
-* A person's own chat gets a copy of the bot's folder. On Pi, or where it can fall back to Pi, it has a user of its own from the start and then does not use the computer's own sign-in.
-* A sign-in started in Tico, a check of a login and its renewal run as the bots' shared user, so its files stay the bots' to read. `PROJECTS/secrets` is the runner's alone. It makes that folder at its start, and does not start when the folder is somebody else's.
+* A person's own chat gets a copy of the bot's folder. It is the shared user's, with the computer's own sign-in, until it really goes on with Pi or a Tico model. Then the copy goes to that turn's own user, closed to all others, and back before it is removed.
+* A sign-in started in Tico, a check of a login and its renewal run as the bots' shared user, so its files stay the bots' to read. The same holds for the logins below a folder that `profile add` made: the folder is the runner's, and the runner gives the logins in it to the shared user before it uses them, once. `PROJECTS/secrets` is the runner's alone. It makes that folder at its start, and does not start when the folder is somebody else's.
 * At the Git desk one bot holds at most 16 questions at a time, and connections that ask nothing give way. So no bot keeps the others from their tokens.
 
-A runner that is root may set `TICO_RUNNER_BOT_UID` and `TICO_RUNNER_BOT_GID` as well, on Linux and with a user from 1000 on. It then does the same outside the image.
+A runner that is root may set `TICO_RUNNER_BOT_UID` and `TICO_RUNNER_BOT_GID` as well, on Linux and with a user from 1000 on. Lower numbers and group 0 are refused, because they are the system's own accounts, such as `daemon` or `www-data`; the Rust runner took them. It then does the same outside the image.
 
 Docker is not offered in the image. `tests/real_image.py` checks all this in the published image, and that the attacks work without the protection.
 

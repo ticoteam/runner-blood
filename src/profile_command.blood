@@ -49,6 +49,29 @@ priv fn profile_added(data: std.json.Value, name: str, folder: str, shared: bool
     if string(data, "default_profile").is_empty() { command_row(next, "default_profile", .Str(name.clone())) } else { next }
 }
 
+// In Tico's image the agents' user signs in and takes its turns there, so the
+// logins are its own. A person may have made them as root while the runner was
+// at work, so it looks again at each use. False when it cannot be done.
+priv fn profiles_given(registration: str) -> bool needs { Local, std.sys.Fs } {
+    let parts = users_range().split(":")
+    if registration.is_empty() || parts.len() != 3 { return true }
+    let user = std.num.parse_u64(parts[0].trim()) ?? 0
+    let group = std.num.parse_u64(parts[1].trim()) ?? 0
+    let given = true
+    let data = json(std.sys.Fs.read_text(registration) ?? "")
+    if field(data, "profiles") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !profile_label(keys[i]) || flag(values[i], "share_operator") { continue }
+            // Only a folder that Tico made, and never one a person chose.
+            let place = "${canonical(parent_folder(registration))}/profiles/${keys[i]}"
+            if canonical(expand_home(string(values[i], "dir"), host_env("HOME"))) != place || !is_folder(place) { continue }
+            // The others' logins are not used here.
+            if Local.users_home(place, user, group) != 1 && keys[i] == string(data, "default_profile") { given = false }
+        }
+    }
+    given
+}
+
 priv fn profile_command(r: Registration, args: Vec<str>) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
     let action = arg(args, 1)
     let profiles = field(r.data, "profiles")
@@ -72,6 +95,8 @@ priv fn profile_command(r: Registration, args: Vec<str>) -> u8 needs { Local, st
         if !profile_folders(root, name, shared, settings) { return give_up("cannot create the private folder $root/$name") }
         let next = profile_added(r.data, name, "$root/$name", shared)
         if !replace_private(r.path, pretty(next)) { return give_up("cannot save ${r.path}") }
+        // Where this command may not do it, the runner does.
+        let _ = profiles_given(r.path)
         let out = command_row(field(field(next, "profiles"), name), "profile", .Str(name.clone()))
         out = command_row(out, "default_profile", field(next, "default_profile"))
         return if output(pretty(out)) { 0 } else { 1 }
@@ -111,6 +136,13 @@ priv fn profile_sign_in(r: Registration, name: str, runtime: str) -> u8 needs { 
         settings.push("$key=$value")
     }
     let words = if runtime == "codex" { "login" } else { "auth\nlogin" }
+    // What root writes in a login of the agents would be closed to them.
+    let owner = Local.users_owner(place)
+    let user = owner / 4294967296
+    if Local.users_me() == 0 && user >= 1000 {
+        words = "as-bot\n$user\n${owner % 4294967296}\n$program\n$words"
+        program = own_program()
+    }
     let _ = Local.take_over(program, words, std.text.join(settings, "\n"))
     give_up("$command could not be started")
 }

@@ -516,6 +516,48 @@ def healed_folder(suite):
         bench.halt()
 
 
+def git_pipes(suite):
+    """A pipe as Git's index or in its list of worktrees ends with a Git time limit, and stops no other agent."""
+    with bots(suite) as bench:
+        answer = bench.answer
+
+        def roomy(path, body, token):
+            status, said = answer(path, body, token)
+            return status, {**said, "turns_at_once": 3} if path == "runners/heartbeat" else said
+
+        bench.answer = roomy
+        bench.script("index", 'cd "$(git rev-parse --absolute-git-dir)"; rm index; mkfifo index\n')
+        bench.script("list", 'cd "$(git rev-parse --absolute-git-dir)"; mkdir -p worktrees/trap; mkfifo worktrees/trap/gitdir\n')
+        for name in ("after", "calm"):
+            bench.script(name, "id -u\n")
+        bench.start()
+        bench.ready()
+        slowest, times = 0, {}
+
+        def rounds(what, **turns):
+            """Meanwhile an agent without a repository has one turn after the other."""
+            nonlocal slowest
+            began = time.monotonic()
+            left = {bench.send(name, bot=bot): bot for bot, name in turns.items()}
+            while left:
+                sent = time.monotonic()
+                holds(sent - began < 420, f"{what} of {sorted(left.values())} has not ended after 420 s")
+                assert bench.ended(bench.send("calm", bot="fresh"), 60)["outcome"] == "completed"
+                slowest = max(slowest, time.monotonic() - sent)
+                for turn in [turn for turn in left if turn in bench.completions]:
+                    times[f"{what} of {left.pop(turn)}"] = time.monotonic() - began
+
+        rounds("the turn", demo="index", other="list")
+        for name, pipe in (("index", "index"), ("list", "worktrees/trap/gitdir")):
+            assert journal(bench, name)["code"] == 0, journal(bench, name)
+            bot = "demo" if name == "index" else "other"
+            root_call("test", "-p", bench.folder(bot) / ".git" / pipe)
+        rounds("the next turn", demo="after", other="after")
+        bench.halt()
+        said = ", ".join(f"{what} {seconds:.0f} s" for what, seconds in times.items())
+        return f"{said}; the slowest turn of another agent {slowest:.1f} s"
+
+
 def restored_work(suite):
     """A pipe where the runner notes that it puts a task's work back keeps that task from no turn."""
     with bots(suite) as bench:
@@ -711,7 +753,8 @@ if __name__ == "__main__":
               watch_link, watch_state, health_reader, healed_folder, restored_work]
     if not unprotected:
         # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.
-        checks.append(own_notes)
+        # Nothing here takes Git's time limits out.
+        checks += [own_notes, git_pipes]
     if INNER not in os.environ:
         # The service manager's units are outside the network namespace.
         failed = os.fork()

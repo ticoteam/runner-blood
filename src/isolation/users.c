@@ -477,6 +477,7 @@ static int checkout_at(int parent, const char *name) {
     return !fstatat(parent, git, &info, AT_SYMLINK_NOFOLLOW);
 }
 
+/* Without a group nothing is opened to anyone. */
 static void tend(int parent, const char *name, uid_t from, uid_t to, gid_t group, dev_t device, unsigned depth) {
     struct stat info;
     int entry = openat(parent, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
@@ -484,7 +485,8 @@ static void tend(int parent, const char *name, uid_t from, uid_t to, gid_t group
     int folder = S_ISDIR(info.st_mode);
     mode_t mode = info.st_mode & 0777, open_to = mode | 0060 | (mode & 0111 || folder ? 0010 : 0);
     /* A checkout is opened only together with a group of its own, in gate. */
-    if (!depth && folder && checkout_at(parent, name)) open_to = info.st_gid >= FIRST_GROUP && info.st_gid <= LAST_GROUP ? 0770 : 0700;
+    if (!group) open_to = mode;
+    else if (!depth && folder && checkout_at(parent, name)) open_to = info.st_gid >= FIRST_GROUP && info.st_gid <= LAST_GROUP ? 0770 : 0700;
     if (info.st_uid == from) {
         if ((folder || S_ISREG(info.st_mode)) && mode != open_to) {
             struct stat again;
@@ -494,7 +496,7 @@ static void tend(int parent, const char *name, uid_t from, uid_t to, gid_t group
             if (fd >= 0) close(fd);
             setfsuid(before);
         }
-        if (to != from) (void)!fchownat(entry, "", to, group, AT_EMPTY_PATH);
+        if (to != from) (void)!fchownat(entry, "", to, group ? group : (gid_t)-1, AT_EMPTY_PATH);
     }
     close(entry);
     int fd = folder ? openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
@@ -510,12 +512,90 @@ static void tend(int parent, const char *name, uid_t from, uid_t to, gid_t group
 int32_t dev_users_hand(const char *path, size_t n, uint64_t from, uint64_t to, uint64_t group) {
     char name[PATH_MAX];
     struct stat info;
-    if (!n || n >= sizeof name || *path != '/' || memchr(path, 0, n) || !from || !to || !group || from > INT32_MAX || to > INT32_MAX || group > INT32_MAX) return 0;
+    if (!n || n >= sizeof name || *path != '/' || memchr(path, 0, n) || !from || !to || from > INT32_MAX || to > INT32_MAX || group > INT32_MAX) return 0;
     memcpy(name, path, n);
     name[n] = 0;
     if (lstat(name, &info) || !S_ISDIR(info.st_mode)) return 0;
     tend(AT_FDCWD, name, (uid_t)from, (uid_t)to, (gid_t)group, info.st_dev, 0);
     return 1;
+}
+
+/* Lets the other users of the image pass through a folder of the user of now,
+ * to what they were given in it. None of them can list it. */
+int32_t dev_users_pass(const char *path, size_t n) {
+    char name[PATH_MAX];
+    if (!users.shared) return 1;
+    if (!n || n >= sizeof name || memchr(path, 0, n)) return 0;
+    memcpy(name, path, n);
+    name[n] = 0;
+    int dir = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int ok = dir >= 0 && !fchmod(dir, 0711);
+    if (dir >= 0) close(dir);
+    return ok;
+}
+
+/* ---- The logins of a profile ---- */
+
+static int runners(const struct stat *info) { return !info->st_uid || info->st_uid == geteuid(); }
+
+static void give_all(int parent, const char *name, uid_t uid, gid_t gid, dev_t device, unsigned depth) {
+    struct stat info;
+    int entry = openat(parent, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (entry < 0 || fstat(entry, &info) || info.st_dev != device || depth > 128) { if (entry >= 0) close(entry); return; }
+    int fd = S_ISDIR(info.st_mode) ? openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    DIR *dir = fd < 0 ? NULL : fdopendir(fd);
+    struct dirent *item;
+    while (dir && (item = readdir(dir)))
+        if (strcmp(item->d_name, ".") && strcmp(item->d_name, "..")) give_all(dirfd(dir), item->d_name, uid, gid, device, depth + 1);
+    if (dir) closedir(dir); else if (fd >= 0) close(fd);
+    (void)!fchownat(entry, "", uid, gid, AT_EMPTY_PATH);
+    close(entry);
+}
+
+/* Gives the logins in PROFILES/NAME to the agents' user. The folder itself
+ * stays the runner's, and others only pass through. A home is closed to the
+ * agents until all in it is theirs, because it goes last. One that is theirs
+ * is never looked through again: they could have put anything there. A person
+ * may have made all this as root. */
+int32_t dev_users_home(const char *path, size_t n, uint64_t uid, uint64_t gid) {
+    static const char *const homes[] = {"codex", "claude"};
+    char name[PATH_MAX];
+    struct stat info;
+    if (!n || n >= sizeof name || *path != '/' || memchr(path, 0, n) || uid < 1000 || uid > INT32_MAX || !gid || gid > INT32_MAX) return 0;
+    memcpy(name, path, n);
+    name[n] = 0;
+    char *leaf = strrchr(name, '/');
+    *leaf++ = 0;
+    int above = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int folder = above < 0 || !*leaf ? -1 : openat(above, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int ok = folder >= 0, ours = ok;
+    for (int i = 0; ok && i < 2; ++i) {
+        int dir = i ? folder : above;
+        ok = !fstat(dir, &info);
+        if (!ok || !runners(&info)) { ours = 0; continue; }
+        if (info.st_uid != geteuid()) ok = !fchown(dir, geteuid(), (gid_t)-1);
+        if (ok && (info.st_mode & 0777) != 0711) ok = !fchmod(dir, 0711);
+    }
+    for (int i = 0; ok && i < 2; ++i) {
+        if (ours) (void)!mkdirat(folder, homes[i], 0700);
+        ok = !fstatat(folder, homes[i], &info, AT_SYMLINK_NOFOLLOW) && S_ISDIR(info.st_mode);
+        if (!ok || info.st_uid == uid) continue;
+        if (ours && runners(&info)) give_all(folder, homes[i], (uid_t)uid, (gid_t)gid, info.st_dev, 0);
+        ok = !fstatat(folder, homes[i], &info, AT_SYMLINK_NOFOLLOW) && info.st_uid == uid;
+    }
+    if (folder >= 0) close(folder);
+    if (above >= 0) close(above);
+    return ok;
+}
+
+/* Whose a folder is: the user's number, and the group's in the lower half. */
+uint64_t dev_users_owner(const char *path, size_t n) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!n || n >= sizeof name || memchr(path, 0, n)) return 0;
+    memcpy(name, path, n);
+    name[n] = 0;
+    return lstat(name, &info) || !S_ISDIR(info.st_mode) ? 0 : (uint64_t)info.st_uid << 32 | info.st_gid;
 }
 
 /* ---- A group for each checkout ---- */
@@ -940,6 +1020,9 @@ int32_t dev_users_hand(const char *path, size_t n, uint64_t from, uint64_t to, u
     (void)path; (void)n; (void)from; (void)to; (void)group;
     return 0;
 }
+int32_t dev_users_pass(const char *path, size_t n) { (void)path; (void)n; return 1; }
+int32_t dev_users_home(const char *path, size_t n, uint64_t uid, uint64_t gid) { (void)path; (void)n; (void)uid; (void)gid; return 1; }
+uint64_t dev_users_owner(const char *path, size_t n) { (void)path; (void)n; return 0; }
 uint32_t dev_users_acting(void) { return 0; }
 int dev_users_foreign(uint32_t owner) { (void)owner; return 0; }
 void dev_users_thread(void) {}

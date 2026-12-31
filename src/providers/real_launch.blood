@@ -230,8 +230,10 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if docker_awaited(mut t, now) { return false }
         if t.real.run.child.is_none() { place_gate(mut t) }
         if turn_shares(t) {
+            // It has to come back even when it gets only half the way.
+            if turn_apart(t) { t.real.lent = true }
             let run = std.mem.replace(mut t.real.run, RealRun {})
-            let state = hand_step(mut run, t, now)
+            let state = hand_step(mut run, t, turn_user(t), now)
             t.real.run = move run
             if state == "waiting" { return false }
             if state == "failed" {
@@ -579,7 +581,7 @@ priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillF
     if !identifier(t.id) || t.id.starts_with(".") || !real_open_folder(mut pool) || !skill_dir(folder) { return false }
     t.real.private_files = true
     let known = false
-    for slot in pool.homes { if slot.owner == "real" && slot.path == folder { known = true } }
+    for slot in pool.homes { if slot.owner == "real" && slot.path == folder && slot.bot == turn_user(t) { known = true } }
     if !known {
         pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: turn_user(t), runtime: "", plan: t.id.clone() })
     }
@@ -591,13 +593,13 @@ priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillF
 
 // Only one runner holds this state folder. Anything found here at the first
 // use was left by a runner that stopped without cleaning up.
-priv fn real_open_folder(mut pool: Pool) -> bool needs { std.sys.Fs } {
-    if pool.real_swept { return skill_dir("real-turns") }
+priv fn real_open_folder(mut pool: Pool) -> bool needs { Local, std.sys.Fs } {
+    if pool.real_swept { return skill_dir("real-turns") && Local.users_pass("real-turns") == 1 }
     pool.real_swept = true
     if (try std.sys.Fs.lstat("real-turns")) is .Ok(_) {
         std.sys.Fs.remove_tree("real-turns") catch { std.sys.IoError { .. } => return false }
     }
-    skill_dir("real-turns")
+    skill_dir("real-turns") && Local.users_pass("real-turns") == 1
 }
 
 // A plan the bot keeps has one private home per bot, so its command finds its
