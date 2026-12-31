@@ -24,6 +24,8 @@ NOT_HERE = dict.fromkeys(("bot_new_to_the_computer", "a_turn_with_a_slow_remote"
                          "it needs the computer's own Git sign-in, which no agent has here")
 NOT_HERE.update(
     a_computer_with_a_login_folder_of_its_own="it is about the computer's own sign-ins, which no agent has here",
+    computer_key_signs_codex_in="it is about the computer's own sign-ins, which no agent has here",
+    named_account_is_removed="it keeps a login from its tool with a folder's mode, which holds nothing back from root",
     an_inbox_summary_on_the_persons_own_plan="the runner writes no inbox summaries here",
     old_session_folders="its folders lie elsewhere here, and real_os_attacks.py checks how one goes",
     fallback_the_hub_can_follow="an agent whose payer is chosen, as each is here, never falls back, with neither runner",

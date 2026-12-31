@@ -36,8 +36,6 @@ CUTS = [
     # Whose rights the runner reads an agent's bot.yaml with, and takes back what its watcher wrote.
     ("src/watch_desk.blood", "Local.act(bot)", 'Local.act("")', 3),
     ("src/watch_run.blood", "    let was = Local.act(bot)\n    state_back(", '    let was = Local.act("")\n    state_back(', 1),
-    # The runner's own folder, which agents pass through and change nothing in.
-    ("src/isolation/users.c", "fchmod(users.state, 0711)", "fchmod(users.state, 0777)", 1),
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),

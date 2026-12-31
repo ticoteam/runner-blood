@@ -506,7 +506,10 @@ if __name__ == "__main__":
     hosted()
     unprotected = "--unprotected" in sys.argv
     checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, old_commit, git_crowd, swept_tree,
-              watch_link, watch_state, own_notes]
+              watch_link, watch_state]
+    if not unprotected:
+        # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.
+        checks.append(own_notes)
     if INNER not in os.environ:
         # The service manager's units are outside the network namespace.
         failed = os.fork()
