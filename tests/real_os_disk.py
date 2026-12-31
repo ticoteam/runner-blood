@@ -360,6 +360,13 @@ def room(suite):
             stays += [gone / name for name in ("ahead", "untracked", "edited", "ignored", "stashed/app.txt", "stashed/.git")]
             (gone / "notes.txt").write_text("mine\n")
             stays.append(gone / "notes.txt")
+            # Work of a task that was set aside in Git, though its commit is on the origin too.
+            for kind in ("wip", "recovery"):
+                aside = projects.clone(gone / f"task-{kind}")
+                git(aside, "update-ref", f"refs/tico/session-{kind}/task-1", "HEAD")
+                stays.append(aside)
+            # A bot's folder that was replaced, and one whose new clone is not whole yet.
+            stays += [projects.clone(work / name) for name in ("bot-away.set-aside-1700000000", ".bot-away.part", "repos/.acme__app.part")]
             # One that borrows the objects of its neighbour keeps both.
             lent = work / "bot-lent.data"
             stays.append(projects.clone(lent / "lender"))
@@ -403,6 +410,11 @@ def room(suite):
                 branch = "tico-session/" + (name if name != "other-branch" else "another")
                 git(main, "worktree", "add", "--quiet", "-b", branch, str(sessions / name), "origin/main")
             goes.append(sessions / "idle")
+            # What was set aside for that task outlives its worktree.
+            for kind in ("wip", "recovery"):
+                git(main, "update-ref", f"refs/tico/session-{kind}/idle", "origin/main")
+            aside = git(main, "for-each-ref", "refs/tico")
+            assert len(aside.splitlines()) == 2, aside
             (sessions / "changed/new.txt").write_text("mine\n")
             commit(sessions / "saved-here", "only-here.txt")
             stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch", "used")]
@@ -467,6 +479,7 @@ def room(suite):
             now = reserve.stat()
             assert (now.st_ino, now.st_mtime_ns, now.st_size) == (kept.st_ino, kept.st_mtime_ns, 16 << 20), "the room kept for running turns was touched"
             assert git(stashed, "stash", "list"), "a stash is gone"
+            assert git(main, "for-each-ref", "refs/tico") == aside, "work that was set aside for a task is gone"
             assert not (work / "emp-away.data").exists() and disk.filler.exists()
 
             kinds = {row["kind"]: row["count"] for row in report["classes"]}

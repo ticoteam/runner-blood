@@ -56,6 +56,12 @@ def many_turns(suite):
         finally:
             running, files = len(list(up.iterdir())), open_files(bench.process.pid)
             print(f"       {idle} open files without a turn, {files} with {running} turns", flush=True)
+        if bench.completions:
+            # Its complaint comes after its end.
+            try:
+                bench.wait(lambda: bench.complaints, 10, "what the command said")
+            except AssertionError as silence:
+                print("      ", silence, flush=True)
         assert not bench.completions, f"a turn ended with {running} running: {list(bench.completions.values())[0]}"
         assert files > LIMIT, f"only {files} open files, so this proves nothing"
         (bench.root / "go").touch()

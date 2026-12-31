@@ -144,7 +144,7 @@ class Bench:
         self.errors, self.turns, self.unknown, self.beats = [], [], set(), []
         self.events, self.completions, self.started = defaultdict(list), {}, []
         self.serial, self.process, self.repositories = 0, None, ["acme/one"]
-        self.leases, self.given = {}, defaultdict(int)
+        self.leases, self.given, self.complaints = {}, defaultdict(int), {}
         # What the hub says of the release that it runs.
         self.desired = None
         for name in ("bin", "do", "pids"):
@@ -214,6 +214,10 @@ class Bench:
                 return 200, dict(ack_seq=body["events"][-1]["seq"])
             if action == "complete":
                 self.completions[self.named(attempt)] = body
+                return 200, {}
+            if action == "diagnostics":
+                # What a command wrote to its error output.
+                self.complaints[self.named(attempt)] = body
                 return 200, {}
             if action == "renew":
                 return 200, dict(lease_seconds=LEASE)
@@ -332,7 +336,7 @@ class Bench:
     def explain(self):
         print("      hub errors", self.errors[-3:], "unknown", sorted(self.unknown), "started", self.started)
         for name, done in list(self.completions.items())[-3:]:
-            print("      completed", name, json.dumps(done)[:600])
+            print("      completed", name, json.dumps(done)[:600], json.dumps(self.complaints.get(name))[:1500])
         for path in sorted((self.root / "journal").glob("*")):
             print("      journal", path.name, path.read_text()[-1500:])
         print("      log", self.said()[-3500:].replace("\n", "\n        "), flush=True)

@@ -213,10 +213,12 @@ def popups(b):
     opened = shown["tab"]
     b.do("tab_close", tab=opened)
     assert b.do("state")["title"] == "Opener"
-    shown = b.click("Open and close")
-    assert shown["title"] == "Closing", shown
-    b.click("Finish")
-    assert b.do("state")["title"] == "Opener"
+    # Gone after the click, before the button is let go, and before the key is.
+    for finish in [lambda: b.click("Finish")] * 5 + [lambda: b.click("Leave"), lambda: b.do("key", key="Enter")]:
+        shown = b.click("Open and close")
+        assert shown["title"] == "Closing", shown
+        assert finish()["title"] == "Opener"
+        assert b.do("state")["title"] == "Opener"
     assert 'button "Open one"' in b.do("read")["text"]
 
 
