@@ -236,13 +236,13 @@ def runner(source):
                 box.stop()
                 assert this.token.read_text().strip() not in box.log()
 
-    def move(box, this, image):
+    def move(box, this, image, error=""):
         """The container ends and one of the other image starts, while the updater still waits for Docker."""
         this.swap(image)
         box.until(box.hold.exists, "the runner saves its hold")
         box.stop()
         box.start(image)
-        assert box.says("updating")["release"] == image
+        assert box.says("updating", error)["release"] == image
         box.quiet()
         this.swapped()
 
@@ -280,8 +280,9 @@ def runner(source):
         box.says("updating", "does not answer")
         this.up()
         this.swap(OLD)
-        box.says("updating", "Holding new work")
-        move(box, this, OLD)
+        hold = f"Holding new work until Docker confirms the runner on v{OLD}"
+        box.says("updating", hold)
+        move(box, this, OLD, hold)
         works(box, "rolled_back", f"Docker then confirmed the runner on v{OLD}")
     print("PASS cut", flush=True)
 

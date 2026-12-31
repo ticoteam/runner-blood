@@ -80,8 +80,12 @@ class Updater(BaseHTTPRequestHandler):
         elif self.command == "POST" and self.path == "/update":
             server.asked.append(json.loads(raw))
             status, answer = server.code, {}
-            if status == 202:
+            # A 409 here means another caller started this pull between GET and POST.
+            # The real updater reports the active pull on subsequent status checks.
+            if status in (202, 409):
                 server.status = dict(state="pulling", to=f"v{server.asked[-1]['version']}", message="")
+                if status == 409:
+                    answer = dict(server.status, error="an update is already running")
         else:
             status, answer = 404, dict(error="not found")
         data = json.dumps(answer).encode()
@@ -264,6 +268,10 @@ def answers():
             this.start(OLD, **env)
             this.says(state, error)
             assert len(this.asked) == asked and all(row == dict(version=NEW) for row in this.asked), this.asked
+            if code == 409:
+                # A later pulling status must not hide a launch reported as a failure.
+                saved = this.hub.state / "update-status.json"
+                assert not saved.exists() or json.loads(saved.read_text())["state"] != "failed"
             if state == "failed" and asked:
                 saved = json.loads((this.hub.state / "update-status.json").read_text())
                 assert saved["state"] == "failed" and saved["target"] == NEW and error in saved["error"], saved

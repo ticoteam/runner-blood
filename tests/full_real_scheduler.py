@@ -22,7 +22,8 @@ PIECES = [SECRET[:12], SECRET[12:27], SECRET[27:]]
 VERSIONS = {"claude": "2.1.200 (Claude Code)", "codex": "codex-cli 0.154.0", "pi": "0.80.1", "agy": "1.5.22"}
 # What a turn runs, and all that its tool events may say about it.
 COMMANDS = {"tico find payroll-dispute quickly": "tico find", "tico task close 7f3a --reason payroll-dispute": "tico task close",
-            "NOTE='payroll-dispute today' npm test": "npm", "cd 'a; payroll-dispute' && [[ a || payroll-dispute ]]": ""}
+            "NOTE='payroll-dispute today' npm test": "npm", "cd 'a; payroll-dispute' && [[ a || payroll-dispute ]]": "cd",
+            "cd /repo && [[ a || payroll-dispute ]]": ""}
 THIRD_LOGIN = "third-access-token-of-the-plan"
 THREAD = "00000000-0000-4000-8000-000000000001"
 

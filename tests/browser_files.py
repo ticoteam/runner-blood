@@ -44,7 +44,7 @@ PAGES = {
 OLD, NEW, SLOW, STUCK, HUGE, ECHO, HIDDEN = "e2", "e3", "e4", "e5", "e6", "e7", "e9"
 
 # Replies for a download's bytes by command. None is a 200 whose body is not JSON.
-REPLIES = {"send-busy": [503, 429, 200], "send-down": [503, 503, 503], "send-refused": [413], "send-timeout": [408], "send-garbled": [None]}
+REPLIES = {"send-busy": [503, 429, 200], "send-down": [503, 503, 503], "send-refused": [413], "send-timeout": [408], "send-garbled": [None, None, None]}
 
 
 class Saved:
@@ -274,7 +274,7 @@ def waits(files, order):
     begun, ended = seen.index(("report", "partial-slow")), seen.index(("file", "partial-waited"))
     require(order[ended][2] - order[begun][2] >= SLOW_MS / 1000 - 0.5, "partial file sent early")
     require(any(not name.startswith("partial-") for _, name in seen[begun:ended]), "a wait blocked other profiles")
-    for name in ("send-busy", "send-down"):
+    for name in ("send-busy", "send-down", "send-garbled"):
         times = [at for _, _, at in files[name]]
         require(len(times) == 3 and files[name][0][:2] == files[name][1][:2] == files[name][2][:2], "retry changed")
         require(times[1] - times[0] >= 0.95 and times[2] - times[1] >= 1.95, "retry spacing " + name)

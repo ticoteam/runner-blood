@@ -172,7 +172,9 @@ TICKET = "3" * 64
 class PlanOwner(Patient):
     def do_GET(self):
         root = "/api/v2/runners/me/browser-exit/"
-        if not self.path.startswith(root):
+        # Patient also dispatches POST through do_GET. Ticket redemption
+        # must reach hub.answer before the owner can acknowledge the tunnel.
+        if self.command != "GET" or not self.path.startswith(root):
             return super().do_GET()
         self.protocol_version = "HTTP/1.1"
         self.connection.settimeout(20)

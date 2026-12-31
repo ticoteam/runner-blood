@@ -66,7 +66,7 @@ fi
 check lint blood lint
 check unit blood test
 check turn-pipe-build cc -std=gnu11 -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/native/turn_pipe.c -o "$RUNNER_TEMP/turn-pipe"
+    tests/native/turn_pipe.c src/isolation/users.c -o "$RUNNER_TEMP/turn-pipe"
 check turn-pipe "$RUNNER_TEMP/turn-pipe"
 suite real_network_faults --reply-limits
 suite full_transport_auth
