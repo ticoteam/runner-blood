@@ -225,6 +225,9 @@ priv struct SkillStage {
     bundles: Vec<SkillBundle> = []
     done: bool = false
     folder: str = ""
+    // What is in it, for a turn that goes on as another user.
+    leaf: str = ""
+    plan: Vec<SkillFile> = []
 }
 
 priv const SKILLS_LIMIT_US: u64 = 30000000
@@ -260,13 +263,13 @@ priv fn skills_ready(mut s: SkillStage, port: u64, aid: str, bot: str) -> bool
         }
         s.at += 1
     }
-    s.folder = place_stage(s, port, aid, bot)
+    s.folder = place_stage(mut s, port, aid, bot)
     s.rows.clear()
     s.bundles.clear()
     true
 }
 
-priv fn place_stage(s: SkillStage, port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn place_stage(mut s: SkillStage, port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
     if s.bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
     let pairs: Vec<str> = []
     for b in s.bundles { pairs.push("${b.name}:${b.sha}") }
@@ -295,7 +298,17 @@ priv fn place_stage(s: SkillStage, port: u64, aid: str, bot: str) -> str needs {
     let receipt = "{\"staged\":[$entries]}"
     let key = digest_bytes(receipt)
     tell(port, "attempts/$aid/skills/receipt", receipt, "skills-receipt:$aid:${key[..16]}")
+    if Local.users_on() == 2 {
+        s.leaf = leaf
+        s.plan = move plan
+    }
     folder
+}
+
+// The same folder once more, for the user the runner works as now.
+priv fn skills_again(s: SkillStage) -> str needs { Local, std.sys.Fs } {
+    if s.leaf.is_empty() || !skill_dir("skill-sessions") || !place_skills("skill-sessions", s.leaf, s.plan, 0) { return "" }
+    "skill-sessions/${s.leaf}"
 }
 
 test "bundle paths and payloads fit the company skill contract" {

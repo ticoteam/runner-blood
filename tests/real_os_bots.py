@@ -320,6 +320,8 @@ def refused(suite):
 
         for bad in ("20000", "0-10", "20999-20000", "x-y", "20000-90000000000"):
             why("TICO_RUNNER_BOT_UIDS", dict(TICO_RUNNER_BOT_UIDS=bad))
+        for user, group in (("999", "1500"), ("1500", "0")):
+            why("TICO_RUNNER_BOT_UID must be", dict(TICO_RUNNER_BOT_UID=user, TICO_RUNNER_BOT_GID=group))
         root_call("useradd", "--uid", "20500", "--no-create-home", "tico-test-taken")
         try:
             why("tico-test-taken")

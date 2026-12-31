@@ -59,24 +59,11 @@ priv fn own_turn(t: Turn) -> bool {
     usage_runtime(harness) == "pi" || gateway_turn(t)
 }
 
-// Whether this turn is on Pi or can still get there.
-priv fn may_be_pi(t: Turn) -> bool {
-    if usage_runtime(t.provider.harness) == "pi" { return true }
-    let cfg = field(t.attempt, "config")
-    let choices = rows(field(cfg, "fallback_models"))
-    choices.push(field(cfg, "fallback"))
-    choices.push(cfg)
-    for choice in choices { if runner.catalog.resolve(choice) == "pi" { return true } }
-    false
-}
-
 // Where the bots share a user, such a turn still has one that no other bot
-// has. A turn in a folder of its own cannot change its user, so it has that
-// one throughout.
+// has, from the moment it gets there.
 priv fn turn_user(t: Turn) -> str needs { Local } {
     if Local.users_on() != 2 { return t.bot.clone() }
-    let alone = flag(t.attempt, "personal") || page_request(t.attempt) || turn_lane(t.attempt).starts_with("entity:")
-    if own_turn(t) || (alone && (flag(t.attempt, "gateway") || may_be_pi(t))) { ".tico-${t.bot}" } else { t.bot.clone() }
+    if own_turn(t) { ".tico-${t.bot}" } else { t.bot.clone() }
 }
 
 // From here on the runner works as this turn's user, in the turn's checkouts.
@@ -119,37 +106,54 @@ priv fn turn_moves(mut t: Turn) needs { Local, std.sys.Fs } {
     t.real.shared = false
     if !before.is_empty() {
         t.real.root = ""
-        if !t.skills.folder.is_empty() {
-            let _ = Local.act(before)
-            t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? ""
-        }
+        let _ = Local.act(before)
+        close_page(mut t)
     }
     let _ = act_turn(t)
+    if !before.is_empty() && !t.skills.folder.is_empty() { t.skills.folder = skills_again(t.skills) }
 }
 
 // Whether a turn needs its checkout opened or given back before it goes on.
 priv fn turn_shares(t: Turn) -> bool needs { Local } {
-    Local.users_on() == 2 && !t.real.shared && (t.real.own || t.real.lent) && (t.place.kind == "main" || t.place.kind == "task") &&
+    if Local.users_on() != 2 || t.real.shared { return false }
+    if turn_apart(t) { return t.real.lent || turn_user(t) != t.place.maker }
+    (t.real.own || t.real.lent) && (t.place.kind == "main" || t.place.kind == "task") &&
         t.place.main.starts_with("/")
 }
 
+// A turn that has its folder to itself, like a person's own chat.
+priv fn turn_apart(t: Turn) -> bool { !t.place.maker.is_empty() && t.place.folder.starts_with("/") }
+
+// Such a folder is one user's at a time and is opened to nobody.
+priv fn copy_words(t: Turn, from: str, to: str) -> Vec<str> needs { Local } {
+    ["hand-over", "${Local.users_number(from)}", "${Local.users_number(to)}", "0", t.place.folder.clone()]
+}
+
 // A child gives what such a turn made in the bot's checkout to the user of all
-// bots, and opens what that one has there to the group. What it is asked is
-// kept on the disk until the turn has ended, for a runner that stops before.
-priv fn hand_step(mut run: RealRun, t: Turn, now: u64) -> str needs { Local, std.sys.Fs } {
+// bots, and opens what that one has there to the group. A folder that is the
+// turn's alone goes to `to`. What gives it all back is kept on the disk until
+// the turn has ended, for a runner that stops before.
+priv fn hand_step(mut run: RealRun, t: Turn, to: str, now: u64) -> str needs { Local, std.sys.Fs } {
     if run.child.is_none() {
-        let from = Local.users_number(".tico-${t.bot}")
-        let to = Local.users_number(CHECK_USER)
-        if from == 0 || to == 0 || !identifier(t.id) { return "failed" }
-        let words: Vec<str> = ["hand-over", "$from", "$to", "${Local.users_group()}", t.place.main.clone()]
-        let paths = turn_checkouts(t)
-        paths.push(t.place.folder.clone())
-        paths.push(t.skills.folder.clone())
-        for path in paths {
-            if path.starts_with("/") && !words.contains(path) { words.push(path.clone()) }
+        let own = ".tico-${t.bot}"
+        let words: Vec<str> = ["hand-over", "${Local.users_number(own)}", "${Local.users_number(CHECK_USER)}", "${Local.users_group()}", t.place.main.clone()]
+        let back = words.clone()
+        if turn_apart(t) {
+            let maker = t.place.maker.clone()
+            let other = if maker == own { t.bot.clone() } else { own.clone() }
+            back = copy_words(t, other, maker)
+            words = if to == maker { back.clone() } else { copy_words(t, maker, other) }
+        } else {
+            let paths = turn_checkouts(t)
+            paths.push(t.place.folder.clone())
+            for path in paths {
+                if path.starts_with("/") && !words.contains(path) { words.push(path.clone()) }
+            }
+            back = words.clone()
         }
+        if words[1] == "0" || words[2] == "0" || !identifier(t.id) { return "failed" }
         let was = Local.act("")
-        let kept = skill_dir("hand-over") && (try std.sys.Fs.write_durable("hand-over/${t.id}", std.text.join(words, "\n"), .Stable)) is .Ok(_)
+        let kept = skill_dir("hand-over") && (try std.sys.Fs.write_durable("hand-over/${t.id}", std.text.join(back, "\n"), .Stable)) is .Ok(_)
         let begun = kept && real_run_open(mut run, own_program(), words, "/", real_inherited(), "", now + 180000)
         Local.act_back(was)
         return if begun { "waiting" } else { "failed" }
@@ -291,7 +295,7 @@ priv fn login_source(registration: str) -> str needs { Local } {
 priv fn bot_login(mut vars: Map<str, str>, registration: str, harness: str) -> bool needs { Local, std.sys.Fs } {
     let file = login_source(registration)
     let was = Local.act("")
-    let known = own_login(mut vars, file, harness)
+    let known = profiles_given(file) && own_login(mut vars, file, harness)
     Local.act_back(was)
     known
 }
