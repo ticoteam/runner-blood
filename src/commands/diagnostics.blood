@@ -190,7 +190,10 @@ pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories:
     let id = text(config, "runner_id")
     if !identifier(id) { return invalid("missing runner id") }
     let (observed, own) = doctor_entries(config, assignments, negotiated)
-    let report = runner.catalog.readiness(observed)
+    // Keep the per-runtime answers even on a computer with no bots.
+    let measured = yes(assignments, "measured") && field(assignments, "probes").is_object()
+    let source = if measured { replace(assignments, "assignments", observed) } else { observed.clone() }
+    let report = runner.catalog.readiness(source)
     let bots = field(report, "bots")
     let checked = std.json.object()
     let checks: Vec<str> = []

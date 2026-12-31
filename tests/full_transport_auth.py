@@ -353,6 +353,38 @@ def running(root, path, program=RUNNER, **extra):
             process.wait()
 
 
+def check_doctor_logins():
+    with home() as root, serving() as hub:
+        path = register(root, hub)
+        tool = root / "claude"
+        tool.write_text("""#!/bin/sh
+case "$1" in
+    --version) echo '2.1.212 (Claude Code)' ;;
+    auth) test "$2" = status || exit 2
+          if test -f "$HOME/signed"; then
+              echo '{"loggedIn":true,"authMethod":"claude.ai"}'
+          else
+              echo '{"loggedIn":false}'
+              exit 1
+          fi ;;
+    *) touch "$HOME/unexpected"; exit 2 ;;
+esac
+""")
+        tool.chmod(0o700)
+        for state in ("missing", "ready", "missing"):
+            signed = root / "signed"
+            if state == "ready":
+                signed.touch()
+            else:
+                signed.unlink(missing_ok=True)
+            result = call(root, "--config", path, "doctor", PATH=f"{root}:/usr/bin:/bin")
+            runtime = json.loads(result.stdout)["readiness"]["runtimes"]["claude"]
+            assert runtime["installed"] and runtime["authenticated"] == state, runtime
+            assert not (root / "unexpected").exists()
+            assert not list(path.parent.glob(".doctor-*"))
+        assert not hub.requests("jobs/claim") and not hub.requests("runners/heartbeat")
+
+
 def check_local_status():
     """The status script reads these files from a separate process."""
     with home() as root, serving() as hub:
@@ -588,7 +620,7 @@ def check_service():
 
 assert "TICO_SYNTHETIC" not in os.environ
 for check in (check_https_enrollment, check_enrollment_answers, check_commands, check_run_migrations,
-              check_local_status, check_outage, check_update, check_follow, check_service):
+              check_doctor_logins, check_local_status, check_outage, check_update, check_follow, check_service):
     check()
     print("ok", check.__name__, flush=True)
 print("PASS real-mode TLS, enrollment, commands, upgrades, outage backoff, self-update and service files")

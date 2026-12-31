@@ -27,14 +27,37 @@ priv fn split_options(args: Vec<str>, options: Vec<str>) -> Vec<str> {
     words
 }
 
-priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let assigned = command_request(r.port, "runners/assignments", "", "")
     if !success(assigned) { return command_error("reading assignments", assigned) }
     let company = command_request(r.port, "config", "", "")
     let logins = success(company) && flag(company.body, "computer_logins_v1")
     let repos = command_request(r.port, "runners/me/repositories", "", "")
     let repositories: std.json.Value = if success(repos) { repos.body.clone() } else { .Null }
-    let (code, body) = runner.commands.doctor(screen_measured(measured_config(r)), assigned.body, repositories, logins, BUILD_ID)
+    // Ask the same commands, as the same user, as the live heartbeat.
+    // The runner may already own the registration lock and be generating
+    // its own protocol files. Give this one-off check its own workspace.
+    let refused = users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), own_program())
+    if !refused.is_empty() { return give_up(refused) }
+    let folder = std.path.join(r.folder, ".doctor-${random_name()}")
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return give_up("cannot prepare a private folder for doctor") }
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let config = screen_measured(measured_config(r))
+    let checks = open_checkup(config, true)
+    checks.base.root = folder.clone()
+    defer checkup_stop(mut checks)
+    let scratch = std.bytes.Bytes.zeroed(2000000)
+    facts_look(mut checks.facts, checks.base.projects, assigned.body, "", now_us() / 1000)
+    loop {
+        let now = now_us() / 1000
+        // Read sign-in status without starting background usage refreshes.
+        let _ = checkup_tick(mut checks, r.port, now, true, HubWord {}, mut scratch)
+        let _ = facts_step(mut checks.facts, now)
+        if checkup_settled(checks, now) && facts_settled(checks.facts, now) { break }
+        let _ = Local.wait(10000, 10000)
+    }
+    let observations = checkup_assignments(checks, config, assigned.body)
+    let (code, body) = runner.commands.doctor(config, observations, repositories, logins, BUILD_ID)
     let report = json(body)
     if !report.is_object() { return give_up("the readiness report could not be built") }
     let secrets = std.path.join(string(r.data, "projects_dir"), "secrets")
