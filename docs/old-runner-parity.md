@@ -40,6 +40,15 @@ These are on `turn-setup`, each with a test that fails without it.
 
 Four things differ from the Rust runner on purpose. A bot is told when its earlier work could not be put back, where the Rust runner only wrote it to its log. The list of all tokens, `TICO_GITHUB_TOKENS`, is not in a turn's environment, because `git` and `gh` ask for theirs. A `GH_TOKEN` that the company granted stays when the hub has no other to give. A copied login is also taken off the clipboard when the runner stops.
 
+## Needed, and built on `logins`
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | `real_hub.py`, case `company_fallback_for_a_spent_login`; unit tests in `company_fallback.blood` |
+| A key for Claude from Tico, the computer or the environment | A provider that is paid by key shows as signed out | Some companies | `real_hub.py`, case `computer_key_signs_claude_in`; `full_providers_login.py`; unit tests in `claude_key.blood` |
+| Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | `real_hub.py`, case `accounts_have_names_and_an_ended_login_shows`; unit tests in `own_account.blood` |
+| "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | `real_hub.py`, case `usage_is_read_when_asked`; unit tests in `refresh_reports.blood` and `real_refresh.blood` |
+
 ## Needed, and built on other branches
 
 | What was missing at `810cb9b` | Where it is |
@@ -48,7 +57,7 @@ Four things differ from the Rust runner on purpose. A bot is told when its earli
 | Sizes of session folders, and removing old ones | Merged |
 | Crash reports, a full disk, a trial of a new version with a way back | Merged |
 | Removing an account from a computer | Merged |
-| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself does not sign Codex in |
+| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
@@ -57,11 +66,7 @@ Four things differ from the Rust runner on purpose. A bot is told when its earli
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
 | Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | L | `harness_tools.rs:1367-2595`; `harness_live.blood:79` works on fixtures only |
-| The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | M | `fallback.rs:94,571`; `harness_live.blood:346,561` |
-| API keys set on the company, computer or environment for other providers than Codex | A provider that is paid by key shows as signed out | Some companies | M | `launch.rs:138`, `signin.rs:478`; `real_env.blood:7`, `real_signin.blood:89` |
 | Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
-| Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | M | `accounts.rs:75,418`; `checkup.blood`, `check_reply` |
-| "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | M | `subscription_refresh.rs:141-311`; `account_bridge.blood:180` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
 | `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | M | `readiness.rs:1477`, `readiness_extra.rs:655`; `heartbeat_fields.blood:26` |
 | Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |

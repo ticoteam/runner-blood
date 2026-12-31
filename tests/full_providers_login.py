@@ -498,8 +498,10 @@ class Hub(ThreadingHTTPServer):
             return 200, reply
         if path == "runner-logins":
             return 200, dict(logins=self.logins if self.offers("model_connect_v1", "model_sign_out_v1") else [])
-        if path == "runner-model-credentials?runtime=codex":
+        if path in ("runner-model-credentials?runtime=codex", "runner-model-credentials?runtime=claude"):
             return 200, dict(credentials=[])
+        if path == "runner-subscription-refreshes":
+            return 200, dict(refreshes=[])
         if path == "runner-credential-grants":
             return 200, dict(bots=dict(demo=["OPENROUTER_API_KEY"]))
         if path == "runner-credential-imports":
@@ -694,9 +696,12 @@ def launches():
         assert "OPENAI_API_KEY" not in row["env"] and row["env"]["CODEX_HOME"].startswith(str(hub.state))
         assert "codex said hello" in wire
 
-        # The person at this computer is not signed in, and the report says so.
+        # The person at this computer is not signed in, and the report says so. A key in the runner's own environment
+        # signs Claude in, as with the Rust runner, and the report has only its name. Codex stores its login instead.
         signed, bot, report = readiness(hub)
-        assert signed == {name: (True, "ready" if name == "pi" else "missing") for name in signed}, signed
+        assert signed == {name: (True, "ready" if name in ("pi", "claude") else "missing") for name in signed}, signed
+        assert report["runtimes"]["claude"]["key"] == dict(name="ANTHROPIC_API_KEY", source="terminal"), report
+        assert not any(value in beat for value in OPERATOR.values() for beat in hub.beats)
         assert len(signed) == 4 and report["runtimes"]["claude"]["version"] == VERSIONS["claude"], report
         # What a chat may ask of each, by what is installed here.
         codex, claude = report["runtimes"]["codex"], report["runtimes"]["claude"]

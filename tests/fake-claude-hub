@@ -2,7 +2,8 @@
 """A stand-in for `claude` beside `fake-codex-hub`: the provider a limited turn falls back to.
 
 A prompt that names `acme-do NAME` is answered with `claude did NAME`, once the file
-`release-claude` exists beside the journal both stand-ins write."""
+`release-claude` exists beside the journal both stand-ins write. With a file `claude-out` there
+it has no login. Each turn's journal row holds the login that its environment carried."""
 import json
 import os
 from pathlib import Path
@@ -26,10 +27,25 @@ def flag(name, missing=""):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else missing
 
 
+def carried():
+    return {name: os.environ[name] for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN") if name in os.environ}
+
+
 if "--version" in sys.argv:
     print("99.0.0 (Claude Code)")
 elif sys.argv[1:3] == ["auth", "status"]:
-    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty")
+    if (ROOT / "claude-out").exists():
+        send(loggedIn=False, authMethod="none", apiProvider="firstParty")
+        sys.exit(1)
+    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty", email="claude@acme.example", subscriptionType="max")
+elif "-p" in sys.argv and flag("--input-format") != "stream-json":
+    # One question on the command line, as a runner asks it to see a key or a plan work.
+    journal("asked", login=carried(), home=os.environ.get("HOME"))
+    if flag("--output-format") == "stream-json":
+        week = dict(utilization=.42, resetsAt=int(time.time()) + 3 * 86400)
+        send(type="rate_limit_event", rate_limit_info=dict(status="allowed", rateLimitType="seven_day", unifiedWindows=dict(
+            five_hour=dict(utilization=.03, resetsAt=int(time.time()) + 3600), seven_day=week), **week))
+    send(type="result", subtype="success", is_error=False, result="OK")
 elif flag("--input-format") != "stream-json":
     journal("unknown", argv=sys.argv[1:])
     sys.exit(2)
@@ -44,7 +60,7 @@ else:
         name = re.findall(r"acme-do ([A-Za-z0-9]+)", json.dumps(frame["message"]))[-1]
         send(type="system", subtype="init", session_id=session)
         send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
-        journal("claude", name=name, session=session)
+        journal("claude", name=name, session=session, login=carried())
         while not (ROOT / "release-claude").exists():
             time.sleep(.05)
         answer = dict(type="text", text="claude did " + name)

@@ -1,0 +1,304 @@
+// Contract adapted from Tico runner-rs/src/signin.rs at 975f354299.
+namespace runner
+
+// A key that signs Claude Code in where no person did. Claude reads it from
+// each turn's environment and stores nothing, so unlike Codex's key there is
+// no command to run: the key stays in the same files the Rust runner used,
+// and either runner finds it there.
+priv struct ClaudeKey {
+    due: u64 = 0
+    call: Flight = Flight {}
+}
+
+// `source` is where the key is kept: this computer's own in Tico, one that a
+// person put on this computer (terminal), or the company's (shared).
+priv struct FoundKey {
+    name: str = ""
+    value: str = ""
+    source: str = ""
+}
+
+priv const KEYS_OWN: str = "_computer_model.env"
+priv const KEYS_HAND: str = "_shared.env"
+priv const KEYS_TEAM: str = "_team_model.env"
+priv const SIGNED_OUT: str = "_signed_out.json"
+priv const KEY_OFF: str = "_key_off.json"
+
+priv fn claude_names() -> Vec<str> { runner.catalog.key_variables("claude-code") }
+
+// Turns are given names below the projects folder. A path that is not whole
+// would be read in whatever folder this runner started in.
+priv fn secrets_file(projects: str, name: str) -> str { if projects.starts_with("/") { "$projects/secrets/$name" } else { "" } }
+
+priv fn secrets_text(projects: str, name: str) -> str needs { std.sys.Fs } {
+    let path = secrets_file(projects, name)
+    if path.is_empty() { "" } else { std.sys.Fs.read_text(path) ?? "" }
+}
+
+priv fn secrets_save(projects: str, name: str, body: str) -> bool needs { Local, std.sys.Fs } {
+    let path = secrets_file(projects, name)
+    if path.is_empty() { return false }
+    // The group may be a bot's own user, which reads its secrets file here.
+    if !is_present("$projects/secrets") && (try std.sys.Fs.create_dir_mode("$projects/secrets", 504)) is .Err(_) { return false }
+    replace_private(path, body)
+}
+
+priv fn runtime_listed(projects: str, name: str, runtime: str) -> bool needs { std.sys.Fs } {
+    rows(json(secrets_text(projects, name))).contains(.Str(runtime.clone()))
+}
+
+// A person signed Claude out here, or chose its subscription over its key.
+priv fn keyless(projects: str, runtime: str) -> bool needs { std.sys.Fs } {
+    runtime_listed(projects, SIGNED_OUT, runtime) || runtime_listed(projects, KEY_OFF, runtime)
+}
+
+priv fn claude_keyless(projects: str) -> bool needs { std.sys.Fs } { keyless(projects, "claude") }
+
+priv fn unquoted(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    let bytes: [u8] = value
+    while start < end && (bytes[start] == '"' || bytes[start] == '\'') { start += 1 }
+    while end > start && (bytes[end - 1] == '"' || bytes[end - 1] == '\'') { end -= 1 }
+    value[start..end].clone()
+}
+
+priv fn key_among(vars: Map<str, str>, names: Vec<str>, source: str) -> Option<FoundKey> {
+    for name in names {
+        let value = unquoted(vars.lookup(name) ?? "")
+        if !value.is_empty() && variable_value(value) { return .Some(FoundKey { name: name.clone(), value, source: source.clone() }) }
+    }
+    .None
+}
+
+// The key a person put on this computer. The file goes before the environment.
+priv fn hand_key(projects: str, names: Vec<str>) -> Option<FoundKey> needs { Local, std.sys.Fs } {
+    let hand = env_file(secrets_text(projects, KEYS_HAND))
+    for name in names { if !hand.contains(name) { hand.insert(name.clone(), host_env(name).trim()) } }
+    key_among(hand, names, "terminal")
+}
+
+priv fn claude_key(projects: str) -> Option<FoundKey> needs { Local, std.sys.Fs } {
+    if claude_keyless(projects) { return .None }
+    let names = claude_names()
+    let own = key_among(env_file(secrets_text(projects, KEYS_OWN)), names, "computer")
+    if own.is_some() { return own }
+    let typed = hand_key(projects, names)
+    if typed.is_some() { return typed }
+    key_among(env_file(secrets_text(projects, KEYS_TEAM)), names, "shared")
+}
+
+// The hub's keys from one place, or nothing when one of them cannot be used.
+// The file then stays as it is.
+priv fn keys_given(body: std.json.Value, source: str) -> Option<Map<str, str>> {
+    let given: Map<str, str> = []
+    let names = claude_names()
+    for item in rows(field(body, "credentials")) {
+        let name = string(item, "env")
+        if empty_or(string(item, "source"), "shared") != source || !names.contains(name) { continue }
+        let value = string(item, "value").trim()
+        if value.is_empty() || value.contains("\r") || !variable_value(value) { return .None }
+        given.insert(name, value)
+    }
+    .Some(given)
+}
+
+// The file with these keys in place of the ones it had. Other names stay.
+priv fn keys_put(before: str, given: Map<str, str>) -> str {
+    let names = claude_names()
+    let lines: Vec<str> = []
+    let old = env_file(before)
+    for name in old.keys_view() { if !names.contains(name) { lines.push("$name=${old.lookup(name) ?? ""}\n") } }
+    for name in names { if given.lookup(name) is .Some(value) { lines.push("$name=$value\n") } }
+    std.text.join(lines, "")
+}
+
+priv fn keys_same(before: str, given: Map<str, str>) -> bool {
+    let old = env_file(before)
+    for name in claude_names() { if old.lookup(name) != given.lookup(name) { return false } }
+    true
+}
+
+// Take these names out of a file and leave every other line as written.
+priv fn keys_dropped(before: str, names: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for line in before.split("\n") {
+        let cut = line.find("=") ?? 0
+        if cut > 0 && !line.trim().starts_with("#") && names.contains(line[0..cut].trim()) { continue }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn keys_leave(projects: str, name: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
+    let before = secrets_text(projects, name)
+    let after = keys_dropped(before, runner.catalog.key_variables(if runtime == "claude" { "claude-code" } else { runtime }))
+    before == after || secrets_save(projects, name, after)
+}
+
+// The list of runtimes a person signed out. False when it could not be saved.
+priv fn signed_out_mark(projects: str, runtime: str, out: bool) -> bool needs { Local, std.sys.Fs } {
+    if runtime_listed(projects, SIGNED_OUT, runtime) == out { return true }
+    let list: Vec<str> = []
+    for item in rows(json(secrets_text(projects, SIGNED_OUT))) {
+        if item is .Str(name) { if name != runtime { list.push(name.clone()) } }
+    }
+    if out { list.push(runtime.clone()) }
+    list.sort()
+    secrets_save(projects, SIGNED_OUT, std.json.encode(list))
+}
+
+// A sign-out in Tico ends the key's use as well, or the next turn would go on
+// with it. The company's copy goes. A key a person put here stays unused.
+priv fn login_left(projects: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
+    signed_out_mark(projects, runtime, true) && keys_leave(projects, KEYS_TEAM, runtime)
+}
+
+// A key cleared in Tico leaves every file here, and one in the environment is
+// not used again until somebody signs in.
+priv fn key_cleared(projects: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
+    login_left(projects, runtime) && keys_leave(projects, KEYS_OWN, runtime) && keys_leave(projects, KEYS_HAND, runtime)
+}
+
+priv fn claude_taken(projects: str, body: std.json.Value) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if flag(body, "clear_key") {
+        if runtime_listed(projects, SIGNED_OUT, "claude") { return false }
+        let gone = key_cleared(projects, "claude")
+        std.sys.Stdio.eprintln(if gone { "Tico runner: the key for Claude was cleared in Tico" }
+            else { "Tico runner: the key for Claude was cleared in Tico, but a file that holds it could not be changed" })
+        return true
+    }
+    if flag(body, "signed_out") || flag(body, "key_off") || flag(body, "switching") || claude_keyless(projects) { return false }
+    let changed = false
+    for source in ["computer", "shared"] {
+        let .Some(given) = keys_given(body, source) else { continue }
+        let file = if source == "computer" { KEYS_OWN.clone() } else { KEYS_TEAM.clone() }
+        let before = secrets_text(projects, file)
+        if keys_same(before, given) { continue }
+        if !secrets_save(projects, file, keys_put(before, given)) {
+            std.sys.Stdio.eprintln("Tico runner: a key for Claude from Tico could not be saved")
+            continue
+        }
+        // Never more than the name: this line goes to a log.
+        std.sys.Stdio.eprintln(if given.is_empty() { "Tico runner: Tico no longer gives a key for Claude" }
+            else { "Tico runner: took a key for Claude from Tico (${std.text.join(given.keys_view().to_vec(), ", ")})" })
+        changed = true
+    }
+    changed
+}
+
+// True when the key that signs Claude in may have changed. `signing` is a
+// sign-in or sign-out a person started, which goes first.
+priv fn claude_key_tick(mut k: ClaudeKey, projects: str, signing: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if signing {
+        abandon(mut k.call)
+        k.due = now
+        return false
+    }
+    if k.call.handle.is_none() {
+        if now < k.due { return false }
+        k.due = now + KEY_ASK
+        let found = claude_key(projects)
+        // A key a person put here is theirs to change.
+        if claude_keyless(projects) { return false }
+        if found is .Some(key) { if key.source == "terminal" { return false } }
+    }
+    let .Some(answer) = hub_ask(mut k.call, false, port, "runner-model-credentials?runtime=claude", "", "", mut scratch) else { return false }
+    let changed = success(answer) && claude_taken(projects, answer.body)
+    k.due = now + (if claude_key(projects).is_some() { KEY_KEPT } else { KEY_ASK })
+    changed
+}
+
+// Whether the check says that a person's own login is there.
+priv fn claude_signed_in(probe: std.json.Value) -> bool {
+    flag(field(field(probe, "fixture_status"), "reply"), "loggedIn")
+}
+
+// This computer's own key was put in place of any login. Any other key is
+// only for a computer that has none.
+priv fn key_signs_in(key: FoundKey, probe: std.json.Value) -> bool {
+    key.source == "computer" || (field(probe, "fixture_status").is_object() && !claude_signed_in(probe))
+}
+
+priv fn key_probe(probe: std.json.Value, found: Option<FoundKey>) -> std.json.Value {
+    let .Some(key) = found else { return probe.clone() }
+    if !flag(probe, "installed") || !key_signs_in(key, probe) { return probe.clone() }
+    let label = std.json.object()
+    label.push("name", .Str(key.name.clone()))
+    label.push("source", .Str(key.source.clone()))
+    command_row(probe, "own_key", label.finish())
+}
+
+// Whether a turn has to wait for the first check, which says if a person's
+// login goes before the key. It takes seconds, right after the start.
+priv fn claude_key_waits(probe: str, real: RealTurn) -> bool needs { Local, std.sys.Fs } {
+    if !probe.is_empty() || !real.active || usage_runtime(real.harness) != "claude" { return false }
+    let .Some(key) = claude_key(real.projects) else { return false }
+    key.source != "computer"
+}
+
+// Put the key into one turn on this computer's own login. A plan pays for
+// itself and never comes here. `probe` is the last check of the login.
+priv fn claude_turn_key(mut t: Turn, mut vars: Map<str, str>, probe: str) needs { Local, std.sys.Fs } {
+    if usage_runtime(t.real.harness) != "claude" || flag(t.attempt, "attempt_credential_required") { return }
+    let .Some(key) = claude_key(t.real.projects) else { return }
+    if key.source == "shared" && flag(t.attempt, "local_model_keys_only") { return }
+    if !key_signs_in(key, json(probe)) { return }
+    for name in claude_names() { if t.real.names.contains(name) { return } }
+    vars.insert(key.name, key.value.clone())
+    t.real.masks.push(key.value)
+}
+
+test "a key of this computer goes before one put here and before the company's" {
+    let names = claude_names()
+    assert names.contains("ANTHROPIC_API_KEY") && names.contains("CLAUDE_CODE_OAUTH_TOKEN")
+    let .Some(found) = key_among(env_file("OTHER=1\nANTHROPIC_API_KEY=\"made-key\"\n"), names, "terminal") else { return }
+    assert found.value == "made-key" && found.name == "ANTHROPIC_API_KEY"
+    let body = json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":" own ","source":"computer"},{"env":"ANTHROPIC_API_KEY","value":"all"},{"env":"PATH","value":"/x","source":"computer"}]}"#)
+    let .Some(own) = keys_given(body, "computer") else { return }
+    let .Some(team) = keys_given(body, "shared") else { return }
+    assert own.len() == 1 && own.lookup("ANTHROPIC_API_KEY") == .Some("own") && team.lookup("ANTHROPIC_API_KEY") == .Some("all")
+    assert keys_given(json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":"a\nPATH=/x"}]}"#), "shared").is_none()
+    let old = "OPENAI_API_KEY=kept\nANTHROPIC_API_KEY=before\n"
+    assert keys_put(old, own) == "OPENAI_API_KEY=kept\nANTHROPIC_API_KEY=own\n" && keys_put(old, []) == "OPENAI_API_KEY=kept\n"
+    assert !keys_same(old, own) && keys_same(keys_put(old, own), own)
+    assert keys_dropped("# ANTHROPIC_API_KEY=note\nANTHROPIC_API_KEY = x\nB=2\n", names) == "# ANTHROPIC_API_KEY=note\nB=2\n"
+}
+
+test "a key is used where no person signed in and only its name is told" {
+    let own = FoundKey { name: "ANTHROPIC_API_KEY", value: "made-key", source: "computer" }
+    let hand = FoundKey { name: "ANTHROPIC_API_KEY", value: "made-key", source: "terminal" }
+    let person = json(check_probe("claude-code", "", "done", true, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}"))
+    let nobody = json(check_probe("claude-code", "", "done", false, "{\"loggedIn\":false}"))
+    assert key_signs_in(own, person) && !key_signs_in(hand, person) && key_signs_in(hand, nobody)
+    // Before the first check nobody knows whether a person signed in.
+    assert !key_signs_in(hand, json(CHECK_UNKNOWN)) && key_signs_in(own, json(CHECK_UNKNOWN))
+    let shown = key_probe(nobody, .Some(hand))
+    assert !shown.encode().contains("made-key") && key_probe(nobody, .None) == nobody
+    let row = field(field(runner.catalog.readiness(json("[{\"bot\":\"demo\",\"config\":{\"runtime\":\"claude\",\"harness\":\"claude-code\"},\"probe\":${shown.encode()}}]")), "runtimes"), "claude")
+    assert string(row, "authenticated") == "ready" && string(row, "detail") == "Signed in with ANTHROPIC_API_KEY"
+    assert field(row, "key").encode() == r#"{"name":"ANTHROPIC_API_KEY","source":"terminal"}"#
+}
+
+test "keys from Tico are kept, replaced and cleared in the files both runners read" {
+    provide { std.sys.Host, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let own = json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":"made-key","source":"computer"}]}"#)
+        assert claude_taken(root, own) && !claude_taken(root, own)
+        let .Some(first) = claude_key(root) else { return }
+        assert first.source == "computer" && first.value == "made-key"
+        assert claude_taken(root, json(r#"{"credentials":[{"env":"ANTHROPIC_API_KEY","value":"team-key"}]}"#))
+        assert secrets_text(root, KEYS_OWN).is_empty() && secrets_text(root, KEYS_TEAM) == "ANTHROPIC_API_KEY=team-key\n"
+        assert !claude_taken(root, json(r#"{"switching":true,"credentials":[]}"#))
+        // Signed out here: nothing the hub gives is taken until a sign-in.
+        assert login_left(root, "claude") && claude_key(root).is_none() && secrets_text(root, KEYS_TEAM).is_empty()
+        assert secrets_text(root, SIGNED_OUT) == "[\"claude\"]" && !claude_taken(root, own)
+        assert signed_out_mark(root, "claude", false) && claude_taken(root, own)
+        assert secrets_save(root, KEYS_HAND, "A=1\nANTHROPIC_API_KEY=typed\n")
+        assert claude_taken(root, json(r#"{"clear_key":true}"#)) && secrets_text(root, KEYS_HAND) == "A=1\n"
+        assert claude_keyless(root) && !claude_taken(root, json(r#"{"clear_key":true}"#))
+    }
+}
