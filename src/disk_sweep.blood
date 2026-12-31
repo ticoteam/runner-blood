@@ -623,6 +623,7 @@ priv fn refusal_cause(why: str) -> str {
     if why.is_empty() { return "" }
     if why.contains("commits that are nowhere else") { return "unpushed" }
     if why.contains("ignored files") { return "ignored_files" }
+    if why.contains("earlier work") { return "stash" }
     if why.contains("in no commit") || why.contains("hide changes") { return "unsaved_work" }
     if why.contains("cannot be read") || why.contains("could not look") { return "git_unreadable" }
     "locked"
@@ -635,8 +636,29 @@ priv struct IdleTree {
     at: i64
 }
 
-// One session worktree goes the way it goes for a new task's sake: with the
-// same proof, under the same lock, and Git itself refuses one that changed.
+// Why an idle task's worktree must stay, or nothing when all of it is saved
+// elsewhere. A new task may take the place of one with unsaved work, which then
+// goes into Git. On a full disk nothing is written, so such a one stays.
+priv fn idle_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let why = spare_refusal(path, task, common, env)?
+    if !why.is_empty() { return why }
+    let own = git_folder(path, env)
+    if own.is_empty() { return "its Git folder cannot be read" }
+    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", FOLDER_MARK.clone(), RESTORE_MARK.clone()] {
+        if is_present("$own/$name") { return "Git is in the middle of something there" }
+    }
+    if !folder_marks(path).is_empty() { return "a turn's commits there were not looked over" }
+    // The next turn of the task has to settle these with the files that are here.
+    if !asked_git(path, env, ["for-each-ref", KEEP_MARK.clone(), "refs/tico/session-wip/$task", "refs/tico/session-recovery/$task"])?.is_empty() { return "Git still holds earlier work of this task" }
+    if hides_edits(path, env)? { return "Git was told to hide changes there" }
+    if !asked_git(path, env, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() { return "it has files that are in no commit" }
+    if !kept_ignored(path, env)?.is_empty() { return "it has ignored files that nothing can make again" }
+    if (folder_count(path, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return "it has commits that are nowhere else" }
+    ""
+}
+
+// One session worktree goes under the lock that turns take, and Git itself
+// refuses one that changed.
 priv fn idle_cause(c: Clearing, tree: IdleTree) -> str needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     let common = common_folder(tree.path, c.env) catch { Kept { .. } => return "git_unreadable" }
     if off_limits(c, tree.path) { return "in_use" }
@@ -646,7 +668,7 @@ priv fn idle_cause(c: Clearing, tree: IdleTree) -> str needs { Local, std.sys.Fs
     let why = ""
     // A turn may have come and gone while others were looked at.
     if tree_used_at(tree.path) != tree.at { why = "in_use" }
-    if why.is_empty() { why = refusal_cause(spare_refusal(tree.path, tree.task, common, c.env) catch { Kept { .. } => "Git could not look at it" }) }
+    if why.is_empty() { why = refusal_cause(idle_refusal(tree.path, tree.task, common, c.env) catch { Kept { .. } => "Git could not look at it" }) }
     if why.is_empty() { why = used_cause(tree.path, true) }
     if why.is_empty() && !work_git_for(std.path.parent(common) ?? common, c.env, ["worktree", "remove", tree.path.clone()], 60).ok { why = "changed" }
     runner.isolation.Probe.unlock(lock)

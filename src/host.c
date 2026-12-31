@@ -1498,6 +1498,18 @@ static int checkout_dir(const char *path, size_t length) {
     return dir;
 }
 
+/* Puts a process in a group of its own, or this one when it is 0. The runner
+ * and its new child both ask for that, so that neither has to wait for the
+ * other. When they ask at the same moment macOS refuses one of them with EPERM,
+ * though the group is there. So what counts is the group, not the answer. */
+int dev_own_group(pid_t pid) {
+    for (int i = 0; i < 200; ++i) {
+        if (!setpgid(pid, pid) || getpgid(pid) == (pid ? pid : getpid())) return 1;
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    }
+    return 0;
+}
+
 /* Ends a child that could not become its command. The turn shows what it says
  * here. After a fork only calls that are safe in a signal handler may run. */
 static void not_started(int said, const char *step, int code) {
@@ -1527,7 +1539,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
     (void)parent;
     pid_t pid = fork();
     if (pid == 0) {
-        if (setpgid(0, 0)) not_started(c->errors, "setpgid", 126);
+        if (!dev_own_group(0)) not_started(c->errors, "setpgid", 126);
 #ifdef __linux__
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
 #endif

@@ -408,18 +408,19 @@ def room(suite):
             main = projects.clone(work / "repos/acme__web")
             sessions = work / "sessions/bot-demo"
             sessions.mkdir(parents=True)
-            for name in ("idle", "fresh", "changed", "saved-here", "other-branch", "used"):
+            for name in ("idle", "fresh", "changed", "saved-here", "other-branch", "used", "aside-wip", "aside-recovery"):
                 branch = "tico-session/" + (name if name != "other-branch" else "another")
                 git(main, "worktree", "add", "--quiet", "-b", branch, str(sessions / name), "origin/main")
             goes.append(sessions / "idle")
-            # What was set aside for that task outlives its worktree.
+            # Work that was set aside for a task, with its worktree still here or not.
             for kind in ("wip", "recovery"):
-                git(main, "update-ref", f"refs/tico/session-{kind}/idle", "origin/main")
+                for name in (f"aside-{kind}", "gone"):
+                    git(main, "update-ref", f"refs/tico/session-{kind}/{name}", "origin/main")
             aside = git(main, "for-each-ref", "refs/tico")
-            assert len(aside.splitlines()) == 2, aside
+            assert len(aside.splitlines()) == 4, aside
             (sessions / "changed/new.txt").write_text("mine\n")
             commit(sessions / "saved-here", "only-here.txt")
-            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch", "used")]
+            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch", "used", "aside-wip", "aside-recovery")]
 
             # Temporary folders: only those of known tools, and only old ones.
             for name in ("pip-build-old", "pip-build-new", "notes-of-a-bot"):
