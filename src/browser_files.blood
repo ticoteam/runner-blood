@@ -258,7 +258,8 @@ priv fn browser_send_file(mut task: BrowserWork, port: u64, now: u64, mut scratc
         task.retry_at = now + 1000 * task.tries
         return false
     }
-    if !sent { task.report = browser_error("upload_failed", "The file did not reach Tico.") }
+    if reply.status == 413 { task.report = browser_error("too_large", "Tico does not take a file of this size.") }
+    else if !sent { task.report = browser_error("upload_failed", "The file did not reach Tico.") }
     task.file = BrowserFile {}
     task.sending = false
     task.tries = 0

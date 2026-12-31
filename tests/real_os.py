@@ -61,9 +61,23 @@ int main(int argc, char **argv) {
 """
 
 
+# Tico's CI pool runs one job per VM. The boot code in ci-runner/boot.go
+# installs these root-owned files and powers the machine off after that job.
+CLOUD_KEYS = ("GITHUB_WORKFLOW_REF", "GITHUB_EVENT_NAME", "RUNNER_OS", "GITHUB_REPOSITORY")
+
+
 def hosted():
-    assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", \
-        "this test changes users, services and filesystems, so it only runs on a hosted machine"
+    env = os.environ
+    github = env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    cloud = (env.get("RUNNER_ENVIRONMENT") == "self-hosted"
+             and env.get("GITHUB_WORKFLOW_REF") == "ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main"
+             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+             and env.get("RUNNER_OS") == "Linux" and sys.platform.startswith("linux")
+             and env.get("GITHUB_REPOSITORY") == "ticoteam/tico"
+             and all(path.is_file() and not path.is_symlink() and path.stat().st_uid == 0
+                     for path in map(Path, ("/opt/end-runner.sh", "/opt/no-forks.sh", "/opt/on-reclaim.sh"))))
+    if not __debug__ or env.get("GITHUB_ACTIONS") != "true" or not (github or cloud):
+        raise RuntimeError("these tests change users, services and filesystems and need a disposable CI machine")
 
 
 def call(*words, check=True, limit=60, **options):

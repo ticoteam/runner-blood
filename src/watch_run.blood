@@ -29,34 +29,60 @@ priv struct StateNote {
     files: Vec<StateFile> = []
 }
 
-priv fn state_read(folder: str) -> StateNote needs { Local, std.sys.Fs } {
+// An unreadable folder is different from an empty one. Only the latter
+// authorizes removing every newly created state file during recovery.
+priv fn state_read(folder: str) -> Option<StateNote> needs { Local, std.sys.Fs } {
     let note = StateNote {}
     let size: u64 = 0
-    for item in std.sys.Fs.list(folder) ?? [] {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
+    for item in entries {
         let path = "$folder/${item.name}"
-        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
         if !(stat.kind is .File) { continue }
-        size += stat.len
-        if size > WATCH_STATE { return StateNote { kept: false } }
-        let .Some(data) = bot_bytes(path, WATCH_STATE) else { return StateNote { kept: false } }
+        if stat.len > WATCH_STATE - size || note.files.len() >= 1000 { return .Some(StateNote { kept: false }) }
+        let .Some(data) = bot_bytes(path, WATCH_STATE - size) else { return .None }
+        size += data.len()
         note.files.push(StateFile { name: item.name.clone(), data: std.enc.base64_str(data.view_of(), .Standard) })
     }
-    note
+    .Some(note)
 }
 
-priv fn state_back(folder: str, note: StateNote) needs { std.sys.Fs } {
-    if !note.kept { return }
-    for item in std.sys.Fs.list(folder) ?? [] {
-        let path = "$folder/${item.name}"
-        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
-        let known = false
-        for file in note.files { if file.name == item.name { known = true } }
-        if stat.kind is .File && !known { let _ = try std.sys.Fs.remove(path) }
-    }
+// Check the entire saved list before changing a file. Any partial restore
+// can be retried from the same note, even after a second interruption.
+priv fn state_back(folder: str, note: StateNote) -> bool needs { std.sys.Fs } {
+    if !note.kept { return note.files.is_empty() }
+    let names: Set<str> = Set.new()
+    let size: u64 = 0
     for file in note.files {
-        let data = std.enc.base64_decode_vec(file.data, .Standard) catch { std.Malformed { .. } => continue }
-        let _ = try std.sys.Fs.write_durable("$folder/${file.name}", data, .Stable)
+        let name = file.name.clone()
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") || !names.insert(name.clone()) {
+            return false
+        }
+        let bytes = std.enc.base64_decode_vec(file.data, .Standard) catch { std.Malformed { .. } => return false }
+        size += bytes.len()
+        if size > WATCH_STATE { return false }
     }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return false }
+    for file in note.files {
+        let data = std.enc.base64_decode_vec(file.data, .Standard) catch { std.Malformed { .. } => return false }
+        if (try std.sys.Fs.write_durable("$folder/${file.name}", data, .Stable)) is .Err(_) { return false }
+    }
+    for item in entries {
+        if names.contains(item.name) { continue }
+        let path = "$folder/${item.name}"
+        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+        if stat.kind is .File && (try std.sys.Fs.remove(path)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn previous_watch(page: str) -> Option<StateNote> needs { Local } {
+    let .Some(raw) = bot_bytes(page, 4000000) else { return .None }
+    let text = raw.to_str() catch { std.Malformed { .. } => return .None }
+    let body = json(text)
+    if !(field(body, "kept") is .Bool(_)) || !field(body, "files").is_array() { return .None }
+    let note = std.json.decode<StateNote>(text) catch { std.json.Bad { .. } => return .None }
+    .Some(note)
 }
 
 test "a report that did not arrive takes the program's state back" {
@@ -66,15 +92,39 @@ test "a report that did not arrive takes the program's state back" {
         let root = dir.path().clone()
         std.sys.Fs.create_dir_mode("$root/deeper", 448)?
         std.sys.Fs.write_durable("$root/seen", "one", .Stable)?
-        let text = std.json.encode(state_read(root))
+        let .Some(saved) = state_read(root) else { assert false; return }
+        let text = std.json.encode(saved)
+        std.sys.Fs.write_durable("$root/deeper/before.json", text, .Stable)?
+        assert previous_watch("$root/deeper/before.json").is_some()
+        std.sys.Fs.write_durable("$root/deeper/before.json", "{}", .Stable)?
+        assert previous_watch("$root/deeper/before.json").is_none()
         std.sys.Fs.write_durable("$root/seen", "one\ntwo", .Stable)?
         std.sys.Fs.write_durable("$root/new", "more", .Stable)?
         let note = std.json.decode<StateNote>(text)?
         assert note.kept && note.files.len() == 1
-        state_back(root, note)
+        assert state_back(root, note)
         assert std.sys.Fs.read_text("$root/seen")? == "one" && !std.sys.Fs.exists("$root/new")? && std.sys.Fs.exists("$root/deeper")?
-        state_back(root, StateNote { kept: false })
+        assert state_back(root, StateNote { kept: false })
         assert std.sys.Fs.read_text("$root/seen")? == "one"
+    }
+}
+
+test "failed watcher rollback can retry without losing the original cursor" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        assert state_read("$root/missing").is_none()
+        std.sys.Fs.create_dir_mode("$root/seen", 448)?
+        std.sys.Fs.write_durable("$root/new", "two", .Stable)?
+        let note = StateNote { files: [StateFile { name: "seen", data: "b25l" }] }
+        assert !state_back(root, note)
+        assert std.sys.Fs.read_text("$root/new")? == "two"
+        std.sys.Fs.remove_tree("$root/seen")?
+        assert !state_back(root, StateNote { files: [StateFile { name: "seen", data: "!" }] })
+        assert std.sys.Fs.read_text("$root/new")? == "two"
+        assert state_back(root, note)
+        assert std.sys.Fs.read_text("$root/seen")? == "one" && !std.sys.Fs.exists("$root/new")?
     }
 }
 
@@ -289,13 +339,18 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
     // A run that outlived its runner still has the state in its hands.
     if Local.hold("$own/lock") != 1 { return "" }
     let page = "$own/before.json"
-    let unfinished = std.json.decode<StateNote>(std.sys.Fs.read_text(page) ?? "") catch { std.json.Bad { .. } => StateNote { kept: false } }
+    let pending = std.sys.Fs.exists(page) ?? true
+    let unfinished = StateNote { kept: false }
+    if pending {
+        let .Some(saved) = previous_watch(page) else { return "failed to run (cannot read saved watcher state)" }
+        unfinished = saved
+    }
     // From here to act_back every path is looked up as the bot itself.
     let was = Local.act(bot)
     let folder = std.sys.Fs.resolve(string(ask, "folder")) ?? ""
     let state = "$folder/.state/$name"
     let stated = !folder.is_empty() && skill_dir("$folder/.state") && skill_dir(state)
-    if stated { state_back(state, unfinished) }
+    let restored = stated && state_back(state, unfinished)
     let files = if Local.users_on() == 0 { "$own/files" } else { "watch.$name" }
     let _ = try std.sys.Fs.remove_tree(files)
     let words = if stated { watch_words(folder, listed_words(field(ask, "argv")), python) } else { [] }
@@ -304,7 +359,8 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
     Local.act_back(was)
     if folder.is_empty() { return "failed to run (its folder could not be used)" }
     if !stated { return "failed to run (its state folder could not be made)" }
-    let _ = try std.sys.Fs.remove(page)
+    if !restored { return "failed to run (cannot restore watcher state, kept for retry)" }
+    if pending && (try std.sys.Fs.remove(page)) is .Err(_) { return "failed to run (cannot clear saved watcher state)" }
     if words.is_empty() { return WATCH_NO_FILE.clone() }
     for word in words { if word.contains("\n") || word.contains("\0") { return "failed to run (an argument has more than one line)" } }
 
@@ -327,8 +383,9 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
     if !near.is_empty() { vars.insert("PATH", "$near:$path") }
 
     was = Local.act(bot)
-    let before = state_read(state)
+    let captured = state_read(state)
     Local.act_back(was)
+    let .Some(before) = captured else { return "failed to run (cannot read watcher state)" }
     std.sys.Fs.write_durable(page, std.json.encode(before), .Stable) catch {
         std.sys.IoError { .. } => return "failed to run (its state could not be kept)"
     }
@@ -359,7 +416,7 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
         }
         return watch_undo(bot, state, page, before, why)
     }
-    let _ = try std.sys.Fs.remove(page)
+    if (try std.sys.Fs.remove(page)) is .Err(_) { return "report accepted but cannot clear saved watcher state" }
     if seen.late { return "timed out" }
     if code != 0 { return "exited $code: ${last_letters(log, 300)}" }
     ""
@@ -367,9 +424,10 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
 
 priv fn watch_undo(bot: str, state: str, page: str, before: StateNote, why: str) -> str needs { Local, std.sys.Fs } {
     let was = Local.act(bot)
-    state_back(state, before)
+    let restored = state_back(state, before)
     Local.act_back(was)
-    let _ = try std.sys.Fs.remove(page)
+    if !restored { return "cannot restore watcher state, kept for retry" }
+    if (try std.sys.Fs.remove(page)) is .Err(_) { return "cannot clear restored watcher state" }
     why.clone()
 }
 

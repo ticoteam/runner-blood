@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 
-from real_os import GIT_TOKEN, Quiet, call, hosted, suite
+from real_os import CLOUD_KEYS, GIT_TOKEN, Quiet, call, hosted, suite
 from real_os_disk import commit, git
 
 INNER = "REAL_OS_GIT_FOLDER"
@@ -45,7 +45,8 @@ def enter():
              "-CAcreateserial", "-days", "2", "-extfile", folder / "ext", "-out", folder / "host.pem")
         (folder / "trust.pem").write_bytes((folder / "ca.pem").read_bytes())
         (folder / "hosts").write_text(f"127.0.0.1 localhost github.com {os.uname().nodename}\n")
-        kept = [f"{key}={os.environ[key]}" for key in ("HOME", "PATH", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT") if key in os.environ]
+        kept = [f"{key}={os.environ[key]}" for key in ("HOME", "PATH", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", *CLOUD_KEYS)
+                if key in os.environ]
         done = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/unshare", "--net", "--mount", "/bin/bash", "-c", ENTER, "enter",
                                folder, str(os.getuid()), str(os.getgid()), "/usr/bin/env", *kept, f"{INNER}={folder}",
                                sys.executable, "-B", *sys.argv])

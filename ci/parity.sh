@@ -42,6 +42,8 @@ suite full_transport_auth
 check private-registration sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
     /usr/bin/python3 -B tests/full_transport_auth.py "$runner" --private-registration
 suite commands
+suite browser_files
+check manifest python3 -B tests/manifest_reader.py
 suite flight_live --sample
 suite real_screen
 suite real_voice

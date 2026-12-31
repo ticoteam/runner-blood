@@ -154,7 +154,7 @@ def sending(s):
     s.step(p, "click", "click", ref=NEW)
     s.step(p, "busy", "download", Saved(REPORT_NAME, BLOB))
     s.step(p, "down", "download", "upload_failed")
-    s.step(p, "refused", "download", "upload_failed")
+    s.step(p, "refused", "download", "too_large")
     s.step(p, "timeout", "download", "upload_failed")
     s.step(p, "garbled", "download", "upload_failed")
     s.step(p, "reported", "download", Saved(REPORT_NAME, BLOB))
