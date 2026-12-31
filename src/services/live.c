@@ -43,6 +43,7 @@
 #endif
 
 void dev_files_back(void); /* src/host.c */
+int dev_own_group(pid_t pid); /* src/host.c */
 
 enum { STDIO, LISTENER, SOCKET, UPSTREAM, CHILD, HOLD };
 enum { TAIL = 4096, RECORD = 16384 };
@@ -575,7 +576,7 @@ void *dev_live_spawn(const char *args, size_t an, const char *vars, size_t vn) {
 #endif
     pid_t pid = fork();
     if (pid == 0) {
-        setpgid(0, 0);
+        (void)dev_own_group(0);
 #ifdef __linux__
         /* A runner that dies without cleaning up takes its browser along. */
         prctl(PR_SET_PDEATHSIG, SIGTERM);

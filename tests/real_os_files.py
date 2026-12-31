@@ -5,9 +5,11 @@ A service on a Mac can start with a soft limit of 256 open files.
     python3 tests/real_os_files.py RUNNER [TICO_SOURCE]"""
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 
-from real_os import LINUX, Bench, suite
+from real_os import HERE, LINUX, Bench, call, suite
 
 TURNS, LIMIT = 60, 256
 BOTS = [f"t{number}" for number in range(1, TURNS + 1)]
@@ -22,6 +24,44 @@ def open_files(pid):
         return len(os.listdir(f"/proc/{pid}/fd"))
     rows = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-p", str(pid), "-F", "f"], capture_output=True, text=True).stdout
     return sum(row[0] == "f" and row[1:].isdigit() for row in rows.splitlines())
+
+
+# The runner and its new child both put the child in a group of its own.
+GROUPS = r"""
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+@
+int main(void) {
+    int plain = 0, own = 0;
+    for (int i = 0; i < 40000; ++i) {
+        pid_t pid = fork();
+        if (pid < 0) return 2;
+        if (!pid) _exit(i % 2 ? !dev_own_group(0) || getpgrp() != getpid() : setpgid(0, 0) != 0);
+        setpgid(pid, pid);
+        int status;
+        if (waitpid(pid, &status, 0) != pid) return 3;
+        if (i % 2) own += status != 0; else plain += status != 0;
+    }
+    printf("%d %d\n", plain, own);
+}
+"""
+
+
+def own_group(suite):
+    """No new command is lost when the runner and the command make its process group at the same moment."""
+    source = (HERE.parent / "src/host.c").read_text()
+    start = source.index("int dev_own_group(pid_t pid) {")
+    with tempfile.TemporaryDirectory() as folder:
+        program = Path(folder) / "groups.c"
+        program.write_text(GROUPS.replace("@", source[start:source.index("\n}\n", start) + 3]))
+        call("cc", "-O2", "-D_GNU_SOURCE", "-o", Path(folder) / "groups", program)
+        plain, own = map(int, call(Path(folder) / "groups", limit=300).stdout.split())
+    print(f"       of 20000 each, {plain} were lost by asking once, {own} by the runner's way", flush=True)
+    assert own == 0
 
 
 def many_turns(suite):
@@ -74,4 +114,4 @@ def many_turns(suite):
         return f"{TURNS} turns at once, {files} open files"
 
 
-suite().run(many_turns)
+suite().run(own_group, many_turns)

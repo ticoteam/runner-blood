@@ -35,6 +35,7 @@
 
 extern char **environ;
 void dev_files_back(void); /* src/host.c */
+int dev_own_group(pid_t pid); /* src/host.c */
 #define REFUSED UINT64_MAX
 
 /* The first group acts only on a private slot or a child created in the call. */
@@ -141,10 +142,10 @@ int32_t dev_isolation_cleanup(void) {
             signal(SIGTERM, SIG_DFL);
             signal(SIGALRM, SIG_DFL);
             alarm(5);
-            if (setpgid(0, 0)) _exit(1);
+            if (!dev_own_group(0)) _exit(1);
             for (;;) pause();
         }
-        if (ids[i] < 0 || setpgid(ids[i], ids[i])) goto finish;
+        if (ids[i] < 0 || !dev_own_group(ids[i])) goto finish;
     }
     if (kill(-ids[0], SIGKILL) || wait_for(ids[0], &status, 0) != ids[0]) goto finish;
     ids[0] = 0;
