@@ -114,4 +114,4 @@ def many_turns(suite):
         return f"{TURNS} turns at once, {files} open files"
 
 
-suite().run(own_group, many_turns)
+suite().run(*([] if os.environ.get("ONLY_MANY_TURNS") else [own_group]), many_turns)
