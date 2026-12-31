@@ -3,6 +3,7 @@
 #include "feed.h"
 
 void dev_files_back(void) {}
+int dev_own_group(pid_t pid) { return !setpgid(pid, pid) || getpgid(pid) == (pid ? pid : getpid()); }
 
 int LLVMFuzzerInitialize(int *count, char ***words) {
     (void)count; (void)words;
