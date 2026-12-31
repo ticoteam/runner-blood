@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from real_os import Bench, LEASE, RUNNER_TOKEN, alive, eventually, hosted, root_call, suite
+from real_os import Bench, HERE, LEASE, RUNNER_TOKEN, alive, eventually, hosted, root_call, suite
 from real_os_disk import commit, git
 from real_os_git import INNER, Site, enter
 
@@ -71,9 +71,47 @@ print(json.dumps(dict(
     sudo=subprocess.run(["/usr/bin/sudo", "-n", "true"], capture_output=True).returncode)))
 """
 
+# The end of tests/real_os_pi.py for `claude`.
+CLAUDE = """
+def flag(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else ""
+
+
+if "--version" in sys.argv:
+    print("99.0.0 (Claude Code)")
+    raise SystemExit
+if sys.argv[1:3] == ["auth", "status"]:
+    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty")
+    raise SystemExit
+os.umask(0o022)
+session = flag("--session-id") or flag("--resume")
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame["type"] == "control_request":
+        send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
+    if frame["type"] != "user":
+        continue
+    send(type="system", subtype="init", session_id=session)
+    send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+    text, leave = work(json.dumps(frame["message"]))
+    said = dict(type="text", text=text)
+    send(type="assistant", session_id=session, message=dict(id="m1", model="claude-opus-5-6", content=[said]))
+    send(type="result", subtype="success", stop_reason="end_turn", result=text, session_id=session,
+         usage=dict(input_tokens=2, output_tokens=1))
+    if leave:
+        break
+"""
+
 
 def git_token(bot):
     return f"synthetic-git-token-of-{bot}"
+
+
+def stand_in(root):
+    """A `claude` that does what tests/real_os_pi.py does for `pi`."""
+    shared = (HERE / "real_os_pi.py").read_text().split('\nif sys.argv[1:] == ["--version"]')[0]
+    (root / "bin/claude").write_text("#!/usr/bin/env -S python3 -I\n" + shared + CLAUDE)
+    (root / "bin/claude").chmod(0o755)
 
 
 class Bots(Bench):

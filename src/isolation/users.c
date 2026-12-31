@@ -779,6 +779,18 @@ static void take_over(int projects) {
     closedir(dir);
 }
 
+/* Keys for every bot lie here, and only the runner may look. In the image a
+ * bot can make a folder beside it, so it is there before any bot is. */
+static int close_secrets(int projects) {
+    struct stat info;
+    if (mkdirat(projects, "secrets", 0700) && errno != EEXIST) return 0;
+    int dir = openat(projects, "secrets", O_RDONLY | O_DIRECTORY | O_CLOEXEC | (users.shared ? O_NOFOLLOW : 0));
+    if (dir < 0) return 0;
+    int ok = !fstat(dir, &info) && (!users.shared || info.st_uid == users.me) && !fchmod(dir, 0700);
+    close(dir);
+    return ok;
+}
+
 static int open_projects(void) {
     struct stat info;
     const char *path = users.projects;
@@ -787,9 +799,13 @@ static int open_projects(void) {
     if (users.shared) {
         /* The image's own start made this folder the group's. Root's is made so here. */
         if (!users.guest && !users.me && !fstat(fd, &info) && !info.st_uid &&
-            (fchown(fd, (uid_t)-1, users.group) || fchmod(fd, (info.st_mode & 0777) | S_ISVTX | 0070) || (fchmodat(fd, "secrets", 0700, 0) && errno != ENOENT))) {
+            (fchown(fd, (uid_t)-1, users.group) || fchmod(fd, (info.st_mode & 0777) | S_ISVTX | 0070))) {
             close(fd);
             return PROBLEM("the projects folder %s cannot be shared with the bots' user", path);
+        }
+        if (!users.guest && !close_secrets(fd)) {
+            close(fd);
+            return PROBLEM("%s/secrets is not a folder of the runner's own", path);
         }
         if (!users.guest) take_over(fd);
         close(fd);
@@ -810,7 +826,7 @@ static int open_projects(void) {
     if (*found) ok = PROBLEM("the projects folder %s holds %s from a runner whose bots had no users of their own; name an empty projects_dir", path, found);
     else if (!ok) PROBLEM("the projects folder %s cannot be read", path);
     /* The bots' secrets are the runner's to hand out. */
-    if (ok && (fchmod(fd, 0711) || (fchmodat(fd, "secrets", 0700, 0) && errno != ENOENT))) ok = PROBLEM("the projects folder %s cannot be made private", path);
+    if (ok && (fchmod(fd, 0711) || !close_secrets(fd))) ok = PROBLEM("the projects folder %s cannot be made private", path);
     if (ok && (users.homes = root_folder(fd, ".bots")) < 0) ok = PROBLEM("%s/.bots cannot be used", path);
     close(fd);
     return ok;

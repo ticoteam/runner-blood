@@ -23,6 +23,13 @@ CUTS = [
      "static gid_t root_group(const char *path, gid_t now, int keep) {\n    if (users.shared) return FIRST_GROUP;\n", 1),
     # The home of an agent's own, without the computer's sign-ins.
     ("src/bot_users.blood", 'vars.insert("HOME", empty_or(users_told(0), "/nonexistent"))', 'vars.insert("HOME", host_env("HOME"))', 1),
+    # The folder with the model keys, the turns that get one, and where the runner looks for it.
+    ("src/isolation/users.c", "!fchmod(dir, 0700);\n    close(dir);\n    return ok;\n}\n\nstatic int open_projects",
+     "!fchmod(dir, 0777);\n    close(dir);\n    return ok;\n}\n\nstatic int open_projects", 1),
+    ("src/accounts/claude_key.blood", 'if usage_runtime(t.real.harness) != "claude" || flag(', "if flag(", 1),
+    ("src/accounts/claude_key.blood", "claude_key(shared_projects(projects))", "claude_key(projects)", 1),
+    # In the image: whose a login is that a person starts in Tico.
+    ("src/bot_users.blood", "    let was = Local.act(CHECK_USER)\n    if there", '    let was = Local.act("")\n    if there', 1),
     # Whom the runner publishes an agent's old commits as.
     ("src/turn_place.blood", "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(bot) }",
      "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(if string(ask, \"what\") == \"publish\" { \"\" } else { bot.clone() }) }", 1),

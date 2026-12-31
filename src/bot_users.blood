@@ -190,6 +190,24 @@ priv fn shared_projects(projects: str) -> str {
     projects[0..at].clone()
 }
 
+// Where a tool keeps the login that these settings find.
+priv fn login_home(vars: Map<str, str>, runtime: str) -> str {
+    let codex = if runtime == "codex" { vars.lookup("CODEX_HOME") ?? "" } else { "" }
+    empty_or(codex, vars.lookup("HOME") ?? "")
+}
+
+// In the image a login is the agents' user's, like all in the home they share.
+// None of them could read a file that the runner made there, and the runner
+// would follow a link of theirs. A folder that is closed to them is its own.
+// Local.act_back takes what this returns.
+priv fn login_act(place: str) -> i32 needs { Local, std.sys.Fs } {
+    if Local.users_on() != 2 { return -1 }
+    let there = is_present(place)
+    let was = Local.act(CHECK_USER)
+    if there && (try std.sys.Fs.list(place)) is .Err(_) { Local.act_back(was); return -1 }
+    was
+}
+
 // Whether the user of now has a home of its own.
 priv fn users_apart() -> bool needs { Local } { Local.users_on() != 2 || Local.users_private() == 1 }
 

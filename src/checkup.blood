@@ -17,6 +17,9 @@ priv struct CheckRun {
     // The finished answer, while the command describes its protocol.
     answer: str = ""
     run: RealRun = RealRun {}
+    // Codex's answer about its login while its app server is asked for more.
+    login: str = ""
+    talk: CodexTalk = CodexTalk {}
 }
 
 priv struct Checkup {
@@ -45,6 +48,9 @@ priv struct Checkup {
     trust_due: u64 = 0
     trust_asked: bool = false
     trust_call: Flight = Flight {}
+    limits: OwnLimits = OwnLimits {}
+    // Runtimes whose login ended or is another account since the last check.
+    turned: Vec<str> = []
 }
 
 priv const CHECK_EVERY: u64 = 300000
@@ -69,8 +75,12 @@ priv fn checkup_settled(c: Checkup, now: u64) -> bool {
 }
 
 priv fn checkup_stop(mut c: Checkup) needs { Local } {
-    for i in 0..c.runs.len() { real_run_stop(mut c.runs[i].run) }
+    for i in 0..c.runs.len() {
+        real_run_stop(mut c.runs[i].run)
+        real_run_stop(mut c.runs[i].talk.run)
+    }
     c.runs = []
+    limits_stop(mut c.limits)
     facts_stop(mut c.facts)
     abandon(mut c.call)
     abandon(mut c.trust_call)
@@ -152,7 +162,7 @@ priv fn check_protocol(mut r: CheckRun, root: str, now: u64) -> bool needs { Loc
 // The finished probe, or nothing while the command is still running.
 priv fn check_step(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local, std.sys.Fs } {
     if r.answer.is_empty() {
-        let .Some(probe) = check_answer(mut r, root, now) else { return .None }
+        let .Some(probe) = check_account(mut r, root, now) else { return .None }
         if r.harness == "claude-code" { return .Some(shaped(probe, claude_shape(r.banner))) }
         if r.harness != "codex" || r.banner.is_empty() { return .Some(shaped(probe, NO_SHAPE)) }
         if r.known.lookup(r.banner) is .Some(shape) { return .Some(shaped(probe, shape)) }
@@ -167,6 +177,26 @@ priv fn check_step(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { 
     if !worked { return .Some(shaped(r.answer, NO_SHAPE)) }
     r.shape = codex_shape(root)
     .Some(shaped(r.answer, r.shape))
+}
+
+// A ChatGPT login is also asked about where Codex would use it.
+priv fn check_account(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local } {
+    if r.login.is_empty() {
+        let .Some(probe) = check_answer(mut r, root, now) else { return .None }
+        if r.harness != "codex" { return .Some(probe) }
+        let way = codex_way(json(probe))
+        if way == "key" { return .Some(command_row(json(probe), "own_account", account_row("", "", "", "api_key")).encode()) }
+        if way != "login" || !own_talk(mut r.talk, r.program, r.vars, "account/read", r#"{"refreshToken":false}"#, now + 10000) { return .Some(probe) }
+        r.login = probe
+        return .None
+    }
+    let state = talk_step(mut r.talk, now)
+    if state == "waiting" { return .None }
+    let reply = if state == "done" { r.talk.result.clone() } else { std.json.Value.Null }
+    r.talk = CodexTalk {}
+    let told = codex_told(json(r.login), reply).encode()
+    r.login = ""
+    .Some(told)
 }
 
 priv fn check_answer(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local } {
@@ -204,11 +234,15 @@ priv fn check_probe(harness: str, banner: str, state: str, worked: bool, text: s
     row.push("installed", .Bool(true))
     row.push("version", .Str(if banner.len() > 200 { "" } else { banner.clone() }))
     row.push("fixture_status", status.finish())
+    if harness == "claude-code" {
+        let account = claude_account(check_words(text))
+        if account.is_object() { row.push("own_account", account) }
+    }
     row.finish().encode()
 }
 
-// Only whether and how it is signed in. The answer also names the account.
-priv fn check_reply(text: str) -> std.json.Value {
+// Claude Code's answer, which may stand below other lines.
+priv fn check_words(text: str) -> std.json.Value {
     let whole = json(text)
     if !whole.is_object() {
         for line in text.split("\n") {
@@ -216,7 +250,13 @@ priv fn check_reply(text: str) -> std.json.Value {
             if field(part, "loggedIn").is_bool() { whole = part; break }
         }
     }
-    if !field(whole, "loggedIn").is_bool() { return .Null }
+    if field(whole, "loggedIn").is_bool() { whole } else { .Null }
+}
+
+// Only whether and how it is signed in. See claude_account for the rest.
+priv fn check_reply(text: str) -> std.json.Value {
+    let whole = check_words(text)
+    if whole.is_null() { return .Null }
     let row = std.json.object()
     row.push("loggedIn", field(whole, "loggedIn"))
     row.push("authMethod", .Str(string(whole, "authMethod")))
@@ -226,9 +266,10 @@ priv fn check_reply(text: str) -> std.json.Value {
 // True when an answer changed and the hub should hear of it. A sign-in that
 // just ended is looked at again without waiting.
 priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: HubWord, mut scratch: std.bytes.Bytes) -> bool
-    needs { Local, std.sys.Fs } {
+    needs { Local, std.sys.Fs, std.sys.Clock } {
     if !c.on { return false }
     if c.began == 0 { c.began = now }
+    if signing { limits_stop(mut c.limits) } else { limits_step(mut c.limits, now) }
     if c.signing && !signing { c.due = now }
     c.signing = signing
     let changed = grants_tick(mut c, word, port, now, mut scratch)
@@ -250,11 +291,19 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
         let .Some(probe) = ended else { i += 1; continue }
         let id = c.runs[i].harness.clone()
         if !c.runs[i].shape.is_empty() { c.shapes.insert(c.runs[i].banner.clone(), c.runs[i].shape.clone()) }
+        let before = c.found.lookup(id) ?? ""
+        let after = own_remembered(id, before, probe, (std.time.wall_ns() / 1000000000).to_u64())
+        if id == "codex" && !signing {
+            let held = Local.act(CHECK_USER)
+            limits_begin(mut c.limits, c.runs[i].program, c.runs[i].vars, after, now)
+            Local.act_back(held)
+        }
         let _ = c.runs.try_remove(i)
         let status = field(json(probe), "fixture_status")
         if flag(status, "timed_out") || flag(status, "unavailable") { c.due = std.num.min<u64>(c.due, now + CHECK_AGAIN) }
-        if (c.found.lookup(id) ?? "") != probe { changed = true }
-        c.found.insert(id, probe)
+        if !own_same(before, after) { changed = true }
+        if own_turned(id, before, after) { c.turned.push(usage_runtime(id)) }
+        c.found.insert(id, after)
     }
     changed && checkup_settled(c, now)
 }
@@ -347,12 +396,13 @@ test "a chat learns which commands the installed program takes" {
 // into the report, as it does for a fixture that declares the same fields.
 priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     if !c.on { return assignments.clone() }
+    let claude = key_probe(json(c.found.lookup("claude-code") ?? CHECK_UNKNOWN), claude_key(c.base.projects))
     let entries: Vec<std.json.Value> = []
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         let cfg = field(entry, "config")
         let id = runner.catalog.resolve(cfg)
-        let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
+        let item = command_row(entry, "probe", if id == "claude-code" { claude.clone() } else { json(c.found.lookup(id) ?? CHECK_UNKNOWN) })
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
             let folder = bot_folder(bot_projects(c.base.projects, bot), bot, cfg)
@@ -371,7 +421,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         entries.push(item)
     }
     let probes = std.json.object()
-    for id in runner.catalog.harnesses() { probes.push(id, json(c.found.lookup(id) ?? CHECK_UNKNOWN)) }
+    for id in runner.catalog.harnesses() { probes.push(id, if id == "claude-code" { claude.clone() } else { json(c.found.lookup(id) ?? CHECK_UNKNOWN) }) }
     let out = std.json.object()
     out.push("assignments", json(std.json.encode(entries)))
     out.push("probes", probes.finish())
@@ -394,7 +444,7 @@ test "a command's own answer decides what is reported" {
     assert shown_probe("codex", "done", true, "API key configured - sk-made-***bcdef\nAuthentication is checked when you send a request.\n") == "ready:Signed in with an API key"
     assert shown_probe("codex", "timeout", false, "") == "failed:Codex sign-in check timed out"
     assert shown_probe("antigravity", "done", false, "Please sign in first\n") == "missing:Antigravity sign-in required"
-    assert !check_probe("claude-code", "", "done", true, "{\"loggedIn\":true,\"email\":\"person@example.invalid\"}").contains("person@")
+    assert !check_probe("claude-code", "", "done", true, "{\"loggedIn\":true,\"token\":\"made-token\",\"email\":\"made token\"}").contains("made")
 }
 
 priv fn shown_probe(id: str, state: str, worked: bool, text: str) -> str {
@@ -407,7 +457,7 @@ priv fn shown_probe(id: str, state: str, worked: bool, text: str) -> str {
 }
 
 test "readiness says what was found and nothing more" {
-    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.Host, Local } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = Checkup { on: true, base: RealTurn { active: true, projects: dir.path().clone() } }

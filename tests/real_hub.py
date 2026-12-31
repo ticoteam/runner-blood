@@ -12,6 +12,7 @@ turn and the other binary takes over its state folder. `--reference` is for the 
 runner: how soon it answers a person is printed, not judged, and its known defects, listed
 below, have to show."""
 from datetime import datetime
+import contextlib
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
 PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
 COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
+CLAUDE = dict(harness="claude", model="claude-opus-5-6")  # what makes an agent one of Claude's
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
 CASES = []
@@ -1877,16 +1879,17 @@ def handed_over_after_a_kill(company):
     one_answer(hub, bot.do("after"), "after", seconds=120)
 
 
-def give_key(hub, computer, key):
+def give_key(hub, computer, key, runtime="codex"):
     """A key kept for this computer alone, as the ones that Tico's Computers page made. That page makes no more of them,
     so its rows are put together here. Replacing and removing one is the hub's own work. Returns the provider's id."""
     made = hub.call("POST", "credentials", dict(name=f"Key of {computer.label}", kind="api_key", env="ACME_KEY", secret=key))["id"]
-    hub.change("UPDATE credentials SET env='OPENAI_API_KEY', source=? WHERE id=?", "computer:" + computer.id, made)
+    env, name, kind = dict(codex=("OPENAI_API_KEY", "OpenAI", "openai_key"), claude=("ANTHROPIC_API_KEY", "Anthropic", "anthropic_key"))[runtime]
+    hub.change("UPDATE credentials SET env=?, source=? WHERE id=?", env, "computer:" + computer.id, made)
     sub, now = hashlib.sha256(made.encode()).hexdigest()[:32], hub.rows("SELECT created_at FROM credentials WHERE id=?", made)[0]["created_at"]
     hub.change("INSERT INTO model_subscriptions(id,name,kind,sealed,added_by,created_at,updated_at,credential_at,credential_id) "
-               "VALUES(?,'OpenAI','openai_key','','human:ana',?,?,?,?)", sub, now, now, now, made)
+               "VALUES(?,?,?,'','human:ana',?,?,?,?)", sub, name, kind, now, now, now, made)
     hub.change("INSERT INTO computer_subscriptions(runner_id,runtime,subscription_id,set_by,updated_at) "
-               "VALUES(?,'codex',?,'human:ana',?)", computer.id, sub, now)
+               "VALUES(?,?,?,'human:ana',?)", computer.id, runtime, sub, now)
     return sub
 
 
@@ -1957,6 +1960,231 @@ def computer_key_signs_codex_in(company):
     # A key is in no log.
     for place in (computer, chat):
         assert not any(key in place.log.read_text(errors="replace") for key in (first, second))
+
+
+@case
+def operator_key_signs_codex_in(company):
+    """A key that a person put on the computer is the login of its Codex where it has none, once an agent there needs it.
+    It never replaces a ChatGPT login, and a sign-out in Tico ends its use."""
+    hub, typed, inherited = company.hub, "sk-acme-typed-0123456789", "sk-acme-inherited-0123456789"
+    computer, chat = company.computer("typed").enrol(), company.computer("typed-chat").enrol()
+    own = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in (computer, chat):
+        (place.root / "own-login").touch()
+        (place.home / ".codex").mkdir()
+        place.env["OPENAI_API_KEY"] = inherited
+    (chat.home / ".codex/auth.json").write_text(own)
+    secrets = computer.projects / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "_shared.env").write_text(f"OPENAI_API_KEY={typed}\n")
+    bot, _ = computer.bot("typed"), chat.bot("typed-chat")
+
+    def logins(place):
+        return [row["key"] for row in place.journal("login")]
+
+    computer.start()
+    until_ready(hub, computer, "codex")
+    # The file goes before the environment.
+    assert logins(computer) == [typed], logins(computer)
+    one_answer(hub, bot.do("typed"), "typed")
+    chat.start()
+    until_ready(hub, chat, "codex")
+    chat.stop()
+    assert logins(chat) == [] and (chat.home / ".codex/auth.json").read_text() == own
+    # Signed out in Tico while the computer was off: no key here signs it in again, the environment's neither.
+    computer.stop()
+    hub.change("INSERT INTO model_login_cleared(runner_id,runtime,profile,cleared_at,cleared_by,clear_key) "
+               "VALUES(?,'codex','',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'human:ana',1)", computer.id)
+    if company.reference:
+        # The Rust runner does not ask the hub while such a key is there. The app tells it with a sign-out.
+        (secrets / "_signed_out.json").write_text('["codex"]')
+        (computer.home / ".codex/auth.json").unlink()
+    computer.start()
+    until_ready(hub, computer, "codex", "missing")
+    computer.stop()
+    assert typed not in logins(computer)[1:] and inherited not in logins(computer), logins(computer)
+    kept = json.dumps(hub.rows("SELECT readiness FROM runner_states")) + json.dumps(hub.rows("SELECT payload FROM attempt_events"))
+    for place in (computer, chat):
+        assert not any(key in kept or key in place.log.read_text(errors="replace") for key in (typed, inherited))
+
+
+@contextlib.contextmanager
+def claude_allowed(company):
+    """The company lets its agents use Claude beside Codex, for as long as a case runs."""
+    hub = company.hub
+    before = hub.call("GET", "providers")
+    choice = dict(enabled=before["enabled"], runtime="", model="")
+    hub.call("PUT", "providers", dict(choice, enabled=["openai", "anthropic"], expected_revision=before["revision"]))
+    try:
+        yield
+    finally:
+        hub.call("PUT", "providers", dict(choice, expected_revision=hub.call("GET", "providers")["revision"]))
+
+
+def told_of(hub, computer, runtime):
+    """What the computer last said about its own login for this provider."""
+    found = json.loads(hub.rows("SELECT readiness FROM runners_with_state WHERE id=?", computer.id)[0]["readiness"] or "{}")
+    return (found.get("runtimes") or {}).get(runtime) or {}
+
+
+def until_ready(hub, computer, runtime, word="ready"):
+    return eventually(lambda: (row := told_of(hub, computer, runtime)).get("authenticated") == word and row, 60,
+                      lambda: f"{runtime} is not {word}: {told_of(hub, computer, runtime)}")
+
+
+@case
+def company_fallback_for_a_spent_login(company):
+    """An agent that names no fallback goes on with the company's next provider when its login runs out. The hub saves
+    that limit, so a runner that starts again sends nothing to the spent login."""
+    hub, computer = company.hub, company.computer("reserve").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    computer.release("claude")
+    with claude_allowed(company):
+        computer.start()
+        bot = computer.bot("reserve")
+        until_ready(hub, computer, "claude")
+
+        def went(name, **steps):
+            message = bot.do(name, **steps)
+            run = answered(hub, message, 150)[-1]
+            assert run["state"] in GOOD and result(run)["fallback"] == "claude" and f"claude did {name}" in run["final_text"], run
+            in_order(hub, run)
+        went("spent", limit=5400)
+        assert computer.journal("failed", "spent"), "the first provider never ran out"
+        assert hub.rows("SELECT 1 FROM holds WHERE kind='usage_limit' AND released_at IS NULL AND holdable_id LIKE ?", computer.id + "|%")
+        def checked():
+            return (told_of(hub, computer, "claude").get("account") or {}).get("checked_at") or ""
+        before = eventually(checked, 60, "the hub never heard when Claude's login was checked")
+        computer.stop()
+        # The time of a check is told in whole seconds, and a restart takes less.
+        eventually(lambda: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) > before[:19], 5, "the clock stands still")
+        computer.start()
+        # A runner knows where a turn can go on once it has checked its logins.
+        eventually(lambda: checked() > before, 60, "the logins were not checked again")
+        went("held")
+        assert not computer.journal("start", "held"), "a turn was sent to the login that is out of quota"
+
+
+@case
+def computer_key_signs_claude_in(company):
+    """A key that Tico keeps for a computer, or that a person put on it, is the login of its Claude where it has no other.
+    Only Claude's own turns get it, and only its name is told."""
+    hub, first, typed = company.hub, "sk-ant-api03-acme-first-0123456789", "sk-ant-api03-acme-typed-0123456789"
+    computer = company.computer("claude-key").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    (computer.root / "claude-out").touch()
+    computer.release("claude")
+    with claude_allowed(company):
+        bot, other = computer.bot("claude-key", **CLAUDE), computer.bot("no-key")
+        given = give_key(hub, computer, first, "claude")
+
+        def login_of(name):
+            run = answered(hub, bot.do(name))[-1]
+            assert run["state"] in GOOD and f"claude did {name}" in run["final_text"], run
+            return computer.journal("claude", name)[-1]["login"]
+
+        computer.start()
+        row = until_ready(hub, computer, "claude")
+        assert row["detail"] == "Signed in with ANTHROPIC_API_KEY", row
+        assert login_of("own") == dict(ANTHROPIC_API_KEY=first)
+        message = other.do("codex", env="ANTHROPIC_API_KEY")
+        one_answer(hub, message, "codex", "done codex ANTHROPIC_API_KEY=missing")
+        computer.stop()
+        hub.call("DELETE", f"model-subscriptions/{given}?confirm=1")
+        computer.start()
+        until_ready(hub, computer, "claude", "missing")
+        computer.stop()
+        # A person can sign in again by hand, once Tico no longer holds this computer signed out.
+        hub.change("DELETE FROM model_login_cleared WHERE runner_id=?", computer.id)
+        secrets = computer.projects / "secrets"
+        (secrets / "_signed_out.json").unlink(missing_ok=True)
+        (secrets / "_shared.env").write_text(f"ANTHROPIC_API_KEY={typed}\n")
+        computer.start()
+        until_ready(hub, computer, "claude")
+        assert login_of("typed") == dict(ANTHROPIC_API_KEY=typed)
+        # Claude's own login goes before a key that a person put here.
+        computer.stop()
+        (computer.root / "claude-out").unlink()
+        computer.start()
+        eventually(lambda: not told_of(hub, computer, "claude").get("key"), 60, lambda: str(told_of(hub, computer, "claude")))
+        assert login_of("login") == {}
+        computer.stop()
+    log = computer.log.read_text(errors="replace")
+    kept = json.dumps(hub.rows("SELECT readiness FROM runner_states")) + json.dumps(hub.rows("SELECT payload FROM attempt_events"))
+    assert not any(key in log or key in kept for key in (first, typed))
+
+
+@case
+def accounts_have_names_and_an_ended_login_shows(company):
+    """The Computers page names the account behind each login. A ChatGPT login that can no longer be renewed still looks
+    signed in to `codex login status`, and is told as missing."""
+    hub, computer = company.hub, company.computer("named").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    (computer.root / "own-login").touch()
+    del computer.env["OPENAI_API_KEY"]
+    (computer.home / ".codex").mkdir()
+    login = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    (computer.home / ".codex/auth.json").write_text(login)
+    with claude_allowed(company):
+        computer.bot("named")
+        computer.bot("named-too", **CLAUDE)
+        computer.start()
+        def account(runtime):
+            return told_of(hub, computer, runtime).get("account") or {}
+        eventually(lambda: account("codex").get("email") == "codex@acme.example" and account("claude").get("email") == "claude@acme.example",
+                   90, lambda: f"no names: {account('codex')} {account('claude')}")
+        assert account("codex")["plan"].lower() == "pro" and account("claude")["plan"].lower() == "max", (account("codex"), account("claude"))
+        assert told_of(hub, computer, "codex")["authenticated"] == "ready"
+        computer.stop()
+        (computer.root / "login-ended").touch()
+        computer.start()
+        until_ready(hub, computer, "codex", "missing")
+        computer.stop()
+    assert (computer.home / ".codex/auth.json").read_text() == login
+
+
+@case
+def usage_is_read_when_asked(company):
+    """The refresh button beside a login or a Claude plan. The plan's token is used for that one read and stays nowhere."""
+    hub, computer, token = company.hub, company.computer("usage").enrol(), "sk-ant-oat01-acme-plan-0123456789"
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    (computer.root / "own-login").touch()
+    del computer.env["OPENAI_API_KEY"]
+    login = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for name in ("own", "team"):
+        done = computer.command("profile", "add", name)
+        assert done.returncode == 0, done.stdout + done.stderr
+        (Path(computer.settings()["profiles"][name]["dir"]) / "codex/auth.json").write_text(login)
+    with claude_allowed(company):
+        computer.bot("usage", **CLAUDE)
+        plan = hub.call("POST", "model-subscriptions", dict(name="Acme plan", kind="claude_token", secret=token))["id"]
+        hub.call("PUT", "bots/usage/subscriptions", dict(subscriptions=dict(claude=dict(kind="plan", subscription_id=plan))))
+        computer.start()
+        eventually(lambda: len(hub.rows("SELECT 1 FROM computer_profiles WHERE runner_id=? AND runtimes LIKE '%codex%'", computer.id)) == 2,
+                   60, "the hub never heard of the logins")
+
+        def kept(key):
+            row = hub.rows("SELECT value FROM registry_metadata WHERE key=?", key)
+            return json.loads(row[0]["value"]) if row else {}
+
+        for name in ("own", "team"):
+            hub.call("POST", "subscriptions/refresh", dict(runner_id=computer.id, profile=name, runtime="codex"))
+            key = f"subscription-refresh:{computer.id}:{name}:codex"
+            row = eventually(lambda: (now := kept(key)).get("state") != "requested" and now, 60, lambda: f"no answer {kept(key)}")
+            assert row["state"] == "succeeded" and row["weekly"]["used_percent"] == 37, row
+        hub.call("POST", f"model-subscriptions/{plan}/usage-refresh", {})
+        key = "subscription-usage:" + plan
+        row = eventually(lambda: (now := kept(key)).get("request", {}).get("state") != "requested" and now, 60, lambda: f"no answer {kept(key)}")
+        assert row["request"]["state"] == "succeeded" and row["reading"]["used_percent"] == 42, row
+        asked = computer.journal("asked")
+        assert [one["login"] for one in asked] == [dict(CLAUDE_CODE_OAUTH_TOKEN=token)], asked
+        # It ran in a home of its own, which is gone again.
+        assert asked[0]["home"] != str(computer.home)
+        eventually(lambda: not Path(asked[0]["home"]).exists(), 30, "the home of the read is still there")
+        computer.stop()
+    assert token not in computer.log.read_text(errors="replace")
+    left = [path for path in computer.root.rglob("*") if path.is_file() and path.name != "journal" and token.encode() in path.read_bytes()]
+    assert not left, left
 
 
 class Company:

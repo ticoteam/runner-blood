@@ -1,0 +1,188 @@
+// Contract adapted from Tico runner-rs/src/subscription_refresh.rs at 975f354299.
+namespace runner
+
+// "Refresh usage" in Tico, for a login this computer keeps by name and for a
+// Claude plan that Tico has only a setup token for. One read at a time. Its
+// report is kept until the hub has it.
+priv struct RealRefresh {
+    asks: HintPoll = HintPoll {}
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    id: str = ""
+    profile: str = ""
+    plan: str = ""
+    // codex or claude while a command runs.
+    kind: str = ""
+    folder: str = ""
+    // The read is of the computer's own login, so its limits are news here.
+    own: bool = false
+    run: RealRun = RealRun {}
+    talk: CodexTalk = CodexTalk {}
+    report: str = ""
+    retry: u64 = 0
+    limits: std.json.Value = .Null
+}
+
+priv const REFRESH_EVERY: u64 = 15000
+priv const REFRESH_ROOT: str = "plan-usage"
+
+priv fn refresh_busy(r: RealRefresh) -> bool { !r.kind.is_empty() || !r.report.is_empty() }
+
+priv fn refresh_end(mut r: RealRefresh) needs { Local, std.sys.Fs } {
+    real_run_stop(mut r.run)
+    real_run_stop(mut r.talk.run)
+    r.run = RealRun {}
+    r.talk = CodexTalk {}
+    r.kind = ""
+    // What the command left in its home goes with it.
+    if !r.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(r.folder) }
+    r.folder = ""
+}
+
+priv fn refresh_stop(mut r: RealRefresh) needs { Local, std.sys.Fs } {
+    refresh_end(mut r)
+    abandon(mut r.poll)
+    abandon(mut r.post)
+    r.report = ""
+    r.asks.wake = true
+}
+
+priv fn refresh_told(mut r: RealRefresh, state: str) {
+    r.report = runner.accounts.refresh_state(r.profile, if r.plan.is_empty() { "codex" } else { "claude" }, r.plan, state)
+}
+
+// One short prompt with the token alone, in an empty home. A setup token may
+// only run prompts, and any turn also says how much of the plan is left.
+// Empty when it runs, or the state to report.
+priv fn refresh_claude_open(mut r: RealRefresh, base: RealTurn, token: str, now: u64) -> str needs { Local, std.sys.Fs } {
+    if token.is_empty() || !variable_value(token) { return "unavailable" }
+    let vars = real_inherited()
+    let program = account_program(base, "claude-code", mut vars)
+    if program.is_empty() { return "unavailable" }
+    let folder = "$REFRESH_ROOT/${r.id}"
+    let _ = try std.sys.Fs.remove_tree(folder)
+    r.folder = folder.clone()
+    if !skill_dir(REFRESH_ROOT) || !skill_dir(folder) { return "failed" }
+    let home = "${base.root}/$folder"
+    for runtime in ["codex", "claude"] { drop_competing(mut vars, runtime) }
+    vars.insert("HOME", home.clone())
+    vars.insert("CLAUDE_CONFIG_DIR", home.clone())
+    vars.insert("CLAUDE_CODE_OAUTH_TOKEN", token.clone())
+    let args: Vec<str> = ["-p", "Reply with OK.", "--model", "haiku", "--max-turns", "1", "--output-format", "stream-json", "--verbose"]
+    if !real_run_open(mut r.run, program, args, home, vars, "", now + 90000) { return "failed" }
+    r.kind = "claude"
+    ""
+}
+
+// The account is looked up now, and nothing is made for one that is gone.
+priv fn refresh_codex_open(mut r: RealRefresh, base: RealTurn, now: u64) -> str needs { Local, std.sys.Fs } {
+    let data = json(std.sys.Fs.read_text(base.registration) ?? "")
+    let entry = field(field(data, "profiles"), r.profile)
+    if r.profile.is_empty() || !entry.is_object() { return "unavailable" }
+    let vars = real_inherited()
+    let program = account_program(base, "codex", mut vars)
+    if program.is_empty() { return "unavailable" }
+    if !flag(entry, "share_operator") {
+        let known = named_account(data, r.profile, vars.lookup("HOME") ?? "", false)
+        if !known.problem.is_empty() || !is_present("${known.folder}/codex") { return "unavailable" }
+        named_variables(mut vars, known.folder, "codex")
+    }
+    r.own = string(data, "default_profile") == r.profile
+    // Codex may renew the login while it answers.
+    let was = login_act(login_home(vars, "codex"))
+    let opened = own_talk(mut r.talk, program, vars, "account/rateLimits/read", "{}", now + 60000)
+    Local.act_back(was)
+    if !opened { return "failed" }
+    r.kind = "codex"
+    ""
+}
+
+priv fn refresh_begin(mut r: RealRefresh, base: RealTurn, work: std.json.Value, signing: bool, now: u64) needs { Local, std.sys.Fs } {
+    let id = string(work, "id")
+    if !plan_name(id) { return }
+    r.id = id
+    r.profile = string(work, "profile")
+    r.plan = string(work, "subscription")
+    r.own = false
+    let state = if !r.plan.is_empty() { refresh_claude_open(mut r, base, string(field(work, "env"), "CLAUDE_CODE_OAUTH_TOKEN").trim(), now) }
+        else if string(work, "runtime") != "codex" { "unavailable" }
+        else if signing { "failed" }
+        else { refresh_codex_open(mut r, base, now) }
+    if state.is_empty() { return }
+    refresh_end(mut r)
+    r.report = runner.accounts.refresh_state(r.profile, string(work, "runtime"), r.plan, state)
+}
+
+priv fn refresh_running(mut r: RealRefresh, signing: bool, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+    let wall = std.time.wall_ns().to_u64()
+    if r.kind == "codex" {
+        // The login is being changed or removed. The answer would be about
+        // the one before, and the command must not write there any more.
+        let state = if signing { "failed" } else { talk_step(mut r.talk, now) }
+        if state == "waiting" { return }
+        if state == "done" {
+            r.report = runner.accounts.refresh_codex(r.profile, r.talk.result, wall / 1000)
+            if r.own { r.limits = r.talk.result.clone() }
+        } else { refresh_told(mut r, "failed") }
+        refresh_end(mut r)
+        return
+    }
+    let state = real_run_step(mut r.run, now)
+    if state == "waiting" { return }
+    if state == "done" { r.report = runner.accounts.refresh_claude(r.plan, real_run_text(r.run), wall / 1000000000) }
+    else { refresh_told(mut r, "failed") }
+    refresh_end(mut r)
+}
+
+// `signing` is a sign-in, sign-out or removal under way on this computer.
+priv fn refresh_tick(mut r: RealRefresh, base: RealTurn, signing: bool, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !r.kind.is_empty() {
+        refresh_running(mut r, signing, now)
+        return
+    }
+    if !r.report.is_empty() {
+        if now < r.retry { return }
+        let path = "runner-subscription-refreshes/${r.id}/report"
+        let .Some(answer) = browser_http(mut r.post, port, path, r.report, "", now, mut scratch) else { return }
+        if retryable(answer) { r.retry = now + 5000; return }
+        r.report = ""
+        return
+    }
+    if r.poll.handle.is_none() {
+        if !poll_due(mut r.asks, word, now, REFRESH_EVERY) { return }
+        poll_asked(mut r.asks, now)
+    }
+    let .Some(answer) = browser_http(mut r.poll, port, "runner-subscription-refreshes", "", "", now, mut scratch) else { return }
+    r.asks.failed = retryable(answer)
+    let wanted = rows(field(answer.body, "refreshes"))
+    if success(answer) && !wanted.is_empty() { refresh_begin(mut r, base, wanted[0], signing, now) }
+}
+
+priv fn refresh_watch(r: RealRefresh) needs { Local } {
+    if r.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if r.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if r.kind == "codex" { watch_run(r.talk.run) }
+    if r.kind == "claude" { watch_run(r.run) }
+}
+
+test "a refresh nobody here can do says so and makes nothing" {
+    provide { std.sys.Host, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/runner.json"
+        std.sys.Fs.write_durable(file, "{\"default_profile\":\"own\",\"profiles\":{\"own\":{\"dir\":\"${dir.path()}/own\"}}}", .Stable)?
+        let base = RealTurn { active: true, registration: file, root: dir.path().clone() }
+        let r = RealRefresh {}
+        // Its account was removed, or never had a Codex folder.
+        for name in ["gone", "own", ""] {
+            refresh_begin(mut r, base, json("{\"id\":\"one\",\"profile\":\"$name\",\"runtime\":\"codex\"}"), false, 1000)
+            assert string(json(r.report), "state") == "unavailable" && r.kind.is_empty()
+        }
+        assert !(std.sys.Fs.exists("${dir.path()}/own") ?? true)
+        refresh_begin(mut r, base, json(r#"{"id":"two","profile":"","runtime":"claude","subscription":"plan"}"#), false, 1000)
+        assert json(r.report) == json(r#"{"profile":"","runtime":"claude","subscription":"plan","state":"unavailable"}"#)
+        refresh_begin(mut r, base, json(r#"{"id":"three","profile":"own","runtime":"codex"}"#), true, 1000)
+        assert string(json(r.report), "state") == "failed" && refresh_busy(r)
+    }
+}

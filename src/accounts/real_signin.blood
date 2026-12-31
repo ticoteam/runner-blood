@@ -204,7 +204,7 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, now: u64) needs { Local,
 }
 
 // The settings and files of a private home.
-priv fn signin_aside(s: RealSignIn, mut vars: Map<str, str>) -> bool needs { std.sys.Fs } {
+priv fn signin_aside(s: RealSignIn, mut vars: Map<str, str>) -> bool needs { Local, std.sys.Fs } {
     if s.runtime == "antigravity" {
         vars.insert("GEMINI_HOME", s.side.clone())
         return true
@@ -218,7 +218,9 @@ priv fn signin_aside(s: RealSignIn, mut vars: Map<str, str>) -> bool needs { std
     // A switch keeps the command's own settings. A plan must not see them,
     // because they name this computer's account.
     if s.kind != "switch" { return true }
-    let settings = std.sys.Fs.read_text("${s.home}/.claude.json") ?? ""
+    let was = login_act(s.home)
+    let settings = bot_text("${s.home}/.claude.json") ?? ""
+    Local.act_back(was)
     settings.is_empty() || plan_file(s.folder, ".claude.json", settings)
 }
 
@@ -235,14 +237,18 @@ priv fn signin_command(mut s: RealSignIn) needs { Local, std.sys.Fs } {
     let until = s.until
     let opened = false
     if s.runtime == "codex" {
+        let was = login_act(login_home(vars, s.runtime))
         opened = real_run_open(mut s.run, program, args, cwd, vars, "", until)
+        Local.act_back(was)
     } else {
         if !runner.catalog.runnable("/usr/bin/script") {
             let name = signin_name(s)
             signin_fail(mut s, "$name needs a terminal to sign in, and this computer has no script command to make one")
             return
         }
+        let was = login_act(login_home(vars, s.runtime))
         opened = real_run_begin(mut s.run, "/bin/sh", terminal_arguments(program, args, Local.darwin() != 0), cwd, vars, until)
+        Local.act_back(was)
     }
     s.read = 0
     s.phase = "login"
@@ -487,18 +493,22 @@ priv fn signin_leave(mut s: RealSignIn, root: str, now: u64) needs { Local, std.
         let vars = settings_copy(s.own)
         s.talk = AgyTalk { leaving: true, folder: "$root/${s.folder}" }
         s.phase = "talk"
-        if !agy_talk_open(mut s.talk, program, home, vars, now + 90000) {
-            signin_fail(mut s, "Antigravity sign-out failed. Try again.")
-        }
+        let was = login_act(home)
+        // The runner's private folder is closed to that user, who has one too.
+        if was >= 0 { s.talk.folder = users_told(1) }
+        let opened = agy_talk_open(mut s.talk, program, home, vars, now + 90000)
+        Local.act_back(was)
+        if !opened { signin_fail(mut s, "Antigravity sign-out failed. Try again.") }
         return
     }
     let args: Vec<str> = if s.runtime == "codex" { ["logout"] } else { ["auth", "logout"] }
     let vars = settings_copy(s.own)
     let cwd = vars.lookup("HOME") ?? "/"
     s.phase = "logout"
-    if !real_run_open(mut s.run, program, args, cwd, vars, "", now + 60000) {
-        signin_fail(mut s, "The sign-out command could not start")
-    }
+    let was = login_act(login_home(vars, s.runtime))
+    let opened = real_run_open(mut s.run, program, args, cwd, vars, "", now + 60000)
+    Local.act_back(was)
+    if !opened { signin_fail(mut s, "The sign-out command could not start") }
 }
 
 priv fn agy_keychain(mut vars: Map<str, str>) {
@@ -518,7 +528,10 @@ priv fn signin_check(mut s: RealSignIn, aside: bool, phase: str, now: u64) needs
     let words = merged_arguments(if other { s.other.clone() } else { s.program.clone() }, args)
     s.phase = phase.clone()
     // One that cannot start is judged like one that gave no answer.
-    if !real_run_open(mut s.run, "/bin/sh", words, cwd, vars, "", now + 30000) { signin_checked(mut s, "failed", now) }
+    let was = login_act(login_home(vars, runtime))
+    let opened = real_run_open(mut s.run, "/bin/sh", words, cwd, vars, "", now + 30000)
+    Local.act_back(was)
+    if !opened { signin_checked(mut s, "failed", now) }
 }
 
 // in, out, or empty when the command did not say.
@@ -619,12 +632,12 @@ priv fn kept_folder(id: str) -> str { "login-kept/$id" }
 priv const KEPT_RECORD: str = "switch.json"
 
 // What marks the account a file holds. Empty when there is no such file.
-priv fn login_mark(path: str) -> str needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+priv fn login_mark(path: str) -> str needs { Local } {
+    let .Some(text) = bot_text(path) else { return "" }
     std.enc.hex_32(std.crypto.sha256(text))
 }
 
-priv fn login_record(s: RealSignIn, kept: str) -> bool needs { std.sys.Fs } {
+priv fn login_record(s: RealSignIn, kept: str) -> bool needs { Local, std.sys.Fs } {
     let row = std.json.object()
     row.push("runtime", .Str(s.runtime.clone()))
     row.push("home", .Str(s.home.clone()))
@@ -642,7 +655,7 @@ priv fn login_forget(kept: str) needs { std.sys.Fs } {
 
 // Finish what a stopped runner left of a switch. The new account was never
 // known to work, so the old one goes back.
-priv fn logins_recover(shelf: str) needs { std.sys.Fs } {
+priv fn logins_recover(shelf: str) needs { Local, std.sys.Fs } {
     let entries = std.sys.Fs.list(shelf) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if !plan_name(entry.name) { continue }
@@ -662,40 +675,50 @@ priv fn logins_recover(shelf: str) needs { std.sys.Fs } {
 
 priv fn kept_name(file: str) -> str { file.replace("/", "-") }
 
-priv fn login_keep(home: str, kept: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn login_keep(home: str, kept: str, files: Vec<str>) -> bool needs { Local, std.sys.Fs } {
     if !skill_dir("login-kept") || !skill_dir(kept) { return false }
     for file in files {
         let path = "$home/$file"
         if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
             // A link would be replaced by a file, and its target left behind.
             if !(stat.kind is .File) { return false }
-            let old = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
-            if !plan_file(kept, kept_name(file), old) { return false }
+            let was = login_act(home)
+            let old = bot_text(path)
+            Local.act_back(was)
+            let .Some(text) = old else { return false }
+            if !plan_file(kept, kept_name(file), text) { return false }
         }
     }
     true
 }
 
-priv fn login_place(side: str, home: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn login_place(side: str, home: str, files: Vec<str>) -> bool needs { Local, std.sys.Fs } {
     for file in files {
         if !((try std.sys.Fs.lstat("$side/$file")) is .Ok(_)) { continue }
         let fresh = std.sys.Fs.read_text("$side/$file") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
         let parent = std.path.parent("$home/$file") ?? home
-        if !skill_dir(parent) || !plan_file(home, file, fresh) { return false }
+        let was = login_act(home)
+        let placed = skill_dir(parent) && plan_file(home, file, fresh)
+        Local.act_back(was)
+        if !placed { return false }
     }
     true
 }
 
 // A file with no copy did not exist before the switch.
-priv fn login_restore(home: str, kept: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn login_restore(home: str, kept: str, files: Vec<str>) -> bool needs { Local, std.sys.Fs } {
     let whole = true
     for file in files {
         let copy = "$kept/${kept_name(file)}"
         if (try std.sys.Fs.lstat(copy)) is .Ok(_) {
             let old = std.sys.Fs.read_text(copy) catch { std.sys.IoError { .. } | std.Malformed { .. } => { whole = false; continue } }
+            let was = login_act(home)
             if !plan_file(home, file, old) { whole = false }
+            Local.act_back(was)
         } else if (try std.sys.Fs.lstat("$home/$file")) is .Ok(_) {
+            let was = login_act(home)
             if !((try std.sys.Fs.remove("$home/$file")) is .Ok(_)) { whole = false }
+            Local.act_back(was)
         }
     }
     whole
@@ -916,7 +939,7 @@ test "only a clear answer says whether a command is signed in" {
 }
 
 test "a switch puts the old login back whole" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let home = "${dir.path()}/home"
@@ -939,7 +962,7 @@ test "a switch puts the old login back whole" {
 }
 
 test "a switch cut short is undone, and a login somebody made since stays" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = "${dir.path()}"

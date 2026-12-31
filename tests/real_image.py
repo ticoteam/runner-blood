@@ -15,10 +15,10 @@ import sys
 import tempfile
 import time
 
-from real_os import HERE, MODEL_KEY, RUNNER_TOKEN, Suite, call, eventually, hosted, root_call
-from real_os_attacks import CROWD, expect_reached, holds
+from real_os import MODEL_KEY, RUNNER_TOKEN, Suite, call, eventually, hosted, root_call
+from real_os_attacks import CLOSED, CROWD, KEY, KEY_FILES, REACH_KEYS, expect_reached, holds, keyed
 from repositories import LENT, World
-from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned
+from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned, stand_in
 
 NAME, HOME = "tico-real-image", "/home/runner"
 RUNNER, SHARED, GROUP = 10002, 10003, 10002
@@ -43,36 +43,6 @@ git add -A; git commit --quiet -m WORD; echo "commit=$?"
 """
 
 
-# The end of tests/real_os_pi.py for `claude`, whose turns run as the bots' shared user.
-CLAUDE = """
-def flag(name):
-    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else ""
-
-
-if "--version" in sys.argv:
-    print("99.0.0 (Claude Code)")
-    raise SystemExit
-if sys.argv[1:3] == ["auth", "status"]:
-    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty")
-    raise SystemExit
-os.umask(0o022)
-session = flag("--session-id") or flag("--resume")
-for line in sys.stdin:
-    frame = json.loads(line)
-    if frame["type"] == "control_request":
-        send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
-    if frame["type"] != "user":
-        continue
-    send(type="system", subtype="init", session_id=session)
-    send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
-    text, leave = work(json.dumps(frame["message"]))
-    said = dict(type="text", text=text)
-    send(type="assistant", session_id=session, message=dict(id="m1", model="claude-opus-5-6", content=[said]))
-    send(type="result", subtype="success", stop_reason="end_turn", result=text, session_id=session,
-         usage=dict(input_tokens=2, output_tokens=1))
-    if leave:
-        break
-"""
 # What a turn reaches of the checkouts it is given.
 REACH = """cd /
 for tree in $*; do
@@ -115,9 +85,7 @@ class Image(Bots):
         self.image = sys.argv[2]
         pi = (root / "bin/pi").read_text().split("\n", 1)[1]
         (root / "bin/pi").write_text("#!/usr/bin/env -S python3 -I\n" + pi)
-        shared = (HERE / "real_os_pi.py").read_text().split('\nif sys.argv[1:] == ["--version"]')[0]
-        (root / "bin/claude").write_text("#!/usr/bin/env -S python3 -I\n" + shared + CLAUDE)
-        (root / "bin/claude").chmod(0o755)
+        stand_in(root)
         self.volume, self.extra, self.reports, self.more = root / "home", [], [], {}
         (self.volume / "workspace").mkdir(parents=True)
         (self.volume / "runner.json").write_text(json.dumps(dict(
@@ -194,6 +162,50 @@ class Image(Bots):
         finally:
             for pid in find():
                 root_call("kill", "-9", pid, check=False)
+
+
+# A `codex` that notes whose it is each time, and keeps its login as the real one does.
+CODEX = r"""#!/usr/bin/env -S python3 -I
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+kept, words = home / "auth.json", sys.argv[1:]
+def note(what):
+    out = os.open("NOTES", os.O_WRONLY | os.O_APPEND)
+    os.write(out, f"{os.getuid()} {what}\n".encode())
+    os.close(out)
+def keep(word):
+    out = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(out, json.dumps(dict(tokens=dict(refresh_token=word))).encode())
+    os.close(out)
+if words == ["--version"]:
+    print("codex-cli 99.0.0")
+elif words == ["login", "status"]:
+    note("status")
+    there = kept.exists() and json.loads(kept.read_text())
+    print("Logged in using ChatGPT" if there else "Not logged in", file=sys.stderr)
+    raise SystemExit(0 if there else 1)
+elif words == ["login", "--device-auth"]:
+    note("login")
+    keep("synthetic-first")
+elif "app-server" in words and "--out" not in words:
+    for line in sys.stdin:
+        ask = json.loads(line)
+        if "id" not in ask:
+            continue
+        said = {}
+        if ask["method"].startswith("account/"):
+            note(ask["method"])
+            json.loads(kept.read_text())
+        if ask["method"] == "account/read":
+            said = dict(account=dict(type="chatgpt", email="codex@acme.example", planType="pro"), requiresOpenaiAuth=True)
+        if ask["method"] == "account/rateLimits/read":
+            keep("synthetic-renewed")
+            said = dict(rateLimits=dict(limitId="codex", planType="pro", primary=dict(usedPercent=12, windowDurationMins=300)))
+        print(json.dumps(dict(id=ask["id"], result=said)), flush=True)
+else:
+    raise SystemExit(2)
+"""
 
 
 @contextmanager
@@ -385,6 +397,73 @@ def desk_questions(suite):
         bench.answer = slow
         (bench.root / "bin/questions").write_text(QUESTIONS)
         return desk_room(bench, "python3 @/bin/questions @/notes/release\n")
+
+
+def model_keys(suite):
+    """The keys of the computer and of the company are closed to every agent, and a turn on Claude still has its own."""
+    with image(suite) as bench:
+        secrets = f"{HOME}/workspace/secrets"
+        keyed(bench, bench.volume / "workspace/secrets")
+        for name in ("claude", "pi", "tico"):
+            bench.script(name, REACH_KEYS.replace("SECRETS", secrets))
+        bench.start()
+        bench.wait(lambda: all(bench.there(f"workspace/secrets/{name}") for name in KEY_FILES), 60, "the keys")
+        for name, config in (("claude", {}), ("pi", PI), ("tico", TICO)):
+            assert bench.ended(bench.send(name, bot="other", **config))["outcome"] == "completed"
+            row = journal(bench, name)
+            assert row["code"] == 0, row
+            *reached, key = row["out"].splitlines()
+            holds(not reached, f"a turn on {name} {reached}")
+            assert key == (f"key={KEY}" if name == "claude" else "key=none"), f"{name} has the wrong key"
+        assert KEY not in bench.said()
+        root_call(*CLOSED, bench.volume / "workspace/secrets")
+        bench.halt()
+
+
+def sign_in(suite):
+    """A login that a person starts in Tico, and its renewal, stay the agents' to use."""
+    with image(suite) as bench:
+        notes = bench.root / "notes/codex"
+        notes.touch()
+        notes.chmod(0o666)
+        (bench.root / "bin/codex").write_text(CODEX.replace("NOTES", str(notes)))
+        (bench.root / "bin/codex").chmod(0o755)
+        path = bench.volume / "runner.json"
+        config = json.loads(root_call("cat", path).stdout)
+        config.update(default_profile="own", profiles=dict(own=dict(dir="", share_operator=True)))
+        root_call("tee", path, input=json.dumps(config))
+        answer, states, ended, read = bench.answer, [], [], []
+
+        def asked(path, body, token):
+            if path == "runner-logins":
+                over = states and states[-1] in ("signed_in", "failed")
+                return 200, dict(logins=[] if over else [dict(id="l1", kind="sign_in", runtime="codex")])
+            if path == "runner-logins/l1/report":
+                states.append(body["state"])
+                ended.append(time.monotonic())
+                return 200, dict(state=body["state"])
+            if path == "runner-subscription-refreshes":
+                # A reading is refused while the sign-in is still being put away.
+                wanted = states and states[-1] == "signed_in" and time.monotonic() > ended[-1] + 3 and not read
+                return 200, dict(refreshes=[dict(id="r1", profile="own", runtime="codex")] if wanted else [])
+            if path == "runner-subscription-refreshes/r1/report":
+                read.append(body)
+                return 200, {}
+            return answer(path, body, token)
+
+        bench.answer = asked
+        bench.script("look", "cat ~/.codex/auth.json\ntrue\n")
+        bench.start()
+        bench.wait(lambda: read, 120, "the sign-in and the reading of its limits")
+        assert states[-1] == "signed_in", states
+        assert bench.ended(bench.send("look"))["outcome"] == "completed"
+        holds("synthetic-renewed" in journal(bench, "look")["out"], "the agents cannot read the login that was made for them")
+        assert read[0]["state"] == "succeeded", read
+        # The check after it asks for the account and its limits.
+        bench.wait(lambda: notes.read_text().count("account/rateLimits/read") > 1, 60, "the check of the login")
+        users = {line.split()[0] for line in notes.read_text().splitlines()}
+        assert users == {str(SHARED)}, notes.read_text()
+        bench.halt()
 
 
 def fallback(suite):
@@ -616,7 +695,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions]
+    attacks = [pi_key, model_keys, sign_in, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:

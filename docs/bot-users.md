@@ -59,6 +59,7 @@ The image starts its runner as `ticorun` and names the one user of all bots in `
 * The runner cannot see where a program of another user works. While one of a turn with a user of its own runs, no idle worktree and no unused clone that it might be in is removed.
 * Before such a turn and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed.
 * A person's own chat gets a copy of the bot's folder. On Pi, or where it can fall back to Pi, it has a user of its own from the start and then does not use the computer's own sign-in.
+* A sign-in started in Tico, a check of a login and its renewal run as the bots' shared user, so its files stay the bots' to read. `PROJECTS/secrets` is the runner's alone. It makes that folder at its start, and does not start when the folder is somebody else's.
 * At the Git desk one bot holds at most 16 questions at a time, and connections that ask nothing give way. So no bot keeps the others from their tokens.
 
 A runner that is root may set `TICO_RUNNER_BOT_UID` and `TICO_RUNNER_BOT_GID` as well, on Linux and with a user from 1000 on. It then does the same outside the image.
@@ -68,7 +69,7 @@ Docker is not offered in the image. `tests/real_image.py` checks all this in the
 ## What is different with it
 
 * A turn on Tico's own models works on any such computer. The company's key stays with the relay, and the relay's address answers only the bot it was opened for. The computer reports `isolated`.
-* The computer's own sign-in to Claude, Codex or Antigravity belongs to a person, so bots do not get it. They need a plan or a key from the hub.
+* The computer's own sign-in to Claude, Codex or Antigravity belongs to a person, so bots do not get it. They need a plan or a key from the hub. A key for Claude that Tico keeps for the computer or the company counts too. The runner alone can open `PROJECTS/secrets`, where these keys lie, and puts one only into a turn on Claude.
 * A projects folder that already has bots' checkouts, or that others may write in, is refused. Start with an empty one.
 * Inbox rewrites are not offered, because they would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
 * No repository is cloned ahead of time, because each bot has clones of its own. The first task in one waits for its clone. In the image they are cloned ahead, by the bots' shared user.

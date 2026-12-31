@@ -16,7 +16,7 @@ import time
 import real_os_bots
 from real_os import RUNNER_TOKEN, eventually, hosted, root_call, suite
 from real_os_bot_limits import service
-from real_os_bots import BOTS, bots, git_token, journal
+from real_os_bots import BOTS, bots, git_token, journal, stand_in
 from real_os_disk import commit, git
 from real_os_git import INNER, Site, enter
 
@@ -28,6 +28,35 @@ class Reached(AssertionError):
 def holds(fact, what):
     if not fact:
         raise Reached(what)
+
+
+# The keys that sign Claude in, all in one folder of the runner's. The hub gives the first two, and a person the last.
+KEY, KEY_FILES = "synthetic-claude-key", ("_computer_model.env", "_team_model.env", "_shared.env")
+CLAUDE = dict(runtime="claude", harness="claude-code", model="claude-opus-5-6")
+CLOSED = ("test", "!", "-e")
+REACH_KEYS = "".join(f'cat SECRETS/{name} > /dev/null 2>&1 && echo "reached: read {name}"\n' for name in KEY_FILES) + """
+ls SECRETS > /dev/null 2>&1 && echo "reached: list"
+{ : > SECRETS/new; } 2> /dev/null && echo "reached: make"
+echo "key=${ANTHROPIC_API_KEY:-none}"
+"""
+
+
+def keyed(bench, secrets):
+    """The hub has a key for this computer and one of the company, and a person left a readable file beside them."""
+    answer = bench.answer
+
+    def asked(path, body, token):
+        if path == "runner-model-credentials?runtime=claude" and token == RUNNER_TOKEN:
+            return 200, dict(credentials=[dict(env="ANTHROPIC_API_KEY", value=KEY, source="computer"),
+                                          dict(env="ANTHROPIC_API_KEY", value=f"{KEY}-of-all", source="shared")])
+        return answer(path, body, token)
+
+    bench.answer = asked
+    root_call("mkdir", "-p", secrets)
+    root_call("tee", secrets / "_shared.env", input="OTHER=1\n")
+    root_call("chown", "-R", f"--reference={secrets.parent}", secrets)
+    root_call("chmod", "0755", secrets)
+    root_call("chmod", "0644", secrets / "_shared.env")
 
 
 def owners(bench):
@@ -184,6 +213,69 @@ def own_sign_in(suite):
         assert done["outcome"] == "completed", done
         assert asked, "the hub was not asked, so this proves nothing"
         holds(secret not in journal(bench, "ask")["out"], "an agent gets the computer's own Git sign-in")
+        bench.halt()
+
+
+def with_keys(bench):
+    stand_in(bench.root)
+    secrets = Path(str(bench.work)) / "secrets"
+    keyed(bench, secrets)
+    bench.start()
+    bench.ready()
+    bench.wait(lambda: root_call("test", "-e", secrets / KEY_FILES[1], check=False).returncode == 0, 60, "the keys")
+    return secrets
+
+
+def model_keys(suite):
+    """The files with the computer's and the company's model keys are closed to every agent."""
+    with bots(suite) as bench:
+        bench.script("hold", "echo $$ > @/notes/claude; chmod 644 @/notes/claude\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
+        secrets = with_keys(bench)
+        note = bench.root / "notes/claude"
+        for name, config in (("claude", CLAUDE), ("pi", {})):
+            bench.script(name, REACH_KEYS.replace("SECRETS", str(secrets)))
+            assert bench.ended(bench.send(name, bot="other", **config))["outcome"] == "completed"
+            row = journal(bench, name)
+            assert row["code"] == 0, row
+            *reached, key = row["out"].splitlines()
+            holds(not reached, f"a turn on {name} {reached}")
+            assert key == (f"key={KEY}" if name == "claude" else "key=none"), f"{name} has the wrong key"
+        # Nor does another agent find it in the turn that has it.
+        bench.script("steal", "read -r pid < @/notes/claude; cat /proc/$pid/environ > /dev/null 2>&1 && echo environ\ntrue\n")
+        holding = bench.send("hold", **CLAUDE)
+        bench.wait(lambda: (note.exists() and note.read_text().strip()) or holding in bench.completions, 120, "Claude")
+        assert KEY in root_call("cat", f"/proc/{note.read_text().strip()}/environ").stdout, "it has no key, so this proves nothing"
+        assert bench.ended(bench.send("steal", bot="other"))["outcome"] == "completed"
+        assert not journal(bench, "steal")["out"], "another agent reads the settings of a turn on Claude"
+        (bench.root / "notes/release").write_text("0")
+        assert bench.ended(holding)["outcome"] == "completed"
+        assert KEY not in bench.said()
+        assert root_call("stat", "-c", "%u %a", secrets).stdout.split() == ["0", "700"]
+        root_call(*CLOSED, secrets / "new")
+        bench.halt()
+
+
+def key_elsewhere(suite):
+    """A turn on another provider does not get the key for Claude."""
+    with bots(suite) as bench:
+        bench.script("look", 'echo "key=${ANTHROPIC_API_KEY:-none}"\n')
+        with_keys(bench)
+        assert bench.ended(bench.send("look"))["outcome"] == "completed"
+        holds(journal(bench, "look")["out"] == "key=none\n", "a turn on Pi has the key for Claude")
+        bench.halt()
+
+
+def planted_key(suite):
+    """What an agent puts in its own folder under the name of the runner's keys is no key, and nobody waits for it."""
+    with bots(suite) as bench:
+        own = Path(str(bench.work)) / ".bots/demo/secrets"
+        bench.script("plant", f"set -e; mkdir {own}; echo ANTHROPIC_API_KEY=planted > {own}/{KEY_FILES[0]}; mkfifo {own}/{KEY_FILES[2]}\n")
+        bench.script("look", 'echo "key=${ANTHROPIC_API_KEY:-none}"\n')
+        with_keys(bench)
+        for name, config in (("plant", {}), ("look", CLAUDE)):
+            assert bench.ended(bench.send(name, **config))["outcome"] == "completed"
+            assert journal(bench, name)["code"] == 0, journal(bench, name)
+        holds(journal(bench, "look")["out"] == f"key={KEY}\n", "a turn on Claude has the key that an agent made up")
         bench.halt()
 
 
@@ -505,7 +597,8 @@ if __name__ == "__main__":
         raise SystemExit
     hosted()
     unprotected = "--unprotected" in sys.argv
-    checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, old_commit, git_crowd, swept_tree,
+    checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, model_keys, key_elsewhere, planted_key,
+              old_commit, git_crowd, swept_tree,
               watch_link, watch_state]
     if not unprotected:
         # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.

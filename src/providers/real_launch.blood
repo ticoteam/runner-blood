@@ -272,6 +272,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "compose" {
+        if claude_key_waits(pool.claude_login, t.real) { return false }
         t.real.stage = "ready"
         real_compose(mut pool, mut t)
         return true
@@ -486,7 +487,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
             real_fail(mut t.real, why, false)
             return
         }
-    }
+    } else { claude_turn_key(mut t, mut vars, pool.claude_login) }
     // A Codex plan for the shell beside another provider signs in commands
     // the turn runs. It is checked against the claim like the payer is.
     let shell = field(t.real.credential, "shell")
