@@ -28,6 +28,8 @@ priv struct RelayDesk {
     seats: Vec<BridgeSeat> = []
     // Attempts whose lease may still be open.
     holders: Vec<RelayHolder> = []
+    // Reusable loopback addresses, never upstream grants.
+    saved: Vec<ToolSeat> = []
     // The address each new lease was given, or nothing for a refusal.
     answers: Map<str, str> = []
     // A program that keeps stopping is started again more and more slowly.
@@ -41,6 +43,9 @@ priv struct RelayHolder {
     id: str
     ask: std.json.Value
     port: u64 = 0
+    owner: str = ""
+    scope: str = ""
+    until: u64 = 0
 }
 
 priv const RELAY_SLOWEST: u64 = 10000
@@ -107,15 +112,19 @@ priv fn relay_request(t: Turn, key: str, user: u64) -> str {
 
 priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool needs { Local } {
     let ask = json(relay_request(t, key, if Local.users_on() == 0 { 0 } else { Local.users_number(turn_user(t)).to_u64() }))
-    let text = ask.encode()
+    relay_send(mut desk, RelayHolder { id: t.id.clone(), owner: t.id.clone(), ask }, now)
+}
+
+priv fn relay_send(mut desk: RelayDesk, holder: RelayHolder, now: u64) -> bool needs { Local } {
+    let text = holder.ask.encode()
     if desk.seats.is_empty() {
         // One that has just stopped is started by the tick, with every lease.
-        if now < desk.again { desk.holders.push(RelayHolder { id: t.id.clone(), ask }); return true }
+        if now < desk.again { desk.holders.push(holder); return true }
         if !relay_start(mut desk, now) { relay_lost(mut desk, now); return false }
     }
     desk.seats[0].used = now
     if Local.frame(desk.seats[0].child, text) < 0 { relay_lost(mut desk, now) }
-    desk.holders.push(RelayHolder { id: t.id.clone(), ask })
+    desk.holders.push(holder)
     true
 }
 
@@ -153,6 +162,10 @@ priv fn relay_apply(mut t: Turn) {
     t.real.vars.insert(GATEWAY_KEY.clone(), t.loan.token.clone())
     t.real.vars.insert(GATEWAY_URL.clone(), t.loan.base.clone())
     if !t.real.masks.contains(t.loan.token) { t.real.masks.push(t.loan.token.clone()) }
+    direct_relay(mut t)
+}
+
+priv fn direct_relay(mut t: Turn) {
     for name in ["NO_PROXY", "no_proxy"] {
         let direct = t.real.vars.lookup(name) ?? ""
         if direct == "*" || direct.contains("127.0.0.1") { continue }
@@ -173,17 +186,26 @@ priv fn relay_tick(mut desk: RelayDesk, active: Vec<Turn>, now: u64, mut scratch
         for i in 0..desk.holders.len() {
             if desk.holders[i].id != id { continue }
             known = true
-            if flag(reply, "ok") { desk.holders[i].port = number(reply, "port", 0) }
+            if flag(reply, "ok") {
+                desk.holders[i].port = number(reply, "port", 0)
+                if !desk.holders[i].scope.is_empty() {
+                    let ask = command_row(desk.holders[i].ask, "stand_in", .Str(string(reply, "token")))
+                    desk.holders[i].ask = move ask
+                }
+            }
         }
         if known { desk.answers.insert(id, if flag(reply, "ok") { string(reply, "base") } else { "" }) }
     }
     let i: u64 = 0
     while i < desk.holders.len() {
         let held = false
-        for t in active { if t.id == desk.holders[i].id && !t.lease.lost && !t.done { held = true } }
+        for t in active {
+            if t.id == desk.holders[i].owner && !t.lease.lost && !t.done && t.completion.is_empty() { held = true }
+        }
         if held { i += 1; continue }
         let ended = desk.holders[i].id.clone()
-        let _ = desk.holders.try_remove(i)
+        let .Some(holder) = desk.holders.try_remove(i) else { break }
+        remember_tool(mut desk, holder)
         let _ = desk.answers.remove(ended)
         if desk.seats.is_empty() { continue }
         let ask = std.json.object()

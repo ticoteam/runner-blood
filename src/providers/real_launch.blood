@@ -30,6 +30,8 @@ priv struct RealTurn {
     // The hub could not be read. Another try can still succeed.
     unread: bool = false
     granted: std.json.Value = .Null
+    // Only the runner knows the upstream address for a relayed grant.
+    tool_roots: Map<str, str> = []
     // The tools in the bot.yaml of the turn's folder. See declared_servers.
     declared: std.json.Value = .Null
     declared_by: u64 = 0
@@ -290,7 +292,14 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if claude_key_waits(pool.claude_login, t.real) { return false }
         if !screen_prepare(mut pool.desktop, mut t, now) { return false }
         t.real.stage = "ready"
+        t.real.tool_roots = []
         real_compose(mut pool, mut t)
+        if t.real.problem.is_empty() && !page_request(t.attempt) { t.real.stage = "tools" }
+        return true
+    }
+    if t.real.stage == "tools" {
+        if !tools_lent(mut pool.relay, mut t, now) { return false }
+        t.real.stage = "ready"
         return true
     }
     real_fail(mut t.real, "The provider could not be prepared", false)

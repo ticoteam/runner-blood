@@ -4,12 +4,15 @@
 The hub speaks TLS under a private authority on loopback. The provider and gh are
 copies of this file on a private PATH and the browser is the synthetic DevTools
 peer. Every home, token and page is made up, and nothing leaves this computer."""
+import base64
+import http.client
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 NAME = Path(sys.argv[0]).name
@@ -17,6 +20,42 @@ ATTEMPT, MODEL_KEY = "t1-attempt-token", "fixture-real-model-key"
 GIT_TOKEN, GH_TOKEN = "fixture-git-token-one", "fixture-git-token-two"
 COPIED = "fixture-copied-login"
 ASKS = 6
+MAPS_PATH = "/api/v2/tool-proxy/maps"
+
+
+def maps_grant(attempt):
+    """The hub's attempt-bound proxy credential, with a synthetic signature."""
+    claims = json.dumps(dict(a=attempt, s="bot:demo", t="maps"), separators=(",", ":")).encode()
+    token = "tpx1." + base64.urlsafe_b64encode(claims).rstrip(b"=").decode() + ".fixture-" + attempt
+    return dict(id=3, name="Maps key", tool="Maps", kind="env", env="MAPS_KEY", value=token,
+                url_env="TICO_TOOL_MAPS_URL", proxy_url="https://public.test" + MAPS_PATH)
+
+
+def maps_call(url, key, label):
+    """Use only the loopback address supplied to Pi. Never follow redirects."""
+    target = urlsplit(url)
+    assert target.scheme == "http" and target.hostname == "127.0.0.1" and target.port
+    assert target.path == MAPS_PATH
+    link = http.client.HTTPConnection("127.0.0.1", target.port, timeout=10)
+    try:
+        link.request("POST", MAPS_PATH + "/lookup", json.dumps(dict(label=label)),
+                     {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        reply = link.getresponse()
+        data = reply.read()
+        return reply.status, json.loads(data) if reply.status == 200 else None
+    finally:
+        link.close()
+
+
+def maps_work(label):
+    url, key = os.environ["TICO_TOOL_MAPS_URL"], os.environ["MAPS_KEY"]
+    assert key.startswith("tpx1.")
+    for attempt in ("t1", "t2", "t3"):
+        assert maps_grant(attempt)["value"] not in json.dumps(dict(os.environ)), "hub grant reached Pi"
+    status, body = maps_call(url, key, label)
+    assert status == 200 and body == dict(found=label), (status, body)
+    journal("maps", pid=os.getpid(), url=url, key=key, label=label)
+    return "found " + label
 
 
 def place():
@@ -125,7 +164,8 @@ def pi():
         if action != "prompt":
             continue
         try:
-            text = turn_work()
+            label = next((a for a in ("t3", "t2") if "lookup-" + a in frame["message"]), None)
+            text = maps_work(label) if label else turn_work()
         except BaseException as error:
             journal("broken", error=repr(error))
             raise
@@ -164,11 +204,9 @@ if NAME in ("pi", "gh"):
 
 from collections import defaultdict  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
-import base64  # noqa: E402
 import gzip  # noqa: E402
 import hashlib  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
-import http.client  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
 import resource  # noqa: E402
@@ -256,6 +294,7 @@ class Hub(Quiet):
         self.commands, self.pages = [], {}
         self.files, self.sent, self.refusals = {}, [], {}  # downloads, every try at one, and what a try is answered
         self.beats, self.git_asks, self.tool_calls = [], [], []
+        self.maps_calls = []
         self.events, self.completions = defaultdict(list), {}
         self.offered = None  # the capabilities of the last heartbeat
         self.strange = set()  # routes this hub does not know
@@ -280,6 +319,16 @@ class Hub(Quiet):
             assert token == RUNNER_TOKEN
             return 200, dict(commands=self.next_commands())
         with self.guard:
+            if path == "tool-proxy/maps/lookup":
+                label = body["label"]
+                self.maps_calls.append((label, token))
+                if label not in ("t2", "t3") or token != maps_grant(label)["value"]:
+                    return 401, {}
+                return 200, dict(found=label)
+            if token in ("t2-attempt-token", "t3-attempt-token") and path.startswith("credential-runtime"):
+                return 200, dict(credentials=[
+                    dict(id=4, name="Router", env="OPENROUTER_API_KEY", value="fixture-pi-model"),
+                    maps_grant(token.split("-")[0])])
             if token == ATTEMPT:
                 return self.turn_answer(path)
             assert token == RUNNER_TOKEN, path
@@ -689,6 +738,37 @@ def check_turn(root, hub, models, state, wait):
     return lent
 
 
+def check_maps(root, hub, wait):
+    """Two ordinary turns share a warm process. Only the hub grant changes."""
+    for attempt in ("t2", "t3"):
+        with hub.guard:
+            hub.turns.append(dict(id=attempt, bot="demo", token=attempt + "-attempt-token",
+                                  lease_seconds=120, credential_vault=True,
+                                  config=dict(runtime="pi", harness="pi"),
+                                  conversation=dict(id="maps-room", root_id="maps-room", kind="chat"),
+                                  message=dict(id="m-" + attempt, conversation_id="maps-room",
+                                               from_actor="human:fixture", body="lookup-" + attempt)))
+        wait(lambda: attempt in hub.completions or rows(root, "broken"), 60, "maps " + attempt)
+        assert not rows(root, "broken"), rows(root, "broken")
+        result = hub.completions[attempt]
+        assert result["outcome"] == "completed" and result["text"] == "found " + attempt, result
+        if attempt == "t2":
+            first = one(root, "maps")
+            # Revoking a per-tool lease closes its listener entirely.
+            try:
+                status, _ = maps_call(first["url"], first["key"], "between")
+            except ConnectionRefusedError:
+                pass
+            else:
+                assert status in (401, 503), status
+            assert hub.maps_calls == [("t2", maps_grant("t2")["value"])], "idle request reached the hub"
+    first, second = rows(root, "maps")
+    assert [first["label"], second["label"]] == ["t2", "t3"]
+    for field in ("pid", "url", "key"):
+        assert first[field] == second[field], "warm tool changed " + field
+    assert hub.maps_calls == [(a, maps_grant(a)["value"]) for a in ("t2", "t3")], "wrong grant or duplicate call"
+
+
 class Release(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -765,8 +845,7 @@ def check_run(root, hub, models, config, trusted):
             dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value=MODEL_KEY),
             dict(id=2, name="Models address", env="TICOAI_GATEWAY_URL",
                  value=f"http://127.0.0.1:{models.server_port}/v1"),
-            dict(id=3, name="Maps", env="MAPS_KEY", value="stand-in-for-maps", url_env="TICO_TOOL_MAPS_URL",
-                 proxy_url="https://public.test/api/v2/tool-proxy/3")])
+            maps_grant("t1")])
         with hub.guard:
             hub.turns.append(dict(id="t1", bot="demo", token=ATTEMPT, lease_seconds=120, credential_vault=True,
                                   config=dict(runtime="pi", harness="pi"),
@@ -781,6 +860,7 @@ def check_run(root, hub, models, config, trusted):
         else:
             print("NOT CHECKED here: the sweep of a program a turn left behind", flush=True)
 
+        check_maps(root, hub, wait)
         wait(lambda: any(row["reads"] for row in rows(root, "clipboard")), 60, "a look at the clipboard after thirty seconds")
         assert (root / "clipboard").read_text() == "a person's own"
         hub.browse("copy-again", "copy", args=dict(field="password"), value=COPIED)
@@ -810,11 +890,14 @@ def check_run(root, hub, models, config, trusted):
     assert {name: row["installed"] for name, row in ready["runtimes"].items() if row["installed"]} == {"pi": True}, ready
     told = [json.loads(beat).get("agent_instructions", {}).get("demo") for beat in hub.beats]
     assert (root / "work/bot-demo/AGENTS.md").read_text() in told and "" not in told, told
-    assert one(root, "start")["env"]["TICO_TOOL_MAPS_URL"] == hub.url + "/api/v2/tool-proxy/3"
+    initial = one(root, "start")["env"]
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+" + MAPS_PATH, initial["TICO_TOOL_MAPS_URL"])
+    assert maps_grant("t1")["value"] not in json.dumps(initial)
     assert ready["bots"]["demo"]["ready"] and ready["bots"]["demo"]["repository_present"], ready
     assert not hub.strange, sorted(hub.strange)
     kept = said.encode() + b"\n".join(path.read_bytes() for path in state.rglob("*") if path.is_file())
-    for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, lent):
+    for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, lent,
+                   *(maps_grant(a)["value"] for a in ("t1", "t2", "t3"))):
         assert secret.encode() not in kept, secret
     assert PASSWORD not in said
     assert not Path(one(root, "start")["env"]["TICO_CRED_SOCKET"]).exists(), "the credential socket was left behind"
@@ -842,7 +925,7 @@ def main():
             check_live_commands(root, models)
             print("PASS live browser and live relay from the runner binary", flush=True)
             check_run(root, hub, models, config, trusted)
-            print("PASS one real turn after an update with Git, gh, model, tools, browser, disk and shutdown", flush=True)
+            print("PASS real turns after an update with Git, gh, model, warm tool relay, browser, disk and shutdown", flush=True)
 
 
 main()

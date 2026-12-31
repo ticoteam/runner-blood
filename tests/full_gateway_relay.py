@@ -19,6 +19,7 @@ from live_program import Live, eventually
 
 TURN, OTHER = "fixture-turn-token-aaaa", "fixture-turn-token-bbbb"
 KEY, NEXT_KEY, REAL = "fixture-upstream-key", "fixture-rotated-key", "fixture-real-tool-token"
+NEXT_REAL = "fixture-next-tool-token"
 BODY = json.dumps({"model": "synthetic", "messages": ["x" * 3000]}).encode()
 
 
@@ -444,6 +445,34 @@ def check_tools(live, up):
     return fake
 
 
+def check_tool_rotation(live, up):
+    """A kept client repeats its original request across two separate grants."""
+    base = dict(tool="mail", upstream="http://127.0.0.1:%d" % up.port, local=True, ttl_ms=60000)
+    first = live.good("tool", attempt="first", token=REAL, **base)
+    port, fake = first["port"], first["token"]
+    raw = request("/api/v2/tool-proxy/mail/send", token=fake)
+    assert status(exchange(port, raw)[0]) == 200
+    assert up.seen[-1]["named"]["authorization"] == "Bearer " + REAL
+
+    reopen = dict(base, attempt="second", token=NEXT_REAL, stand_in=fake, port=port)
+    live.bad("in_use", "tool", **reopen)
+    assert live.good("revoke", attempt="first")["ended"] == 1
+    assert shut(port), "the first grant still answers between turns"
+    before = up.accepted
+    for change in (dict(tool="files"), dict(port=0), dict(stand_in=None), dict(stand_in=fake[:-1] + "!")):
+        live.bad("bad_request", "tool", **(reopen | change))
+    assert shut(port) and up.accepted == before
+
+    second = live.good("tool", **reopen)
+    assert (second["base"], second["port"], second["token"]) == (first["base"], port, fake)
+    assert status(exchange(port, raw)[0]) == 200
+    assert up.seen[-1]["named"]["authorization"] == "Bearer " + NEXT_REAL
+    assert up.accepted == before + 1
+    assert live.good("revoke", attempt="second")["ended"] == 1
+    assert shut(port)
+    return fake
+
+
 def check_tls(live, home):
     cert, key = home / "ca.pem", home / "ca.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -476,14 +505,16 @@ def main():
             check_leases(live, up)
             check_addresses(live, up)
             fake = check_tools(live, up)
+            reused = check_tool_rotation(live, up)
             check_tls(live, home)
             last = held(gateway(live, up, "last"), up)
             output = live.finish()
         finally:
             live.kill()
         assert not rest(last)[1] and up.cut.wait(10), "a call outlived the program"
-        for secret in (TURN, OTHER, KEY, NEXT_KEY, REAL):
+        for secret in (TURN, OTHER, KEY, NEXT_KEY, REAL, NEXT_REAL):
             assert secret.encode() not in output, "a credential was repeated"
+        assert output.count(reused.encode()) == 2, "only the two successful opens return the saved stand-in"
         assert output.count(fake.encode()) == 1, "a stand-in is told once, to whoever asked for it"
     print("full gateway relay: scrubbing, limits, leases, addresses, tools, sockets and TLS hold")
 

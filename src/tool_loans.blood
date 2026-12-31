@@ -1,0 +1,120 @@
+// The hub grants a tool for one attempt. A kept provider sees a stable
+// loopback address and stand-in. Each attempt opens a new lease, even when
+// the address is reused. Nothing in this cache can make an upstream call.
+namespace runner
+
+priv struct ToolSeat {
+    scope: str
+    port: u64
+    token: str
+}
+
+priv fn remember_tool(mut desk: RelayDesk, holder: RelayHolder) {
+    if holder.scope.is_empty() || holder.port == 0 { return }
+    let token = string(holder.ask, "stand_in")
+    if token.is_empty() { return }
+    if desk.saved.len() >= 256 { let _ = desk.saved.try_remove(0) }
+    desk.saved.push(ToolSeat { scope: holder.scope.clone(), port: holder.port, token })
+}
+
+priv fn tool_scope(t: Turn, key: str, tool: str, uid: u64) -> str {
+    let conversation = if t.conversation.is_empty() || ephemeral(t.attempt) { t.id.clone() } else { t.conversation.clone() }
+    let parts = [t.real.url.clone(), t.bot.clone(), conversation, key.clone(), tool.clone(), "$uid"]
+    digest_bytes(std.json.encode(parts))
+}
+
+// Each tool has its own lease id. Revoking one must not close another
+// tool of this attempt, or the model gateway that uses the attempt id.
+priv fn open_tool(mut desk: RelayDesk, t: Turn, scope: str, tool: str, token: str, uid: u64, now: u64, reuse: bool) -> bool needs { Local } {
+    let id = "tool-${random_name()}"
+    let ask = std.json.object()
+    ask.push("op", .Str("tool"))
+    ask.push("id", .Str(id.clone()))
+    ask.push("attempt", .Str(id.clone()))
+    ask.push("upstream", .Str(t.real.url.clone()))
+    ask.push("tool", .Str(tool.clone()))
+    ask.push("token", .Str(token.clone()))
+    ask.push("ttl_ms", std.json.Value.from_u64(RELAY_DAY))
+    ask.push("local", .Bool(true))
+    if uid > 0 { ask.push("uid", std.json.Value.from_u64(uid)) }
+    if reuse {
+        for i in 0..desk.saved.len() {
+            if desk.saved[i].scope != scope { continue }
+            let .Some(seat) = desk.saved.try_remove(i) else { break }
+            ask.push("port", std.json.Value.from_u64(seat.port))
+            ask.push("stand_in", .Str(seat.token.clone()))
+            break
+        }
+    }
+    relay_send(mut desk, RelayHolder { id, ask: ask.finish(), owner: t.id.clone(), scope: scope.clone(), until: now + RELAY_WAIT }, now)
+}
+
+priv fn tool_refused(mut t: Turn) -> bool {
+    real_fail(mut t.real, "The tool's local relay could not be opened", false)
+    true
+}
+
+// Finish before any provider, including a fallback, receives its environment.
+// A saved port may have been taken while the provider was idle. In that case
+// a fresh endpoint also changes the fingerprint, requiring a fresh provider.
+priv fn tools_lent(mut desk: RelayDesk, mut t: Turn, now: u64) -> bool needs { Local } {
+    for item in rows(field(t.real.granted, "credentials")) {
+        let key = string(item, "env")
+        if !t.real.names.contains(key) || string(item, "kind") == "file" || t.real.tool_roots.contains(key) { continue }
+        let token = string(item, "value")
+        if !runner.services.attempt_token_valid(token) { continue }
+        let (place, path) = proxy_address(item, "/")
+        let prefix = "/api/v2/tool-proxy/"
+        if place.is_empty() || !path.starts_with(prefix) || path.len() == prefix.len() { return tool_refused(mut t) }
+        let tool = path[prefix.len()..path.len()].clone()
+        let uid = if Local.users_on() == 0 { 0 } else { Local.users_number(turn_user(t)).to_u64() }
+        let scope = tool_scope(t, key, tool, uid)
+        let found = false
+        for i in 0..desk.holders.len() {
+            if desk.holders[i].owner != t.id || desk.holders[i].scope != scope { continue }
+            let id = desk.holders[i].id.clone()
+            let .Some(base) = desk.answers.lookup(id) else {
+                if now >= desk.holders[i].until { return tool_refused(mut t) }
+                return false
+            }
+            if base.is_empty() {
+                if desk.holders[i].port != 0 || number(desk.holders[i].ask, "port", 0) == 0 { return tool_refused(mut t) }
+                let _ = desk.holders.try_remove(i)
+                let _ = desk.answers.remove(id)
+                if !open_tool(mut desk, t, scope, tool, token, uid, now, false) { return tool_refused(mut t) }
+                return false
+            }
+            let stand = string(desk.holders[i].ask, "stand_in")
+            if stand.is_empty() || stand == token { return tool_refused(mut t) }
+            t.real.vars.insert(key.clone(), stand.clone())
+            t.real.vars.insert(place.clone(), "$base$path")
+            t.real.tool_roots.insert(key.clone(), base.clone())
+            t.real.masks.push(stand)
+            direct_relay(mut t)
+            found = true
+            break
+        }
+        if !found {
+            if !open_tool(mut desk, t, scope, tool, token, uid, now, true) { return tool_refused(mut t) }
+            return false
+        }
+    }
+    true
+}
+
+test "a tool address belongs to one user, hub, bot, conversation, grant and tool" {
+    let t = real_sample("pi")
+    t.conversation = "one"
+    let seat = tool_scope(t, "KEY", "maps", 42)
+    assert seat != tool_scope(t, "KEY", "maps", 43)
+    assert seat != tool_scope(t, "OTHER", "maps", 42)
+    assert seat != tool_scope(t, "KEY", "mail", 42)
+    t.conversation = "two"
+    assert seat != tool_scope(t, "KEY", "maps", 42)
+    t.conversation = "one"
+    t.bot = "another"
+    assert seat != tool_scope(t, "KEY", "maps", 42)
+    let other = tool_scope(t, "KEY", "maps", 42)
+    t.real.url = "https://another.test"
+    assert other != tool_scope(t, "KEY", "maps", 42)
+}

@@ -76,11 +76,10 @@ priv struct Refusal {
 
 priv fn refusal(status: u64, message: str) -> Refusal { Refusal { status, message: message.clone() } }
 
-priv fn stand_in(tool: str) -> Option<str> needs { Sys } {
-    let .Some(secret) = random_hex(32) else { return .None }
+priv fn stand_in_prefix(tool: str) -> str {
     let name = std.enc.base64_str("{\"t\":${quote(tool)}}", .Standard)
     let safe = name.replace("+", "-").replace("/", "_").replace("=", "")
-    .Some("$STAND_IN$safe.$secret")
+    "$STAND_IN$safe."
 }
 
 priv struct Swap {
@@ -637,13 +636,36 @@ priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verd
     if lease_index(r, attempt, tool) is .Some(_) { return faulted("in_use", "This attempt already has this relay") }
     if r.leases.len() >= 256 { return faulted("too_many", "Too many relays are open") }
     let secret = text(command, "token")
-    if gateway {
+    let requested = number(command, "port", 0)
+    // The parent remembers only the local address and stand-in for this
+    // conversation and upstream. Each turn still needs a fresh lease.
+    if (try command.get("stand_in")) is .Ok(given) {
+        if gateway || requested == 0 || requested > 65535 {
+            return faulted("bad_request", "A saved tool token needs its loopback port")
+        }
+        let .Str(saved) = given else { return faulted("bad_request", "Invalid saved tool token") }
+        let prefix = stand_in_prefix(tool)
+        if saved.len() != prefix.len() + 64 || !saved.starts_with(prefix) || same_secret(saved, key) {
+            return faulted("bad_request", "Invalid saved tool token")
+        }
+        let bytes: [u8] = saved
+        for i in prefix.len()..bytes.len() {
+            let c = bytes[i]
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+                return faulted("bad_request", "Invalid saved tool token")
+            }
+        }
+        for active in r.leases {
+            if same_secret(active.secret, saved) { return faulted("in_use", "This tool token is already leased") }
+        }
+        secret = saved.clone()
+    } else if gateway {
         if !header_safe(secret) || secret.len() < 16 { return faulted("bad_request", "The turn token is too weak") }
     } else {
-        let .Some(made) = stand_in(tool) else { return faulted("relay_failed", "No random data") }
-        secret = made
+        let .Some(random) = random_hex(32) else { return faulted("relay_failed", "No random data") }
+        secret = "${stand_in_prefix(tool)}$random"
     }
-    let .Some(door) = Sys.listen(number(command, "port", 0)) else { return faulted("relay_failed", "No loopback port") }
+    let .Some(door) = Sys.listen(requested) else { return faulted("relay_failed", "No loopback port") }
     let port = Sys.port(door)
     let deny = std.text.join(texts(command, "deny"), "\n")
     let shown = if gateway { "\"base\":\"http://127.0.0.1:$port/gateway\"" } else { "\"base\":\"http://127.0.0.1:$port\",\"token\":${quote(secret)}" }
