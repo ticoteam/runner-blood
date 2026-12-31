@@ -1383,9 +1383,8 @@ def what_bot_yaml_declares(company):
     here = f"http://127.0.0.1:{host.server_address[1]}"
     declared = f"""name: declares
 runtime: codex
-mail:
-  outbound_send: yes
-  forward_to: [ana@acme.example]
+outbound_send: yes
+forward_to: [ana@acme.example]
 tools:
   - service: Open
     can: [read]
@@ -1431,7 +1430,8 @@ tools:
         assert "stream: MCP server not passed." in told, told
         assert "acme-secret-word" not in json.dumps([row, events(hub, run)]) + computer.log.read_text(), "a key left the computer"
 
-        for wrong in (declared.replace("runtime: codex", "runtime: pi"), "tools: [unfinished"):
+        # The hub chooses the AI of this bot, so another runtime in the file would not count.
+        for wrong in (declared.replace("name: declares", "name: another"), "tools: [unfinished"):
             path.write_text(wrong)
             row = shown(lambda row: not row["configuration_valid"], "a wrong declaration was not told of")
             assert "Configuration differs from server" in row["problems"] and not row["ready"], row
