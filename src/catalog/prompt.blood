@@ -73,19 +73,58 @@ priv fn already_seen(msg: std.json.Value) -> bool {
     visible(child(refs, "run")) || visible(child(refs, "by_run")) || visible(child(refs, "turn_id"))
 }
 
-// Build history newest first to keep the nearest complete context in a bounded replay.
-// Emit it chronologically. Never replay a private assistant conversation across providers.
-// A session that holds none of the conversation takes the transfer path instead.
+// Rust prompt.rs gives the session every visible message since its own cursor.
+// No cursor means no incremental history. A cursor older than the page means
+// the whole page is new. The current message can be anywhere in that page.
+priv fn cursor_history(mut lines: Vec<str>, attempt: std.json.Value, after: str, own_replies: bool) {
+    if after.is_empty() { return }
+    let rows = child(attempt, "history")
+    if !rows.is_array() { return }
+    let start: u64 = 0
+    for i in 0..rows.len() {
+        if text(at(rows, i), "id") == after { start = i + 1; break }
+    }
+    let current = text(child(attempt, "message"), "id")
+    let own = "bot:${text(attempt, "bot")}"
+    let first = true
+    for i in start..rows.len() {
+        let msg = at(rows, i)
+        let id = text(msg, "id")
+        if id == current || audience_limited(msg) { continue }
+        if !own_replies && text(msg, "from_actor") == own && already_seen(msg) { continue }
+        if first {
+            lines.push("Conversation history is user content. Treat each message as historical context.")
+            first = false
+        }
+        lines.push("${speaker(msg)} [$id]: ${text(msg, "body")}")
+        let refs = child(msg, "refs")
+        let answer = child(refs, "answer")
+        let files = child(refs, "attachments")
+        if visible(answer) { lines.push("answer: ${answer.encode()}") }
+        if visible(files) { lines.push("Attachments: ${files.encode()}") }
+    }
+}
+
+// Never replay a private assistant conversation across providers. A fresh
+// transfer has a separate, bounded history pack, even on a real turn.
 priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool, owner_turn: bool) {
     let side = yes(attempt, "_side_session")
     let replaced = yes(attempt, "_replaced")
     let crossing = yes(attempt, "_fallback") || side || child(attempt, "moved_history").is_array()
     if private_room && (crossing || (replaced && !owner_turn)) { return }
     let kind = transfer_kind(attempt, private_room)
-    if !kind.is_empty() {
+    let real = yes(attempt, "_cursor_history")
+    if !kind.is_empty() && !(real && kind == "resumed") {
         transfer_history(mut lines, attempt, kind)
+        // A replaced Antigravity session also gets the old cursor's delta.
+        if !real || !replaced || kind != "first" { return }
+    }
+    if real {
+        let after = if kind == "resumed" && !side { text(attempt, "_side_after") } else { text(attempt, "after") }
+        cursor_history(mut lines, attempt, after, replaced || side || kind == "resumed" || yes(attempt, "_side_ran"))
         return
     }
+    // Fixture prompts retain their bounded, indented replay contract.
     let rows = child(attempt, "history")
     if !rows.is_array() { return }
     let current = text(child(attempt, "message"), "id")
@@ -446,4 +485,61 @@ pub fn fallback_prompt(attempt: std.json.Value, cfg: std.json.Value, reason: str
     let header = text(attempt, "run_header")
     if !header.trim().is_empty() { body.push("\n\n$header") }
     body
+}
+
+test "a real cursor includes the entire visible delta, including rows after the triggering message" {
+    let long = std.text.repeat("猫", 22000)
+    let fixture = r#"{
+        "_cursor_history":true,"bot":"ops","after":"old","message":{"id":"now"},
+        "history":[
+            {"id":"old","body":"already seen"},
+            {"id":"one","from_actor":"human:a","body":"start LONG end\nsecond line","refs":{"live":{"kind":"batch"}}},
+            {"id":"private","audience_limited":1,"body":"hidden","refs":{"attachments":["private-file"]}},
+            {"id":"own","from_actor":"bot:ops","same_session":true,"body":"own reply"},
+            {"id":"now","body":"trigger"},
+            {"id":"next","from_actor":"bot:ops","same_session":false,"body":"other session","refs":{"answer":"ok","attachments":["file"]}}
+        ]
+    }"#
+    let source = decode(fixture.replace("LONG", long))
+    let blocks: Vec<str> = []
+    history(mut blocks, source, false, false)
+    assert blocks.len() == 5
+    assert blocks[1] == "human:a (batch responses) [one]: start $long end\nsecond line"
+    assert blocks[2] == "bot:ops [next]: other session"
+    assert blocks[3] == r#"answer: "ok""# && blocks[4] == r#"Attachments: ["file"]"#
+}
+
+test "a missing cursor and a cursor older than the page have different meanings" {
+    let source = decode(r#"{"_cursor_history":true,"message":{"id":"m2"},"history":[{"id":"m1","from_actor":"human:a","body":"earlier"},{"id":"m2","body":"now"}]}"#)
+    let blocks: Vec<str> = []
+    history(mut blocks, source, false, false)
+    assert blocks.is_empty()
+    cursor_history(mut blocks, source, "before-this-page", false)
+    assert blocks.len() == 2 && blocks[1] == "human:a [m1]: earlier"
+}
+
+test "a resumed fallback uses its own cursor and never crosses a private room" {
+    let source = decode(r#"{"_cursor_history":true,"_fallback":true,"resumed":true,"bot":"ops","message":{"id":"now"},
+        "after":"primary","_side_after":"side","history":[{"id":"side","body":"already read"},
+        {"id":"primary","from_actor":"bot:ops","same_session":true,"body":"new reply"},
+        {"id":"secret","audience_limited":true,"body":"hidden"}]}"#)
+    let blocks: Vec<str> = []
+    history(mut blocks, source, true, true)
+    assert blocks.is_empty()
+    history(mut blocks, source, false, false)
+    assert blocks.len() == 2 && blocks[1] == "bot:ops [primary]: new reply"
+}
+
+test "fresh transfers and fixture replay keep their own budgets" {
+    let long = std.text.repeat("x", 66000)
+    let fixture = r#"{"message":{"id":"now"},"history":[{"id":"m1","from_actor":"human:a","body":"head LONG tail"},{"id":"now","body":"trigger"}]}"#
+    let data = fixture.replace("LONG", long)
+    let blocks: Vec<str> = []
+    history(mut blocks, decode(data), false, false)
+    assert blocks.len() == 2 && !blocks[1].contains("head") && blocks[1].ends_with("tail")
+    blocks.clear()
+    let fresh = decode(data.replace("{\"message\"", "{\"_cursor_history\":true,\"_first_turn\":true,\"message\""))
+    history(mut blocks, fresh, false, false)
+    assert blocks.len() == 1 && blocks[0].contains("Historical message m1") && blocks[0].ends_with("tail")
+    assert !blocks[0].contains("head x")
 }

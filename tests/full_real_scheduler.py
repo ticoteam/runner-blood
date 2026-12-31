@@ -114,7 +114,18 @@ def pi():
             continue
         case = case_of(frame)
         journal("prompt", case=case)
-        if case == "ticks":
+        if case == "widehistory":
+            prompt = frame["message"]
+            # Verify the decoded text in Pi. Do not echo a multi-MB prompt to the journal.
+            rows = re.findall(r"item-([0-9]{2}):(.*?):done", prompt, re.S)
+            expected = "x" * 48000 + 'Résumé 東京 🧭 e\u0301\n"quoted"\\path' + "y" * 48000
+            journal("history", intact=all(body == expected for _, body in rows),
+                    ordered=[n for n, _ in rows] == [f"{i:02d}" for i in range(45)],
+                    excluded=all(marker not in prompt for marker in ("already-seen-876", "private-only-109", "own-reply-781")),
+                    copies=prompt.count("case=widehistory"))
+            pi_say("received")
+            pi_end("received")
+        elif case == "ticks":
             threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
         elif case == "stuck":
             pi_say("so far")
@@ -484,6 +495,36 @@ def streamed(events):
     """The pieces of an answer joined again, wherever an event keeps its text."""
     rows = [dict(event, **(event.get("payload") or {})) for event in events]
     return "".join(row.get("text") or "" for row in rows if row.get("kind") == "delta")
+
+
+def wide_history():
+    """A normal resumed turn must keep a page larger than both former transport limits."""
+    with fixture() as hub:
+        first = attempt(hub, "before", "pi", "hello")
+        second = attempt(hub, "next", "pi", "widehistory")
+        for row, mid in ((first, "previous"), (second, "current")):
+            row["conversation"] = dict(id="long-chat", root_id="long-chat", kind="chat", scope="shared")
+            row["message"].update(id=mid, conversation_id="long-chat", from_actor="human:a")
+        first["message"]["body"] += " already-seen-876"
+        page = [first["message"].copy()]
+        # A mixture of NFC, decomposed accents, a non-BMP code point and JSON escapes.
+        payload = "x" * 48000 + 'Résumé 東京 🧭 e\u0301\n"quoted"\\path' + "y" * 48000
+        page += [dict(id=f"msg-{i}", from_actor="human:a", body=f"item-{i:02d}:{payload}:done") for i in range(45)]
+        page.insert(15, dict(id="hidden", from_actor="human:b", body="private-only-109", audience_limited=True))
+        page.insert(20, dict(id="ours", from_actor="bot:demo", body="own-reply-781", same_session=True))
+        # The wake can predate the last rows of the page. Include them as Rust does.
+        page.insert(44, second["message"].copy())
+        second["history"] = page
+        assert len(page) <= 50 and 45 * len(payload.encode()) > 4_000_000
+        hub.turns = [first, second]
+        base.runs(hub, lambda: len(hub.completions) == 2, 120)
+        assert hub.started == ["before", "next"], hub.started
+        assert hub.threads["before"][0] and hub.threads["before"] == hub.threads["next"], hub.threads
+        assert all(reply["outcome"] == "completed" for reply in hub.completions.values())
+        observed = said(hub, "history")
+        assert len(observed) == 1, observed
+        got = observed[0]
+        assert got["intact"] and got["ordered"] and got["excluded"] and got["copies"] == 1, got
 
 
 def pieces():
@@ -949,7 +990,7 @@ def line_break():
         assert "holds a line break" in json.dumps(hub.completions["broken"]), hub.completions
 
 
-CASES = dict(pieces=pieces, silence=silence, stop_hint=stop_hint, long_answer=long_answer, long_line=long_line,
+CASES = dict(wide_history=wide_history, pieces=pieces, silence=silence, stop_hint=stop_hint, long_answer=long_answer, long_line=long_line,
              run_limit=run_limit, gateway_limit=gateway_limit, command_words=command_words, handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
              stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
              killed_turns=killed_turns, killed_commit=killed_commit, unseen_commit=unseen_commit, named_thread=named_thread, line_break=line_break)

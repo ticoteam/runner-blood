@@ -298,10 +298,20 @@ static int live_options(CURL *easy);
 
 /* A reply may be as long as cap, but most are short and many wait at once, so
  * the room for one grows with what arrives. */
-struct sink { uint8_t *p; size_t n, room, cap; };
+struct sink {
+    uint8_t *p;
+    size_t n, room, cap;
+    const char *route; /* static label only, never the URL or query string */
+    int exceeded;
+};
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     struct sink *s = ctx;
-    if (sz && count > (s->cap - s->n) / sz) return 0;
+    if (sz && count > (s->cap - s->n) / sz) {
+        if (s->route && !s->exceeded)
+            fprintf(stderr, "%s reply exceeds %zu bytes\n", s->route, s->cap);
+        s->exceeded = 1;
+        return 0;
+    }
     if (!(sz * count)) return 0;
     if (s->n + sz * count > s->room) {
         size_t room = s->room ? s->room : 4096;
@@ -618,12 +628,31 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     int inputs = route_len >= 7 && !memcmp(path + route_len - 7, "/inputs", 7);
     for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
         listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
-    /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
-     * Only the single browser poll may carry a response of this size. */
+    /* One 25 MB binary upload requires over 33 MB of base64 plus JSON. */
     size_t limit = browser_poll ? 36000000 :
         (discovery || listing || inputs ? 2000000 : 65536);
+    /* Claims carry up to fifty history rows, including a second copy of
+     * the latest message. Only grow these sinks as the data arrives. */
+    int claim = live.active && pn == 10 && !memcmp(path, "jobs/claim", 10);
+    int attempt = live.active && route_len > 9 && !memcmp(path, "attempts/", 9);
+    int messages = attempt && inputs;
+    int completion = attempt && pn > 18 && !memcmp(path + pn - 9, "/complete", 9);
+    if (claim) limit = 64u * 1024 * 1024;
+    if (messages) limit = 32000000;
+    if (completion) limit = 8000000;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
+    if (live.active) t->reply.route = claim ? "jobs/claim" : messages ? "attempts/*/inputs" :
+        completion ? "attempts/*/complete" : "hub";
+    /* Allow steady transfers on slow links, but leave enough time to
+     * replay a stalled claim under the original one-minute key. */
+    if ((claim || messages) &&
+        (curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_LIMIT, 1L) ||
+         curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_TIME, 10L) ||
+         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 50000L))) {
+        dev_drop(t);
+        return NULL;
+    }
     if ((browser_poll || browser_report || browser_file(path, pn)) &&
         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, browser_poll ? 40000L : 30000L)) {
         dev_drop(t);
@@ -1073,7 +1102,7 @@ int32_t dev_disarm(struct transfer *t) {
     return early;
 }
 
-/* Poll the browser command request without allocating a second maximum
+/* Poll an unscheduled request without allocating a second maximum
  * sized buffer. UINT64_MAX means pending, zero failed, n+1 completed. */
 uint64_t dev_poll_size(struct transfer *t) {
     uint64_t state = perform(t);
@@ -1083,6 +1112,8 @@ uint64_t dev_poll_size(struct transfer *t) {
 uint64_t dev_copy_reply(struct transfer *t, uint8_t *out, size_t cap) {
     return collect(t, out, cap);
 }
+
+int32_t dev_reply_exceeded(struct transfer *t) { return t->reply.exceeded; }
 
 /* A read with one attempt's own token. It shares the connections of the other
  * requests, because a hub on another continent makes a new one expensive. */
@@ -1129,6 +1160,7 @@ struct child {
     /* Inherited sockets. A browser has the first, a model child up to all. */
     int lanes[MODEL_LANES];
     size_t sent, length;
+    int close_after_write;
     char *pending;
 };
 
@@ -1715,12 +1747,24 @@ static int flush(struct child *c) {
         if (n <= 0) return -1;
         c->sent += (size_t)n;
     }
+    if (c->length > 4000000) {
+        free(c->pending);
+        c->pending = NULL;
+    }
     c->sent = c->length = 0;
+    if (c->close_after_write) close_fd(&c->input);
     return 0;
 }
 
-int32_t dev_frame(struct child *c, const char *frame, size_t n) {
-    if (c->length >= 4000000 || n >= 4000000 - c->length || c->input == -1) return -1;
+static int32_t queue_frame(struct child *c, const char *frame, size_t n, size_t limit) {
+    if (c->input == -1 || c->close_after_write) return -1;
+    size_t left = c->length - c->sent;
+    if (left >= limit || n >= limit - left) return -2;
+    if (c->sent) {
+        if (left) memmove(c->pending, c->pending + c->sent, left);
+        c->length = left;
+        c->sent = 0;
+    }
     char *p = realloc(c->pending, c->length + n + 1);
     if (!p) return -1;
     c->pending = p;
@@ -1728,6 +1772,15 @@ int32_t dev_frame(struct child *c, const char *frame, size_t n) {
     c->length += n;
     p[c->length++] = '\n';
     return flush(c);
+}
+
+int32_t dev_frame(struct child *c, const char *frame, size_t n) {
+    return queue_frame(c, frame, n, 4000000) < 0 ? -1 : 0;
+}
+
+int32_t dev_turn_frame(struct child *c, const char *frame, size_t n) {
+    if (!live.active) return dev_frame(c, frame, n);
+    return queue_frame(c, frame, n, 64u * 1024 * 1024);
 }
 
 int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
@@ -1942,7 +1995,10 @@ int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
 }
 
 void dev_signal(struct child *c, int32_t how) {
-    if (how == 0) close_fd(&c->input);
+    if (how == 0) {
+        if (c->sent < c->length) c->close_after_write = 1;
+        else close_fd(&c->input);
+    }
     else kill(-c->pid, how == 1 ? SIGTERM : SIGKILL);
 }
 

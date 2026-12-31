@@ -72,16 +72,14 @@ priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut 
             t.settlement.handle = Local.submit(port, "attempts/$id/complete", t.completion, "complete:$id")
         }
     }
-    let .Some(handle) = t.settlement.handle else { t.retry = at + 1000000 + retry_spread(at); return false }
-    let packed = Local.progress(handle, mut buf.slice_mut(0, 2000000))
-    if packed == std.u64.MAX { return false }
-    abandon(mut t.settlement)
-    let answer = decode_reply(packed, buf)
+    if t.settlement.handle.is_none() { t.retry = at + 1000000 + retry_spread(at); return false }
+    let .Some(answer) = turn_reply(mut t.settlement, mut buf) else { return false }
     if t.capturing {
         t.capturing = false
         if !success(answer) { std.sys.Stdio.eprintln("Stream capture for $id was refused") }
         return true
     }
+    if answer.exceeded { t.retry = at + 10_000_000; return true }
     if retryable(answer) { t.retry = at + 1000000 + retry_spread(at); return true }
     t.synced = success(answer)
     t.done = true

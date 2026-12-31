@@ -427,13 +427,10 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut s
         t.polling.started = now_us()
         t.polling.handle = Local.submit(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "voice-input:${random_name()}")
     }
-    let .Some(handle) = t.polling.handle else { return }
-    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
-    if packed == std.u64.MAX { return }
     let before = t.polling.started
-    abandon(mut t.polling)
-    let reply = decode_reply(packed, scratch)
+    let .Some(reply) = turn_reply(mut t.polling, mut scratch) else { return }
     if !success(reply) {
+        if reply.exceeded { t.poll_ms = now + 10000 }
         if !retryable(reply) {
             t.outcome = "failed"
             t.text = "Call input failed"

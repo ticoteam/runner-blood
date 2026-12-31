@@ -4,6 +4,7 @@ namespace runner
 // interval. If the stream drops, a recent empty claim must not suppress
 // polling for five minutes. All three deadlines are monotonic microseconds.
 priv struct ClaimClock {
+    oversize_until: u64 = 0
     fallback_at: u64 = 0
     live_at: u64 = 0
     hints_until: u64 = 0
@@ -24,7 +25,16 @@ priv fn claim_wake(mut clock: ClaimClock, at: u64, hinted: bool) {
 }
 
 priv fn claim_due(clock: ClaimClock, at: u64, live: bool) -> bool {
+    if at < clock.oversize_until { return false }
     if live { at >= clock.live_at } else { at >= clock.fallback_at }
+}
+
+test "a wake cannot spin on a claim above the transport limit" {
+    let clock = ClaimClock { oversize_until: 10_000_000 }
+    claim_wake(mut clock, 1000, true)
+    assert !claim_due(clock, 9999999, false)
+    assert !claim_due(clock, 9999999, true)
+    assert claim_due(clock, 10000000, true)
 }
 
 priv fn poll_delay(mut clock: ClaimClock, got: bool) -> u64 {

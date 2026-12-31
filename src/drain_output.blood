@@ -8,8 +8,10 @@ priv const LONGEST_LINE: u64 = 67108864
 
 priv fn take_line(mut partial: std.bytes.Bytes, bytes: [u8], mut from: u64, to: u64) -> Option<str> {
     let end = bytes.find_byte(from, to, '\n')
-    if end == to {
-        partial.push_bytes(bytes[from..to])
+    // Crossing the bound on the very read that carries the newline also
+    // counts. Leave the oversized partial for the caller to reject.
+    if end == to || partial.len() + (end - from) > LONGEST_LINE {
+        partial.push_bytes(bytes[from..end])
         from = to
         return .None
     }
@@ -58,6 +60,7 @@ priv fn salvage_output(db: runner.storage.Db, mut t: Turn, mut scratch: std.byte
     let decided = !t.outcome.is_empty()
     let text = t.text.clone()
     for i in 0..16 {
+        if t.partial.len() > LONGEST_LINE { break }
         let n = Local.read(child, mut scratch.slice_mut(0, 65536))
         if n == 0 { break }
         if n < 0 {
@@ -76,7 +79,6 @@ priv fn salvage_output(db: runner.storage.Db, mut t: Turn, mut scratch: std.byte
             let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
             salvage_line(db, mut t, line)?
         }
-        if t.partial.len() > LONGEST_LINE { break }
     }
     flush_gather(db, mut t, now_us())?
     if decided { t.text = text }

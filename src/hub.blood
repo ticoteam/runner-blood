@@ -54,6 +54,7 @@ pub extern service Local {
     fn hub_watch(arm: i32) -> i32 = "dev_hub_watch"
     fn successor(handle: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "dev_successor"
     fn poll_size(handle: std.ffi.MutPtr<u8>) -> u64 = "dev_poll_size"
+    fn reply_exceeded(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_reply_exceeded"
     fn copy_reply(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "dev_copy_reply"
     fn progress(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "dev_progress"
     fn drop_transfer(handle: std.ffi.MutPtr<u8>) = "dev_drop"
@@ -71,6 +72,7 @@ pub extern service Local {
     fn lease(child: std.ffi.MutPtr<u8>, marker: [u8]) -> i32 = "dev_lease"
     fn spawn(args: [u8], cwd: [u8], settings: [u8], marker: [u8]) -> Option<std.ffi.MutPtr<u8>> = "dev_spawn"
     fn frame(child: std.ffi.MutPtr<u8>, frame: [u8]) -> i32 = "dev_frame"
+    fn turn_frame(child: std.ffi.MutPtr<u8>, frame: [u8]) -> i32 = "dev_turn_frame"
     fn read(child: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_read"
     fn said_wrong(child: std.ffi.MutPtr<u8>, over: i32, mut out: [u8]) -> i64 = "dev_said_wrong"
     fn environment(mut out: [u8]) -> i64 = "dev_environment"
@@ -201,6 +203,7 @@ priv fn hub_host(port: u64) -> str needs { Local } {
 priv struct Reply {
     status: u64 = 0
     body: std.json.Value = .Null
+    exceeded: bool = false
 }
 
 // Uptime repeats across reboots, so a real change is named by a random value.
@@ -296,12 +299,34 @@ priv fn decode_reply(result: u64, buf: [u8]) -> Reply {
     Reply { status, body: value }
 }
 
+// These transfers are driven by the scheduler itself, never the timer.
+// Preserve the common scratch size. A larger body needs extra space only
+// once it is complete, and only until its JSON has been decoded.
+priv fn turn_reply(mut f: Flight, mut scratch: std.bytes.Bytes) -> Option<Reply> needs { Local } {
+    let .Some(handle) = f.handle else { return .Some(Reply {}) }
+    let size = Local.poll_size(handle)
+    if size == std.u64.MAX { return .None }
+    defer abandon(mut f)
+    if size == 0 { return .Some(Reply { exceeded: Local.reply_exceeded(handle) != 0 }) }
+    let length = size - 1
+    if length <= scratch.len() {
+        let packed = Local.copy_reply(handle, mut scratch.slice_mut(0, length))
+        return .Some(decode_reply(packed, scratch))
+    }
+    provide { std.mem.Arena } {
+        let bytes = std.slice.new<u8>(length, 0)
+        let packed = Local.copy_reply(handle, mut bytes)
+        .Some(decode_reply(packed, bytes))
+    }
+}
+
 // A call that a real run makes without holding up its turns: .None until it is
 // answered. A fixture waits for it, so its order of calls stays as it was.
 priv fn hub_ask(mut f: Flight, blocks: bool, port: u64, path: str, body: str, key: str, mut scratch: std.bytes.Bytes) -> Option<Reply>
     needs { Local } {
     if blocks { return .Some(request(port, path, body, key)) }
     if f.handle.is_none() { f.handle = Local.submit(port, path, body, key) }
+    if path == "jobs/claim" { return turn_reply(mut f, mut scratch) }
     let .Some(handle) = f.handle else { return .Some(Reply {}) }
     let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
     if packed == std.u64.MAX { return .None }

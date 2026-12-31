@@ -69,12 +69,9 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
     if t.polling.handle.is_none() {
         t.polling.handle = Local.submit(port, "attempts/$id/inputs", "{}", "")
     }
-    let .Some(handle) = t.polling.handle else { t.inputs_clock.pending = true; return }
-    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
-    if packed == std.u64.MAX { return }
-    abandon(mut t.polling)
-    let answer = decode_reply(packed, scratch)
+    let .Some(answer) = turn_reply(mut t.polling, mut scratch) else { return }
     if !success(answer) {
+        if answer.exceeded { t.poll_ms = now_us() / 1000 + 10000 }
         if failure_field(answer, "code") == "stale_lease" { t.lease.lost = true }
         else { t.inputs_clock.pending = true }
         return
@@ -1203,6 +1200,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     }
                 }
                 if !acquired { claim_empty(mut claims_clock, now_us(), success(reply)) }
+                if reply.exceeded { claims_clock.oversize_until = now_us() + 10_000_000 }
             }
         }
         let running: u64 = 0

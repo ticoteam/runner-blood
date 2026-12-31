@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -B
 """Put a proxy that breaks things between a real runner and a strict hub.
 
+    real_network_faults.py RUNNER --reply-limits
     real_network_faults.py RUNNER [--seed N] [--seconds N] [--rate F] [--faults NAME,NAME] [--clock LIBRARY] [--known NAME,NAME]
 
 The seed decides which request of each kind meets which fault, so a failure prints
@@ -9,12 +10,14 @@ exactly once, with every word in order. `--clock` names libfaketime, which moves
 the runner's wall clock by hours in both directions while turns run."""
 import argparse
 from collections import Counter
+from contextlib import closing
 import http.client
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import random
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -26,14 +29,15 @@ from faultlab import Exchange, Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
 FAULTS = dict(reset_before=3, reset_after=4, stall_before=1, stall_after=2, half_close=2, cut_short=2, duplicate=4,
               error_before=2, limited=2, error_after=2, malformed_after=2, empty_after=1, oversized_after=1, drip=1)
 CLOCK = ("+0", "-7200", "+3600", "+172800", "-86400", "+30", "-30", "+31536000")
+LIMITS = {"jobs/claim": 64 * 1024 * 1024, "inputs": 32_000_000, "complete": 8_000_000}
 
 
 class Proxy(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
-    def __init__(self, hub, seed, rate, faults):
-        super().__init__(("127.0.0.1", 0), Broken)
+    def __init__(self, hub, seed, rate, faults, handler=None):
+        super().__init__(("127.0.0.1", 0), handler or Broken)
         self.hub, self.seed, self.rate, self.faults = hub, seed, rate, faults
         self.url = f"http://127.0.0.1:{self.server_port}"
         self.guard, self.seen, self.tally = threading.Lock(), Counter(), Counter()
@@ -75,11 +79,24 @@ class Broken(Exchange):
         self.send_header("Content-Length", str(size))
         self.end_headers()
 
+    def padded(self, data, size, slow=False):
+        """Valid JSON at exactly the requested wire size, with the answer at the end."""
+        self.head(200, size)
+        self.wfile.write(data[:1])
+        left = size - len(data)
+        chunk = b" " * (1024 * 1024)
+        while left > 0:
+            self.wfile.write(chunk[:left])
+            left -= len(chunk)
+            if slow:
+                time.sleep(.25)
+        self.wfile.write(data[1:])
+
     def do_GET(self):
         proxy, raw = self.server, self.body()
         point = Hub.point(self.path[8:].partition("?")[0])
         fault, dice = proxy.choose(point)
-        # The runner's own deadline is about ten seconds, so some stalls outlast it.
+        # A live claim allows 50 seconds of progress but only ten seconds stalled.
         pause = dice.uniform(1, 14)
         if fault == "reset_before":
             return self.drop()
@@ -104,7 +121,8 @@ class Broken(Exchange):
         if fault == "empty_after":
             return self.reply(200, b"")
         if fault == "oversized_after" and status == 200 and data.startswith(b"{") and len(data) > 2:
-            data = data[:-1] + b',"padding":"' + b"x" * 3_000_000 + b'"}'
+            limit = 36_000_000 if point == "runner-browser-commands" else LIMITS.get(point, 3_000_000)
+            return self.padded(data, limit + 1)
         if fault in ("cut_short", "half_close"):
             self.head(status, len(data) + 1)
             self.wfile.write(data[:dice.randint(0, len(data))])
@@ -123,6 +141,88 @@ class Broken(Exchange):
         return self.reply(status, data)
 
     do_POST = do_PATCH = do_GET
+
+
+class Boundary(Broken):
+    """Once per endpoint exceed the limit, then deliver the full permitted reply."""
+    def do_GET(self):
+        proxy, raw = self.server, self.body()
+        point = Hub.point(self.path[8:].partition("?")[0])
+        if point == "jobs/claim" and not proxy.stalled:
+            proxy.stalled = True
+            proxy.stalled_key = self.headers.get("Idempotency-Key")
+            began = time.monotonic()
+            self.connection.settimeout(25)
+            try:
+                self.connection.recv(1)
+            except ConnectionResetError:
+                pass
+            except socket.timeout:
+                proxy.hub.wrong("a silent claim was still open after 25 seconds")
+            proxy.stall_seconds = time.monotonic() - began
+            self.close_connection = True
+            return
+        status, data = self.ask(raw)
+        if point not in LIMITS or status != 200 or point == "jobs/claim" and b'"attempt": null' in data:
+            return self.reply(status, data)
+        with proxy.guard:
+            calls = proxy.calls[point]
+            calls.append((time.monotonic(), self.headers.get("Idempotency-Key")))
+            number = len(calls)
+        if number == 1:
+            return self.padded(data, LIMITS[point] + 1)
+        if number == 2:
+            # A real stop at the very end proves the runner decoded the input.
+            if point == "inputs":
+                data = b'{"messages":[],"stop":true}'
+            # Sixteen seconds of continuous delivery exceeds the old total deadline.
+            return self.padded(data, LIMITS[point], slow=point == "jobs/claim")
+        return self.reply(status, data)
+
+    do_POST = do_PATCH = do_GET
+
+
+def reply_limits(runner, root):
+    hub = Hub(lanes=1, places=1, lease=90)
+    proxy = Proxy(hub, 0, 0, {}, Boundary)
+    proxy.stalled, proxy.stall_seconds = False, 0
+    proxy.calls = {point: [] for point in LIMITS}
+    lab = Lab(runner, root, hub, url=proxy.url)
+    serving = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+    serving.start()
+    try:
+        job = hub.add(450, .1)
+        lab.start()
+        # The hub settles before sending its reply. Wait for the runner's own
+        # durable receipt too, or a discarded completion would look successful.
+        def synced():
+            if job.state != "done":
+                return False
+            with closing(sqlite3.connect(f"file:{lab.state}/runner.sqlite?mode=ro", uri=True)) as db:
+                return db.execute("SELECT phase FROM attempts WHERE id=?", (job.attempts[-1].id,)).fetchone() == ("synced",)
+
+        until(synced, 150, lambda: f"{proxy.calls}, {hub.violations}, {lab.said()}")
+        lab.stop()
+        lab.check_prompts()
+        assert not hub.violations, hub.violations
+        assert 8 <= proxy.stall_seconds < 25, proxy.stall_seconds
+        assert proxy.stalled_key and proxy.calls["jobs/claim"][0][1] == proxy.stalled_key
+        assert len(job.attempts) == 1 and hub.outcomes == {"interrupted": 1}, dict(hub.outcomes)
+        log = lab.log.read_text(errors="replace")
+        for point, calls in proxy.calls.items():
+            assert len(calls) == 2, (point, calls, lab.said())
+            (first, key), (second, replay) = calls
+            assert 8 <= second - first < 60, f"{point} did not back off and retry in time: {calls}"
+            if point != "inputs":
+                assert key and replay == key, (point, calls)
+            route = point if point == "jobs/claim" else f"attempts/*/{point}"
+            assert f"{route} reply exceeds {LIMITS[point]} bytes" in log, (point, lab.said())
+        print("PASS stalled claim, progressing claim, oversized and at-limit claim, inputs and completion")
+    finally:
+        lab.close()
+        proxy.shutdown()
+        serving.join()
+        proxy.server_close()
 
 
 def run(runner, root, seed, seconds, rate, faults, clock):
@@ -185,6 +285,7 @@ def run(runner, root, seed, seconds, rate, faults, clock):
 def main():
     asked = argparse.ArgumentParser()
     asked.add_argument("runner")
+    asked.add_argument("--reply-limits", action="store_true", help="only the deterministic live reply boundary cases")
     asked.add_argument("--seed", type=int, default=int.from_bytes(os.urandom(4), "big"))
     asked.add_argument("--seconds", type=int, default=120)
     asked.add_argument("--rate", type=float, default=.2)
@@ -194,6 +295,8 @@ def main():
     args = asked.parse_args()
     print(f"seed {args.seed}", flush=True)
     with tempfile.TemporaryDirectory(prefix="runner-faults-", dir="/tmp") as scratch:
+        if args.reply_limits:
+            return reply_limits(args.runner, Path(scratch) / "lab")
         found = run(args.runner, Path(scratch) / "lab", args.seed, args.seconds, args.rate,
                     {name: FAULTS[name] for name in args.faults.split(",")}, args.clock)
     known = {name for name in args.known.split(",") if name}

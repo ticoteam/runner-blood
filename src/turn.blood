@@ -319,7 +319,13 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
                 capture_line(mut t, "out", frame, at)
             }
             acp_before_frame(mut t, frame)
-            if Local.frame(c, frame) < 0 {
+            let sent = Local.turn_frame(c, frame)
+            if sent == -2 {
+                t.text = "Provider input exceeds the 64 MiB queue limit"
+                t.outcome = "failed"
+                return
+            }
+            if sent < 0 {
                 let ending = Local.ending(c)
                 t.text = if ending == 1000 { "Provider input closed" } else { "Provider input closed (exit code $ending)" }
                 t.outcome = "failed"
@@ -499,6 +505,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
         !cleared && !ephemeral(attempt) && !task_side(attempt) && !held_primary(attempt) &&
         t.provider.session_id.is_empty() && field(attempt, "source_continuation").is_null()
     t.attempt = command_row(t.attempt, "_first_turn", .Bool(first))
+    t.attempt = command_row(t.attempt, "_cursor_history", .Bool(t.real.active))
     choose_held(db, mut t)?
     if task_side(t.attempt) { bind_task_side(db, mut t)? }
     bypass_refused(db, mut t)?
