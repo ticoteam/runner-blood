@@ -30,6 +30,8 @@ CUTS = [
     ("src/accounts/claude_key.blood", "claude_key(shared_projects(projects))", "claude_key(if is_present(\"$projects/secrets\") { projects.clone() } else { shared_projects(projects) })", 1),
     # In the image: whose a login is that a person starts in Tico.
     ("src/bot_users.blood", "    let was = Local.act(CHECK_USER)\n    if there", '    let was = Local.act("")\n    if there', 1),
+    # In the image: whose the logins of a profile are.
+    ("src/profile_command.blood", "Local.users_home(place, user, group) != 1", "user + group == 0", 1),
     # Whom the runner publishes an agent's old commits as, and clones a folder again as.
     ("src/turn_place.blood", "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(bot) }",
      "!string(ask, \"copy\").is_empty() { -1 } else { Local.act(if string(ask, \"what\") == \"publish\" || string(ask, \"what\") == \"heal\" { \"\" } else { bot.clone() }) }", 1),

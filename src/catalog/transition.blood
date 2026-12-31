@@ -244,6 +244,8 @@ priv fn switch_ready(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u6
         return refuse_account(mut t, "The selected subscription could not be prepared")
     }
     if !agy_plan_prepare(mut t) { return false }
+    // The one before may have run as another user, or not at all.
+    if t.real.active && !page_request(t.attempt) { t.provider.skills = skill_folder(t.skills.folder, turn_checkout(t.attempt)) }
     real_session(mut t)
     let argv = provider.harness.clone()
     for arg in runner.providers.arguments(t.provider) {

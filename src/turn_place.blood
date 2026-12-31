@@ -19,6 +19,8 @@ priv struct TurnPlace {
     kind: str = ""
     main: str = ""
     folder: str = ""
+    // Who made a folder that is this turn's alone, and removes it.
+    maker: str = ""
     // Of the checkouts it works in, where each has a group: "30001,30002".
     groups: str = ""
     task: str = ""
@@ -154,11 +156,12 @@ priv fn place_ready(mut t: Turn, folder: str) -> bool needs { Local, std.sys.Fs 
 // An empty private folder below this runner's own state.
 priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { Local, std.sys.Fs } {
     t.place.kind = "scratch"
-    let own = "real-turns/${t.id}"
-    if !real_private(mut pool, mut t, own, []) || !skill_dir("$own/work") {
+    t.place.maker = turn_user(t)
+    let own = "real-turns/${t.id}-work"
+    if !real_private(mut pool, mut t, own, []) {
         return place_fail(mut t, "The turn's private folder could not be prepared")
     }
-    place_ready(mut t, "$root/$own/work")
+    place_ready(mut t, "$root/$own")
 }
 
 // One room of one person has one place for its copy, so its conversation
@@ -221,6 +224,7 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         for slot in pool.homes { if slot.path == copy && slot.plan != active[at].id { return false } }
         if folder_busy(active, at, main) { return false }
         active[at].place.kind = "copy"
+        active[at].place.maker = turn_user(active[at])
         if !real_private(mut pool, mut active[at], copy, []) {
             return place_fail(mut active[at], "The turn's private folder could not be prepared")
         }
@@ -430,7 +434,7 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     let run = std.mem.replace(mut t.place.run, RealRun {})
-    let state = hand_step(mut run, t, now)
+    let state = hand_step(mut run, t, t.place.maker, now)
     t.place.run = move run
     if state == "waiting" { return false }
     t.place.handed = true

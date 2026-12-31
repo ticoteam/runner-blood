@@ -150,6 +150,10 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, now: u64) needs { Local,
     if s.kind == "connect" { drop_competing(mut vars, usage_runtime(s.runtime)) }
     s.program = account_program(base, s.runtime, mut vars)
     if s.program.is_empty() { signin_fail(mut s, "$name is not installed on this computer"); return }
+    if !profiles_given(base.registration) {
+        signin_fail(mut s, "This computer's own login is in a folder that the agents cannot be given")
+        return
+    }
     if !s.profile.is_empty() {
         let data = json(std.sys.Fs.read_text(base.registration) ?? "")
         let known = named_account(data, s.profile, vars.lookup("HOME") ?? "", s.kind == "remove")

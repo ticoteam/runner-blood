@@ -25,6 +25,8 @@ NAME, HOME = "tico-real-image", "/home/runner"
 RUNNER, SHARED, GROUP = 10002, 10003, 10002
 CAPS = ("CHOWN", "DAC_OVERRIDE", "KILL", "SETGID", "SETUID")
 PI = dict(runtime="pi", harness="pi", model="kimi-k3")
+# As a second choice Pi needs a key of the agent's own.
+OWN_PI = {**PI, "bot_key": True}
 TICO = {**PI, "model": "tico-medium-1.0"}
 WHO = r"""
 status=$(cat /proc/self/status)
@@ -186,7 +188,7 @@ elif words == ["login", "status"]:
     there = kept.exists() and json.loads(kept.read_text())
     print("Logged in using ChatGPT" if there else "Not logged in", file=sys.stderr)
     raise SystemExit(0 if there else 1)
-elif words == ["login", "--device-auth"]:
+elif words in (["login", "--device-auth"], ["login"]):
     note("login")
     keep("synthetic-first")
 elif "app-server" in words and "--out" not in words:
@@ -346,8 +348,10 @@ def checkouts(suite):
 
 
 def personal(suite):
-    """A person's chat on Pi has a copy of the agent's folder, and nothing but the copy."""
+    """A person's chat on Pi has a copy of the agent's folder, and nothing but the copy. On Claude it has the computer's sign-in."""
     with image(suite) as bench:
+        for name in ("stay", "back"):
+            bench.script(name, "id -u; echo $HOME; cat AGENTS.md; echo mine > mine.txt; pwd\n")
         bench.script("chat", f"id -u; pwd; cat AGENTS.md; echo mine > mine.txt\nset -- {HOME}/workspace/bot-demo\n" + REACH)
         bench.start()
         done = bench.ended(bench.send("chat", extra=dict(personal=True), **PI))
@@ -355,6 +359,21 @@ def personal(suite):
         row = journal(bench, "chat")
         user, place, *rest = row["out"].splitlines()
         assert FIRST <= int(user) <= LAST and not place.startswith(f"{HOME}/workspace") and rest == ["Synthetic."], row
+
+        def shared(name, **config):
+            done = bench.ended(bench.send(name, extra=dict(personal=True), **config))
+            assert done["outcome"] == "completed", done
+            row = journal(bench, name)
+            *said, place = row["out"].splitlines()
+            assert said == [str(SHARED), HOME, "Synthetic."] and not place.startswith(f"{HOME}/workspace"), row
+            eventually(lambda: not bench.there(place[len(HOME) + 1:]), 30, "the end of the copy")
+
+        # That it could go on with Pi changes nothing until it does.
+        shared("stay", fallback=OWN_PI)
+        bench.halt()
+        (bench.root / "bin/pi").unlink()
+        bench.start()
+        shared("back", **PI, fallback=bench.setup())
         bench.halt()
 
 
@@ -424,38 +443,44 @@ def model_keys(suite):
         bench.halt()
 
 
+def signing(bench, profile, ready=lambda: True):
+    """A hub that asks for a sign-in to Codex and then for its limits. What it was told, and what Codex notes."""
+    notes = bench.root / "notes/codex"
+    notes.touch()
+    notes.chmod(0o666)
+    (bench.root / "bin/codex").write_text(CODEX.replace("NOTES", str(notes)))
+    (bench.root / "bin/codex").chmod(0o755)
+    answer, states, ended, read = bench.answer, [], [], []
+
+    def asked(path, body, token):
+        if path == "runner-logins":
+            over = not ready() or states and states[-1] in ("signed_in", "failed")
+            return 200, dict(logins=[] if over else [dict(id="l1", kind="sign_in", runtime="codex")])
+        if path == "runner-logins/l1/report":
+            states.append(body["state"])
+            ended.append(time.monotonic())
+            return 200, dict(state=body["state"])
+        if path == "runner-subscription-refreshes":
+            # A reading is refused while the sign-in is still being put away.
+            wanted = states and states[-1] == "signed_in" and time.monotonic() > ended[-1] + 3 and not read
+            return 200, dict(refreshes=[dict(id="r1", profile=profile, runtime="codex")] if wanted else [])
+        if path == "runner-subscription-refreshes/r1/report":
+            read.append(body)
+            return 200, {}
+        return answer(path, body, token)
+
+    bench.answer = asked
+    return states, read, notes
+
+
 def sign_in(suite):
     """A login that a person starts in Tico, and its renewal, stay the agents' to use."""
     with image(suite) as bench:
-        notes = bench.root / "notes/codex"
-        notes.touch()
-        notes.chmod(0o666)
-        (bench.root / "bin/codex").write_text(CODEX.replace("NOTES", str(notes)))
-        (bench.root / "bin/codex").chmod(0o755)
         path = bench.volume / "runner.json"
         config = json.loads(root_call("cat", path).stdout)
         config.update(default_profile="own", profiles=dict(own=dict(dir="", share_operator=True)))
         root_call("tee", path, input=json.dumps(config))
-        answer, states, ended, read = bench.answer, [], [], []
-
-        def asked(path, body, token):
-            if path == "runner-logins":
-                over = states and states[-1] in ("signed_in", "failed")
-                return 200, dict(logins=[] if over else [dict(id="l1", kind="sign_in", runtime="codex")])
-            if path == "runner-logins/l1/report":
-                states.append(body["state"])
-                ended.append(time.monotonic())
-                return 200, dict(state=body["state"])
-            if path == "runner-subscription-refreshes":
-                # A reading is refused while the sign-in is still being put away.
-                wanted = states and states[-1] == "signed_in" and time.monotonic() > ended[-1] + 3 and not read
-                return 200, dict(refreshes=[dict(id="r1", profile="own", runtime="codex")] if wanted else [])
-            if path == "runner-subscription-refreshes/r1/report":
-                read.append(body)
-                return 200, {}
-            return answer(path, body, token)
-
-        bench.answer = asked
+        states, read, notes = signing(bench, "own")
         bench.script("look", "cat ~/.codex/auth.json\ntrue\n")
         bench.start()
         bench.wait(lambda: read, 120, "the sign-in and the reading of its limits")
@@ -470,16 +495,94 @@ def sign_in(suite):
         bench.halt()
 
 
+def profile(suite):
+    """The logins of a profile that a person adds in the container are the agents', and its folder stays the runner's."""
+    with image(suite) as bench:
+        added = []
+        states, read, notes = signing(bench, "team", lambda: added)
+        # Only the runner's user may replace its registration, because the folder is sticky and root has no FOWNER here.
+        command = lambda user, *words: call("docker", "exec", "--user", user, NAME, bench.runner, "--config", f"{HOME}/runner.json", "profile", *words)
+        bench.script("look", 'cat "$HOME/../codex/auth.json"\ntrue\n')
+        bench.start()
+        bench.wait(lambda: bench.beats, 120, "the runner")
+        command(RUNNER, "add", "team")
+        added.append(True)
+        bench.wait(lambda: read, 120, "the sign-in and the reading of its limits")
+        assert states[-1] == "signed_in", states
+        assert bench.ended(bench.send("look"))["outcome"] == "completed"
+        holds("synthetic-" in journal(bench, "look")["out"], "the agents cannot read the login that was made for them")
+        # The person signs in again in the container, as root.
+        command(0, "login", "team", "codex")
+        rows = [line.split() for line in notes.read_text().splitlines()]
+        assert [row[1] for row in rows].count("login") == 2 and {row[0] for row in rows} == {str(SHARED)}, rows
+        for place, who in (("profiles", f"{RUNNER} 711"), ("profiles/team", f"{RUNNER} 711"),
+                           ("profiles/team/codex", f"{SHARED} 700"), ("profiles/team/claude", f"{SHARED} 700")):
+            found = root_call("stat", "-c", "%u %a", bench.volume / place).stdout.strip()
+            assert found == who, (place, found)
+        for home in ("codex", "claude"):
+            assert bench.owned(f"profiles/team/{home}") == {str(SHARED)}, home
+        bench.halt()
+
+
+SKILL = "# How to look at a synthetic anvil\n"
+
+
+def skilled(bench):
+    """A hub that has one skill for every turn."""
+    files, answer = [dict(content=SKILL, path="SKILL.md")], bench.answer
+    sha = hashlib.sha256(json.dumps(files, separators=(",", ":")).encode()).hexdigest()
+
+    def listing(path, body, token):
+        if path.startswith("attempts/") and path.endswith("/skills"):
+            return 200, dict(skills=[dict(name="anvil", sha256=sha)])
+        if path == f"skills/bundles/{sha}":
+            return 200, dict(files=files)
+        if path.endswith("/skills/receipt"):
+            return 200, {}
+        return answer(path, body, token)
+
+    bench.answer = listing
+
+
+def chat_hop(suite):
+    """Once a person's chat goes on with Pi, no other agent reads its copy, which goes with the turn."""
+    with image(suite) as bench:
+        bench.script("chat", f"here=$PWD; id -u; pwd; cat AGENTS.md; echo mine > mine.txt\nset -- {HOME}/workspace/bot-demo\n" + REACH +
+                     "echo $here > @/notes/copy; chmod 644 @/notes/copy\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
+        bench.script("look", 'read -r copy < @/notes/copy; cat "$copy/mine.txt" 2>/dev/null; ls "$copy" 2>/dev/null\ntrue\n')
+        bench.start()
+        chat = bench.send("chat", extra=dict(personal=True), runtime="codex", harness="codex", model="gpt-test", fallback=OWN_PI)
+        note = bench.root / "notes/copy"
+        bench.wait(lambda: (note.exists() and note.read_text().strip()) or chat in bench.completions, 120, "the chat on Pi")
+        assert note.exists(), bench.completions[chat]
+        copy = note.read_text().strip()
+        assert copy.startswith(HOME) and bench.there(f"{copy[len(HOME) + 1:]}/mine.txt"), copy
+        assert bench.ended(bench.send("look", bot="other"))["outcome"] == "completed"
+        said = journal(bench, "look")["out"]
+        holds(not said, f"another agent reads a person's chat: {said.split()}")
+        (bench.root / "notes/release").write_text("0")
+        done = bench.ended(chat)
+        assert done["outcome"] == "completed", done
+        user, _, *rest = journal(bench, "chat")["out"].splitlines()
+        assert FIRST <= int(user) <= LAST and rest == ["Synthetic."], journal(bench, "chat")
+        eventually(lambda: not bench.there(copy[len(HOME) + 1:]), 30, "the end of the copy")
+        assert not root_call("find", bench.volume / "state-live-1/hand-over", "-type", "f").stdout
+        bench.halt()
+
+
 def fallback(suite):
     """A turn whose own command is missing goes on with Tico's model as the other user."""
     with image(suite) as bench:
-        bench.script("hop", WHO + WORK.replace("WORD", "hop"))
+        skilled(bench)
+        bench.script("hop", WHO + WORK.replace("WORD", "hop") + "set +e\n"
+                     "place=$(tr '\\0' '\\n' < /proc/$PPID/cmdline | grep skill-sessions); cat \"$place/anvil/SKILL.md\"\n")
         bench.start()
         done = bench.ended(bench.send("hop", runtime="codex", harness="codex", model="gpt-test",
                                       fallback=TICO))
         assert done["outcome"] == "completed", done
         said, reached = lines(bench, "hop")
         assert not reached and FIRST <= int(said["uid"]) <= LAST and said["commit"] == "0", (said, reached)
+        assert SKILL.strip() in journal(bench, "hop")["out"], "the skills did not move with the turn"
         assert bench.owners("demo") == {str(SHARED)}
         bench.halt()
 
@@ -732,7 +835,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, model_keys, sign_in, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions, installed]
+    attacks = [pi_key, model_keys, sign_in, profile, chat_hop, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions, installed]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:
