@@ -1138,6 +1138,9 @@ priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run
 priv fn tree_finish(folder: str, access: FolderAccess, ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     let env = access.env.clone()
     let run = string(ask, "id")
+    // The identifier is also part of Git's rebase command below. Only the
+    // runner's bounded set of letters, digits, periods, dashes and underscores.
+    if !identifier(run) { return "invalid run for task publication" }
     let folders: Vec<str> = []
     if !flag(ask, "stateless") { for name in ["memory", "knowledge"] { if is_folder("$folder/$name") { folders.push(name.clone()) } } }
     if !folders.is_empty() {
@@ -1160,11 +1163,16 @@ priv fn tree_finish(folder: str, access: FolderAccess, ask: std.json.Value) -> s
     if folder_upstream(folder, env).is_empty() { return "" }
     if (folder_count(folder, env, ["@{u}..HEAD"]) ?? 0) == 0 { return "" }
     if !access.problem.is_empty() || !work_git_for(folder, env, ["fetch", "--quiet"], 45).ok { return "fetch failed" }
-    if (folder_count(folder, env, ["HEAD..@{u}"]) ?? 0) == 0 { return "" }
+    // The remote might already contain some or all of the local commits.
+    // Never amend a published commit, a merge, or a dirty index.
+    if (folder_count(folder, env, ["@{u}..HEAD"]) ?? 0) == 0 { return "" }
     if (folder_count(folder, env, ["--merges", "@{u}..HEAD"]) ?? 1) != 0 { return "" }
     let state = work_git_for(folder, env, ["status", "--porcelain", "--untracked-files=no"], 15)
     if !state.ok || !state.out.trim().is_empty() { return "" }
-    let moved = folder_move(folder, env, "rebase", ["rebase", "--quiet", "@{u}"], 60)
+    // Even without remote progress a bot can have made its own commits.
+    // Keep a previous run's attribution and avoid duplicating memory trailers.
+    let stamp = "/usr/bin/git -c trailer.ifexists=doNothing commit --quiet --amend --no-edit --trailer 'Tico-Run: $run'"
+    let moved = folder_move(folder, env, "rebase", ["rebase", "--quiet", "--exec", stamp, "@{u}"], 60)
     if moved.ok { return "" }
     if moved.late { return "git timed out" }
     let _ = work_git_for(folder, env, ["rebase", "--abort"], 30)

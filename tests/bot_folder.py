@@ -761,6 +761,31 @@ def publish_at_once(place):
     assert {"d.md", "e.md", "f.md"} <= set(place.git("ls-tree", "--name-only", "main:memory", cwd=place.remote).split())
 
 
+def publish_trailers(place):
+    place.task("t-1")
+    path = place.projects / "sessions/bot-ops/t-1"
+    def publish():
+        return request(place, "publish", folder=str(path), task="t-1", name="Ops")
+    def messages():
+        return place.git("log", "--format=%B", "main", cwd=place.remote)
+    place.commit(path, "first.txt", "one", "First task")
+    place.commit(path, "second.txt", "two", "Already attributed\n\nTico-Run: earlier")
+    said = publish()
+    log = messages()
+    assert log.count("Tico-Run: run-1") == 1 and log.count("Tico-Run: earlier") == 1, (said, log)
+    assert "First task\n\nTico-Run: run-1" in log
+    head = place.git("rev-parse", "main", cwd=place.remote)
+    publish()
+    assert place.git("rev-parse", "main", cwd=place.remote) == head
+    place.commit(path, "third.txt", "three", "Concurrent task")
+    (path / "memory/learned.md").write_text("learned\n")
+    place.elsewhere("another.txt", "elsewhere")
+    said = publish()
+    log = messages()
+    assert log.count("Tico-Run: run-1") == 3 and log.count("Tico-Run: earlier") == 1, (said, log)
+    assert "Concurrent task\n\nTico-Run: run-1" in log
+
+
 def publish_task(place):
     place.task("t-1")
     path = place.projects / "sessions/bot-ops/t-1"
@@ -1382,7 +1407,7 @@ def install_boundary(place):
 
 def main():
     failed = []
-    for case in (install_boundary, pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, earlier_work, make_room, heal, killed, full_disk):
+    for case in (install_boundary, pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, publish_trailers, clone, earlier_work, make_room, heal, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
