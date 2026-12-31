@@ -51,6 +51,7 @@ PY
 mapfile -t params < "$result/parameters"
 export WORKER="${params[0]}" CODEX="${params[1]}" RUN="${params[2]}"
 bash "$driver/ci/cloud-builds.sh"
+python3 -B "$driver/ci/cloud-observations.py"
 for folder in "$RUNNER_TEMP"/builds/*; do
     mkdir -p "$result/${folder##*/}"
     cp "$folder/build.json" "$result/${folder##*/}/"
