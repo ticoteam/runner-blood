@@ -27,7 +27,7 @@ CUTS = [
     ("src/isolation/users.c", "!fchmod(dir, 0700);\n    close(dir);\n    return ok;\n}\n\nstatic int open_projects",
      "!fchmod(dir, 0777);\n    close(dir);\n    return ok;\n}\n\nstatic int open_projects", 1),
     ("src/accounts/claude_key.blood", 'if usage_runtime(t.real.harness) != "claude" || flag(', "if flag(", 1),
-    ("src/accounts/claude_key.blood", "claude_key(shared_projects(projects))", "claude_key(projects)", 1),
+    ("src/accounts/claude_key.blood", "claude_key(shared_projects(projects))", "claude_key(if is_present(\"$projects/secrets\") { projects.clone() } else { shared_projects(projects) })", 1),
     # In the image: whose a login is that a person starts in Tico.
     ("src/bot_users.blood", "    let was = Local.act(CHECK_USER)\n    if there", '    let was = Local.act("")\n    if there', 1),
     # Whom the runner publishes an agent's old commits as.
@@ -47,7 +47,7 @@ CUTS = [
     # The look through /tmp and the job user's folder, after a job and before the next.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
     ("src/jobs/keeper.blood", 'KEEP_ALONE: str = r#"chmod', 'KEEP_ALONE: str = r#"exit 0; chmod', 1),
-    ("src/jobs/keeper.blood", "!(quiet && keep_tidied(mut k))", "!(quiet || !quiet)", 1),
+    ("src/jobs/keeper.blood", "!k.user.is_empty() && !keep_emptied(mut k)", "!k.user.is_empty() && k.id.is_empty()", 1),
 ]
 
 for name, old, new, times in CUTS:

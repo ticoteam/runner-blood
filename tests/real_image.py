@@ -166,7 +166,7 @@ class Image(Bots):
 
 # A `codex` that notes whose it is each time, and keeps its login as the real one does.
 CODEX = r"""#!/usr/bin/env -S python3 -I
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 kept, words = home / "auth.json", sys.argv[1:]
@@ -201,7 +201,10 @@ elif "app-server" in words and "--out" not in words:
             said = dict(account=dict(type="chatgpt", email="codex@acme.example", planType="pro"), requiresOpenaiAuth=True)
         if ask["method"] == "account/rateLimits/read":
             keep("synthetic-renewed")
-            said = dict(rateLimits=dict(limitId="codex", planType="pro", primary=dict(usedPercent=12, windowDurationMins=300)))
+            now = int(time.time())
+            said = dict(rateLimits=dict(limitId="codex", planType="pro",
+                                        primary=dict(usedPercent=12, windowDurationMins=300, resetsAt=now + 3600),
+                                        secondary=dict(usedPercent=37, windowDurationMins=10080, resetsAt=now + 3 * 86400)))
         print(json.dumps(dict(id=ask["id"], result=said)), flush=True)
 else:
     raise SystemExit(2)
@@ -416,7 +419,7 @@ def model_keys(suite):
             holds(not reached, f"a turn on {name} {reached}")
             assert key == (f"key={KEY}" if name == "claude" else "key=none"), f"{name} has the wrong key"
         assert KEY not in bench.said()
-        root_call(*CLOSED, bench.volume / "workspace/secrets")
+        root_call(*CLOSED, bench.volume / "workspace/secrets/new")
         bench.halt()
 
 

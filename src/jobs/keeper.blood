@@ -67,6 +67,7 @@ priv const KEEP_GIT: str = r#"exec 2>&1; exec git "$@""#
 
 // How a keeper ends whose user cannot be cleaned.
 priv const KEEP_DIRTY: u8 = 3
+priv const KEEP_LOOKS: u64 = 6
 
 priv struct Keep {
     id: str
@@ -368,12 +369,26 @@ priv fn keep_tidied(mut k: Keep) -> bool needs { Local } {
     left == 0
 }
 
-priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe, std.sys.Process } {
-    let swept = keep_sweep(k)
-    if !k.user.is_empty() {
-        // Its folder keeps this user from the next job until all of it is gone.
-        if !swept || !keep_tidied(mut k) { return false }
+// Whether this user is free of all but its job. After a kill of the runner the
+// keeper from before ends the user's processes too, and so a cleaning of this
+// one. That is over in seconds, so one failure is no answer yet.
+priv fn keep_emptied(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe, std.sys.Process } {
+    for look in 0..KEEP_LOOKS {
+        let until = if look == 0 { 0 } else { keep_now() + 1000 }
+        while !k.quit && keep_now() < until {
+            keep_hear(mut k)
+            let _ = Local.wait(250000, 250000)
+        }
+        if k.quit { return false }
+        if keep_sweep(k) && keep_tidied(mut k) { return true }
     }
+    false
+}
+
+priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe, std.sys.Process } {
+    // Its folder keeps this user from the next job until all of it is gone.
+    if k.user.is_empty() { let _ = keep_sweep(k) }
+    else if !keep_emptied(mut k) { return false }
     let gone = true
     // An earlier start may have run as the other user of the two.
     let lent = k.lent
@@ -796,7 +811,7 @@ priv fn keep_job(mut k: Keep) -> u8
     }
     if !ours {
         // The last job of this user may have left something that nobody could delete.
-        if !k.user.is_empty() && !(quiet && keep_tidied(mut k)) {
+        if !k.user.is_empty() && !keep_emptied(mut k) {
             keep_note("it did not start as ${k.user}, because that user still has something of an earlier job")
             return KEEP_DIRTY
         }
