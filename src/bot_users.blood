@@ -125,7 +125,7 @@ priv fn turn_shares(t: Turn) -> bool needs { Local } {
 priv fn turn_apart(t: Turn) -> bool { !t.place.maker.is_empty() && t.place.folder.starts_with("/") }
 
 // Such a folder is one user's at a time and is opened to nobody.
-priv fn pass_words(t: Turn, from: str, to: str) -> Vec<str> needs { Local } {
+priv fn copy_words(t: Turn, from: str, to: str) -> Vec<str> needs { Local } {
     ["hand-over", "${Local.users_number(from)}", "${Local.users_number(to)}", "0", t.place.folder.clone()]
 }
 
@@ -141,8 +141,8 @@ priv fn hand_step(mut run: RealRun, t: Turn, to: str, now: u64) -> str needs { L
         if turn_apart(t) {
             let maker = t.place.maker.clone()
             let other = if maker == own { t.bot.clone() } else { own.clone() }
-            back = pass_words(t, other, maker)
-            words = if to == maker { back.clone() } else { pass_words(t, maker, other) }
+            back = copy_words(t, other, maker)
+            words = if to == maker { back.clone() } else { copy_words(t, maker, other) }
         } else {
             let paths = turn_checkouts(t)
             paths.push(t.place.folder.clone())
