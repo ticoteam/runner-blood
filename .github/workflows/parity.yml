@@ -1,0 +1,20 @@
+name: Runner compatibility
+on:
+  push:
+    branches: [mchusma/runner-parity]
+    paths-ignore: ['docs/**', '*.md']
+permissions: {}
+jobs:
+  capacity:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    runs-on: tico-public-8cpu-x64
+    timeout-minutes: 3
+    steps:
+      - name: Check the platform before testing runner compatibility
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = self-hosted
+          uname -sm
+          grep -qw avx2 /proc/cpuinfo
+          clang --version
+          pkg-config --modversion sqlite3 libcurl
