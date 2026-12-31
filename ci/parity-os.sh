@@ -12,6 +12,7 @@ export PYTHONPATH="$PWD/tests"
 python3 -B -c 'import real_os; real_os.hosted()'
 unset PYTHONPATH
 runner="${RUNNER_TEMP:?}/runner"
+export BLOOD_RUNNER="$runner"
 blood build --release runner.main -o "$runner"
 failed=()
 for name in turns service git disk files identity; do
