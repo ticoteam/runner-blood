@@ -35,16 +35,38 @@ assert not (home / "runner.json").exists()
 bot = home / "workspace/bot-demo"
 bot.mkdir(parents=True)
 (bot / "AGENTS.md").write_text("Synthetic.\\n")
+# Simulate permissive files inherited from an older volume.
+state = home / "state-live-1"
+state.mkdir(mode=0o700)
+legacy = home / "workspace/secrets/legacy"
+legacy.mkdir(parents=True)
+legacy.chmod(0o755)
+for marker in (state / "fixture-note", legacy / "fixture-note"):
+    marker.write_text("Synthetic.\\n")
+    marker.chmod(0o644)
 """
 CHECK = """
 import json
+import stat
 from pathlib import Path
 home = Path("/home/runner")
 file = home / "runner.json"
+state = home / "state-live-1"
+secrets = home / "workspace/secrets"
 assert (home / ".tico-two-user-layout").is_file() and not list(home.glob(".enroll.*"))
-for path, mode in [(file, 0o600), (home / "state-live-1", 0o700), (home / "workspace/secrets", 0o700)]:
-    info = path.stat()
-    assert (info.st_uid, info.st_gid, info.st_mode & 0o777) == (10002, 10002, mode), (path, info)
+# Bots traverse state/users to reach their own homes. Only the supervisor
+# can list either directory or read its registry and inherited private files.
+for path, mode in [(state, 0o711), (state / "users", 0o711),
+                   (file, 0o600), (state / "bot-users", 0o600), (state / "fixture-note", 0o600),
+                   (secrets, 0o700), (secrets / "legacy", 0o700), (secrets / "legacy/fixture-note", 0o600)]:
+    info = path.lstat()
+    kind = stat.S_ISREG if mode == 0o600 else stat.S_ISDIR
+    assert kind(info.st_mode), (path, info)
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (10002, 10002, mode), (path, info)
+for child in state.iterdir():
+    info = child.lstat()
+    if child.name != "users" and not stat.S_ISLNK(info.st_mode):
+        assert info.st_uid == 10002 and not (info.st_mode & 0o077), (child, info)
 config = json.loads(file.read_text())
 assert config["runner_id"] == "live-1" and config["self_update"] is False
 assert config["projects_dir"] == str(home / "workspace")
@@ -169,7 +191,9 @@ def run(docker, temp, tag, stack):
         event = json.loads(row)
         assert event["code"] == 0, event
         uid, gid, caps, home = event["out"].split()
-        assert 10100 <= int(uid) <= 10163 and gid == "10002" and int(caps, 16) == 0 and home != HOME, event
+        # Blood assigns Pi a persistent per-bot UID from SHARED_RANGE.
+        assert 20000 <= int(uid) <= 20999 and gid == "10002" and int(caps, 16) == 0, event
+        assert home == f"{HOME}/state-live-1/users/.tico-demo/home", event
         docker("exec", hub, "touch", "/tmp/stopped")
         assert docker("wait", hub) == "0"
     except Exception:

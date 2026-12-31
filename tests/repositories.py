@@ -104,7 +104,8 @@ class API(BaseHTTPRequestHandler):
             status, answer = 200, dict(token=LENT, repositories=hub.lends if hub.lends is not None else [r["full_name"] for r in hub.listed])
         elif path == "tasks/offline/worktrees":
             status, answer = 200, dict(link_id="offline-link", path="tasks/offline/site", branch="tico/offline", state="pending")
-        elif path == "tasks/offline/links/offline-link":
+        elif path == "tasks/offline/links/offline-link" and self.command == "PATCH":
+            hub.link_reports.append(body)
             status = 200
         elif path == "runner-credential-migration":
             status, answer = 200, dict(bots=[])
@@ -135,6 +136,10 @@ class API(BaseHTTPRequestHandler):
 
     do_POST = do_GET
 
+    def do_PATCH(self):
+        assert self.path == "/api/v2/tasks/offline/links/offline-link"
+        self.do_GET()
+
 
 def serve(kind, **more):
     server = ThreadingHTTPServer(("127.0.0.1", 0), kind)
@@ -160,7 +165,7 @@ class World:
         context.load_cert_chain(root / "tls.pem", root / "tls.key")
         self.github.socket = context.wrap_socket(self.github.socket, server_side=True)
         proxy = serve(Proxy, behind=self.github.server_port)
-        self.hub = serve(API, listed=[], lends=None, beats=[], bots=[])
+        self.hub = serve(API, link_reports=[], listed=[], lends=None, beats=[], bots=[])
         self.env = dict(HOME=str(root / "home"), PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9",
                         HTTPS_PROXY=f"http://127.0.0.1:{proxy.server_port}", https_proxy=f"http://127.0.0.1:{proxy.server_port}",
                         GIT_SSL_CAINFO=str(root / "tls.pem"))
@@ -466,6 +471,8 @@ def mirrors(world):
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     row = json.loads(result.stdout)
+    report = world.hub.link_reports[-1]
+    assert report["checkout_state"] == "ready" and report["state"] == "present" and not report["setup_pending"], report
     assert "local mirror" in row["warning"] and len(world.github.asked) == requests, row
     assert world.git("rev-parse", "HEAD", cwd=Path(row["workspace_path"])) == tip
     assert world.git("rev-parse", "origin/HEAD", cwd=base) == tip
