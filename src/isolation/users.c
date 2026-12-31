@@ -526,9 +526,24 @@ static int bot_writes(const struct stat *info) {
     return dev_users_foreign(info->st_uid) || info->st_uid == NO_USER || (info->st_mode & 0002) || ((info->st_mode & 0020) && theirs);
 }
 
-/* 1 when no bot can change or replace what is at this path. Each folder on the
- * way counts. In a sticky one only the owner of an entry can take it away, so
- * that is enough on the way, and not for the folder that is asked about. */
+/* Each folder on the way to this resolved path counts. In a sticky one only the
+ * owner of an entry can take it away, so that is enough on the way. `whole`
+ * asks more of the last one: no bot may add an entry to it either. */
+static int safe_way(char *full, int whole) {
+    struct stat info;
+    for (size_t at = 0, end = strlen(full); at <= end; ++at) {
+        if (at < end && (full[at] != '/' || !at)) continue;
+        char kept = full[at];
+        full[at] = 0;
+        int found = !lstat(full, &info);
+        full[at] = kept;
+        if (!found || (bot_writes(&info) && ((whole && at == end) || !(info.st_mode & S_ISVTX) || !S_ISDIR(info.st_mode) || dev_users_foreign(info.st_uid) || info.st_uid == NO_USER))) return 0;
+    }
+    return 1;
+}
+
+/* 1 when no bot can change or replace what is at this path, nor a link that
+ * leads there. */
 int32_t dev_users_safe(const char *path, size_t n) {
     char name[PATH_MAX], full[PATH_MAX];
     struct stat info;
@@ -536,14 +551,22 @@ int32_t dev_users_safe(const char *path, size_t n) {
     if (!n || n >= sizeof name || memchr(path, 0, n)) return 0;
     memcpy(name, path, n);
     name[n] = 0;
-    if (!realpath(name, full)) return 0;
-    for (size_t at = 0, end = strlen(full); at <= end; ++at) {
-        if (at < end && (full[at] != '/' || !at)) continue;
-        char kept = full[at];
-        full[at] = 0;
-        int found = !lstat(full, &info);
-        full[at] = kept;
-        if (!found || (bot_writes(&info) && (at == end || !(info.st_mode & S_ISVTX) || !S_ISDIR(info.st_mode) || dev_users_foreign(info.st_uid) || info.st_uid == NO_USER))) return 0;
+    if (!realpath(name, full) || !safe_way(full, 1)) return 0;
+    for (size_t at = 1, slash = 0; at <= n; ++at) {
+        if (at < n && name[at] != '/') continue;
+        char kept = name[at];
+        name[at] = 0;
+        int link = !lstat(name, &info) && S_ISLNK(info.st_mode);
+        name[at] = kept;
+        if (link) {
+            if (dev_users_foreign(info.st_uid) || info.st_uid == NO_USER) return 0;
+            kept = name[slash];
+            name[slash] = 0;
+            int ok = realpath(slash ? name : *path == '/' ? "/" : ".", full) && safe_way(full, 0);
+            name[slash] = kept;
+            if (!ok) return 0;
+        }
+        slash = at;
     }
     return 1;
 }

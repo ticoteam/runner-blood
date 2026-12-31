@@ -832,6 +832,26 @@ def installed_command(suite):
         bench.halt()
 
 
+def tools_link(suite):
+    """Nothing is installed behind a link that an agent made, because it could lead somewhere else a moment later."""
+    with bots(suite) as bench:
+        npm, shared, there = bench.root / "bin/npm", bench.root / "shared", bench.root / "there"
+        npm.write_text(STAND_IN_NPM.replace("@", str(bench.root)))
+        npm.chmod(0o755)
+        root_call("install", "-d", "-m", "0755", there, there / "tools")
+        root_call("install", "-d", "-m", "1777", shared)
+        bench.start()
+        bench.ready()
+        bench.halt()
+        as_agent(bench, "demo", 'ln -s "$1" "$2"\n', there, shared / "link")
+        bench.setup = lambda: dict(runtime="codex", harness="codex", model="gpt-5.6")
+        bench.start(TICO_TOOLS_DIR=str(shared / "link/tools"))
+        refused = lambda: f"the agents could change what is in {shared}/link/tools" in bench.said()
+        bench.wait(lambda: refused() or npm_users(bench), 150, "the install")
+        holds(refused() and not npm_users(bench), "the runner installs behind an agent's link")
+        bench.halt()
+
+
 def health_browser(suite):
     """The browser that Health tries runs as a user that is no agent and not root."""
     with bots(suite) as bench:
@@ -885,7 +905,7 @@ if __name__ == "__main__":
     checks = [deleted_number, shared_browser, named_pipe, start_pipe, own_sign_in, model_keys, key_elsewhere, planted_key,
               old_commit, git_crowd, swept_tree,
               watch_link, watch_state, health_reader, healed_folder, restored_work,
-              cleared_link, cleared_pipe, installed_command, health_browser, told_errors]
+              cleared_link, cleared_pipe, installed_command, tools_link, health_browser, told_errors]
     if not unprotected:
         # A runner whose own folder is open to others does not start at all, so there is nothing to take out here.
         checks.append(own_notes)

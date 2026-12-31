@@ -528,7 +528,8 @@ def installs(suite):
             temps = disk.path / "temps"
             tools, old, npm_cache = temps / "pip-tools", temps / "pip-build-old", temps / "npm-cache"
             temps.mkdir()
-            (bench.work / "tasks").mkdir()
+            # The tasks of the agent, which has a folder of its own under real_apart.py.
+            ((bench.work / "bot-demo").parent / "tasks").mkdir()
             npm = bench.root / "bin/npm"
             npm.write_text(NPM.replace("@/disk", str(disk.path)).replace("@", str(bench.root)))
             npm.chmod(0o755)

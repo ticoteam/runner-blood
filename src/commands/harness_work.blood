@@ -569,6 +569,9 @@ priv fn install_answer(ask: std.json.Value) -> std.json.Value needs { Local, std
     let state = std.sys.Fs.resolve(".") ?? ""
     let refused = users_begin(string(ask, "projects"), "")
     if !refused.is_empty() { return work_error(refused) }
+    // In Tico's image they lie in the agents' home, where whatever is made first
+    // is its maker's. One that an agent made is refused like any other.
+    if kind != "check" && Local.users_on() != 0 && folder_there(tools) == (std.path.parent(tools) ?? "") { let _ = try std.sys.Fs.create_dir_mode(tools, 493) }
     if kind != "check" && Local.users_safe(folder_there(tools)) != 1 { return work_error("the agents could change what is in $tools, so nothing is done there") }
     if !tools_quiet() { return work_error("a program of an earlier install could not be stopped") }
     if !lent_back(tools, state) { return work_error("an install that was cut off could not be removed") }
