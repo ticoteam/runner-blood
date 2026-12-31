@@ -636,6 +636,7 @@ def check_turn(root, hub, models, state, wait):
     assert Path(start["cwd"]) == root / "work/bot-demo", "a turn works in its bot's own folder"
     # Tools that ask nobody find what this bot was lent, and never the owner's own token.
     assert env.pop("GH_TOKEN") == env.pop("GITHUB_TOKEN") == GIT_TOKEN
+    assert env["TICO_GITHUB_BOT"] == "demo" and env["TICO_TURN_PATH"] == env["PATH"]
     assert env["TICO_GITHUB_REPOSITORY"] == "Acme/One" and "TICO_GITHUB_OTHER_TOKEN" not in env, env
     # The turn starts with no other secret it can ask for.
     shown = json.dumps(start | {"marker": ""})

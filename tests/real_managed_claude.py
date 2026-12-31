@@ -29,6 +29,10 @@ def peer(root):
     if (MANAGED / "managed-mcp.json").exists() and {"--strict-mcp-config", "--mcp-config"} & set(flags):
         print("You cannot dynamically configure MCP servers when an enterprise MCP config is present", file=sys.stderr)
         raise SystemExit(1)
+    if "--resume" in flags and "--fork-session" not in flags:
+        assert "--name" not in flags, flags
+    else:
+        assert flags.count("--name") == 1 and flags[flags.index("--name") + 1] == "Tico demo", flags
     assert flags.count("--permission-mode") == 1, flags
     mode = flags[flags.index("--permission-mode") + 1]
     with (root / "starts").open("a") as log:

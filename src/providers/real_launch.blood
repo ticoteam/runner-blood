@@ -39,6 +39,7 @@ priv struct RealTurn {
     // What puts the program under this computer's turn limits, if anything.
     limits: str = ""
     banner_key: str = ""
+    names_claude: bool = false
     run: RealRun = RealRun {}
     vars: Map<str, str> = []
     names: Vec<str> = []
@@ -423,10 +424,11 @@ priv fn real_find(mut pool: Pool, mut real: RealTurn, now: u64) needs { Local, s
 priv fn banner_identity(program: str) -> str needs { std.sys.Fs } {
     let path = std.sys.Fs.resolve(program) catch { std.sys.IoError { .. } => return program.clone() }
     let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return program.clone() }
-    "$path:${stat.dev}:${stat.inode}:${stat.len}"
+    "$path:${stat.dev}:${stat.inode}:${stat.len}:${stat.changed.ns}:${stat.modified.ns}"
 }
 
 priv fn real_version(mut real: RealTurn, banner: str) {
+    real.names_claude = real.harness == "claude-code" && claude_can_name(banner)
     let why = runner.catalog.version_problem(real.harness, banner, .Null)
     if why.is_empty() { real.stage = "compose" } else { real_fail(mut real, why, true) }
 }

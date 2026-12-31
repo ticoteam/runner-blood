@@ -94,6 +94,8 @@ priv fn claude_limits(mut t: Turn, company: str) needs { Local, std.sys.Fs } {
     if !t.real.active || t.provider.harness != "claude-code" { return }
     let cwd = if page_request(t.attempt) { "" } else { t.real.folder.clone() }
     let policy = claude_policy(company, t.real.vars, cwd)
+    // This appears in a process listing. Never use a private task title.
+    t.provider.claude_name = if t.real.names_claude && identifier(t.bot) { "Tico ${t.bot}" } else { "" }
     t.provider.claude_mode = policy.mode.clone()
     t.provider.claude_company_mcp = policy.company_mcp
 }
@@ -203,4 +205,33 @@ test "a turn passes no servers and no strict flag where the organization names t
         claude_limits(mut other, "$root/company")
         assert !other.provider.claude_company_mcp && turn_servers(other).servers.contains("tico")
     }
+}
+
+// A wrapper may print its own, much newer, version before Claude's.
+priv fn claude_can_name(banner: str) -> bool {
+    for line in banner.lines() {
+        let words = std.text.split_whitespace(std.text.ascii_lower_str(line))
+        if words.len() < 3 { continue }
+        for i in 2..words.len() {
+            if words[i-1] != "(claude" || words[i] != "code)" { continue }
+            let (plain, _) = cut_at(words[i-2], "+")
+            let (release, _) = cut_at(plain, "-")
+            let parts = release.split(".")
+            if parts.len() != 3 { continue }
+            let valid = true
+            for part in parts {
+                let number: Option<u64> = try std.num.parse_u64(part)
+                if number.is_none() { valid = false }
+            }
+            if valid { return runner.catalog.release_from(release, 2, 1, 76) }
+        }
+    }
+    false
+}
+
+test "a session name needs a supporting version of Claude Code itself" {
+    assert !claude_can_name("wrapper 8.2.3\n2.1.75 (Claude Code)")
+    assert !claude_can_name("2.1.999")
+    assert claude_can_name("2.1.76 (Claude Code)")
+    assert claude_can_name("wrapper 0.1.0\n2.1.200-beta.2+build (Claude Code)")
 }
