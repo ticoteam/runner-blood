@@ -69,7 +69,7 @@ priv fn keep_commit(folder: str, place: str, env: Vec<str>, extras: Vec<str>) ->
     for name in [index.clone(), "$index.lock", more.clone(), "$more.lock", list.clone()] { let _ = try std.sys.Fs.remove(name) }
     // The bot can put a pipe in its place, and nobody would ever write to that.
     let .Some(bytes) = bot_bytes("$place/index", KEEP_INDEX) else { return .None }
-    std.sys.Fs.write(index, bytes) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Fs.write(index, bytes.view_of().to_vec()) catch { std.sys.IoError { .. } => return .None }
     let within = env.clone()
     within.push("GIT_INDEX_FILE=$index")
     let .Some(head) = keep_git(folder, env, ["rev-parse", "HEAD"]) else { return .None }
