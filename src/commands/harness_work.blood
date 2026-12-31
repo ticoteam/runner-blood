@@ -117,6 +117,7 @@ priv fn harness_users(pool: Pool, jobs: JobPool, accounts: AccountHost, checkup:
     for saved in pool.children { let _ = used.insert(saved.session.harness.clone()) }
     for r in checkup.runs { let _ = used.insert(r.harness.clone()) }
     if checkup.offers.run.child.is_some() { let _ = used.insert("claude-code") }
+    if checkup.limits.talk.run.child.is_some() { let _ = used.insert("codex") }
     if !pool.reaping.is_empty() || !pool.wakes.is_empty() || !pool.tails.is_empty() || jobs.prompts.running || account_busy(accounts) {
         for id in runner.catalog.harnesses() { let _ = used.insert(id.clone()) }
     }
@@ -138,6 +139,22 @@ priv fn harness_settle(mut host: HarnessHost, mut checkup: Checkup, now: u64) ->
         changed = true
     }
     changed
+}
+
+// Before the accounts' own look. A command that the owner turned off is not
+// signed in with a key, so no key is taken before the owner's choices are
+// known. True when the report reads differently now.
+priv fn harness_keys(host: HarnessHost, mut real: RealAccounts, mut checkup: Checkup, now: u64) -> bool {
+    if !host.work.on || host.closed { return false }
+    real.unsure = !host.asked || !runner.commands.harness_loaded(host.tools)
+    let off = runner.commands.harness_unused(host.tools)
+    if off == real.keyless { return false }
+    // One that is on again gets its key now.
+    real.claude.due = now
+    real.key.due = now
+    real.keyless = off.clone()
+    checkup.keyless = off
+    true
 }
 
 // One look between other work, right after harness_tick.

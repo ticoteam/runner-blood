@@ -673,6 +673,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     if live { bridge.drain.limit_ms = std.num.min<u64>(number(config, "drain_timeout_seconds", 0), 86400) * 1000 }
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || flag(config, "claim_work")
+    if live && claims_open { company_open(mut harnesses.company, checkup.base.registration) }
     let outage = Outage {}
     let room = true
     // A container is stopped to be replaced, and its supervisor waits for it.
@@ -755,7 +756,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let shut = bridge.closing && !releases.closed
         if !shut && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, mut active)
+            key_used(mut accounts.real.key, negotiation.clock.snapshot, string(config, "runner_id"), at / 1000)
+            if harness_keys(harnesses, mut accounts.real, mut checkup, at / 1000) { beat_at = 0 }
             if account_tick(mut accounts, word, port, at / 1000, mut scratch) { beat_at = 0 }
+            if live && own_logins_tick(mut checkup, mut accounts.real, mut harnesses, mut windows, string(config, "default_profile")) { beat_at = 0 }
             while !accounts.invalidated.is_empty() {
                 if accounts.invalidated.try_remove(0) is .Some(slot) {
                     let parts = slot.split(":")
@@ -808,6 +812,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if !clones.runs.is_empty() { idle_since = at }
             names_tick(mut pool.care, port, at / 1000, mut scratch)
             if checkup_tick(mut checkup, port, at / 1000, signing, word, mut scratch) { beat_at = 0 }
+            pool.claude_login = checkup.found.lookup("claude-code") ?? ""
             // The first report waits for the first answers, and so does leaving.
             if !checkup_settled(checkup, at / 1000) { idle_since = at }
         }
@@ -953,6 +958,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let usage = usage_readiness(mut windows, prepared, config, list)
                 let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
                 harness_remember(mut harnesses, ready)
+                harnesses.company.grants = checkup.grants.clone()
                 if flag(field(config, "synthetic"), "observe_bridge") {
                     let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
                 }
@@ -1192,9 +1198,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-            for probe in checkup.runs { watch_run(probe.run) }
+            for probe in checkup.runs {
+                watch_run(probe.run)
+                watch_run(probe.talk.run)
+            }
             watch_run(checkup.offers.run)
+            watch_run(checkup.limits.talk.run)
             watch_run(harnesses.work.run)
+            if harnesses.company.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             for t in recovering {
                 if t.confirmation.handle is .Some(transfer) { Local.watch_transfer(transfer) }
                 if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }

@@ -824,6 +824,22 @@ pub fn harness_off(host: HarnessTools, id: str) -> bool {
     false
 }
 
+pub fn harness_offs(host: HarnessTools) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in host.entries { if entry.choice == .Some(false) { ids.push(entry.id.clone()) } }
+    ids
+}
+
+// Turned off, and no bot here needs it. Nothing before the assignments were
+// read.
+pub fn harness_unused(host: HarnessTools) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in host.entries { if entry.tool.off { ids.push(entry.id.clone()) } }
+    ids
+}
+
+pub fn harness_loaded(host: HarnessTools) -> bool { host.loaded }
+
 // Whether a turn would find an executable now. None when the fixture does not
 // describe the tool.
 pub fn harness_found(host: HarnessTools, id: str) -> Option<bool> {
@@ -1323,6 +1339,7 @@ test "owner choices keep needed harnesses and remove nothing before assignments 
     assert !host.entries[1].tool.wanted && host.entries[1].tool.off
     // Needed or not, neither may take a company fallback.
     assert harness_off(host, "claude-code") && harness_off(host, "codex") && !harness_off(host, "pi")
+    assert harness_offs(host) == ["claude-code", "codex"] && harness_unused(host) == ["codex"]
     harness_choose(mut host, json("{}"))
     assert host.entries[1].tool.wanted && !host.entries[1].tool.off
     assert !harness_off(host, "claude-code") && !harness_off(host, "codex")

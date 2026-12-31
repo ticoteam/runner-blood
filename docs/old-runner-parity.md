@@ -28,8 +28,17 @@ These two are on `ai-commands`.
 
 | What was missing | What a user would notice | How common | Test |
 | --- | --- | --- | --- |
-| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`, unit tests in `harness_update.blood` and `harness_work.blood` |
+| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`; `real_hub.py`, cases `an_ai_turned_off_…`; unit tests in `harness_update.blood` and `harness_work.blood` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | `real_tools.py`, unit tests in `claude_offers.blood` |
+
+## Needed, and built on `logins`
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | `real_hub.py`, case `company_fallback_for_a_spent_login`; unit tests in `company_fallback.blood` |
+| A key for Claude from Tico, the computer or the environment | A provider that is paid by key shows as signed out | Some companies | `real_hub.py`, case `computer_key_signs_claude_in`; `full_providers_login.py`; unit tests in `claude_key.blood` |
+| Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | `real_hub.py`, case `accounts_have_names_and_an_ended_login_shows`; unit tests in `own_account.blood` |
+| "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | `real_hub.py`, case `usage_is_read_when_asked`; unit tests in `refresh_reports.blood` and `real_refresh.blood` |
 
 ## Needed, and built on other branches
 
@@ -39,7 +48,7 @@ These two are on `ai-commands`.
 | Sizes of session folders, and removing old ones | Merged |
 | Crash reports, a full disk, a trial of a new version with a way back | Merged |
 | Removing an account from a computer | Merged |
-| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself does not sign Codex in |
+| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
@@ -47,12 +56,8 @@ These two are on `ai-commands`.
 
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
-| The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | M | `fallback.rs:94,571`; `harness_live.blood:346,561` |
 | `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, has no access | Common | M | `gitcred.rs:528`; `gitcred.blood`, `git_environment` |
-| API keys set on the company, computer or environment for other providers than Codex | A provider that is paid by key shows as signed out | Some companies | M | `launch.rs:138`, `signin.rs:478`; `real_env.blood:7`, `real_signin.blood:89` |
 | Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
-| Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | M | `accounts.rs:75,418`; `checkup.blood`, `check_reply` |
-| "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | M | `subscription_refresh.rs:141-311`; `account_bridge.blood:180` |
 | `upload` and `copy` in the live browser | Those two actions are refused | Occasional | M | `host.rs:573,608`; `browser_bridge.blood` |
 | Tools, mail request and warnings from `bot.yaml` | Declared tools are ignored, and Health does not say that a configuration differs | Occasional | M | `perbot.rs:28`, `readiness.rs:1108`; `real_mcp.blood:93` |
 | A person's own Codex tool servers stay out of a bot's turn | A bot gets tools that nobody gave it, and starts more slowly | Computers with a personal Codex | S-M | `hosts/codex.rs:225`; `codex.blood:71` |

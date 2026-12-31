@@ -306,8 +306,10 @@ class Hub(Quiet):
             return 200, {}
         if path == "runner-logins":
             return 200, dict(logins=[])
-        if path == "runner-model-credentials?runtime=codex":
+        if path in ("runner-model-credentials?runtime=codex", "runner-model-credentials?runtime=claude"):
             return 200, dict(credentials=[])
+        if path == "runner-subscription-refreshes":
+            return 200, dict(refreshes=[])
         if path == "runner-credential-imports":
             return 200, dict(imports=[])
         if path == "runner-credential-grants":
