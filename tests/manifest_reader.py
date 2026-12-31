@@ -88,19 +88,65 @@ def check(root):
     row = one(None, rules=rules, settings=json.dumps(dict(permissions=dict(deny=["Bash(gh pr merge:*)", "Bash(gh repo delete)", "Read(x)"]))))
     assert (row["lines"], row["denies"], row["denied"]) == (3, ["gh pr merge", "gh repo delete"], ["gh pr merge"]), row
 
-    # A link that leaves the folder is not followed, and a huge value is left out.
+    # A link that leaves the folder is not followed. An oversized primary file never selects the legacy one.
     outside = root / "outside.yaml"
     outside.write_text(json.dumps(dict(name="other")))
     folder = root / "bot-link"
     folder.mkdir()
     (folder / "bot.yaml").symlink_to(outside)
     assert "manifest" not in look(folder)[str(folder)]
-    row = one(dict(name="big", tools=[dict(service="x" * 2000)] * 60))
-    assert row["manifest"]["name"] == "big" and row["manifest"]["tools"] is None, "a huge list was reported"
+    folder = root / "oversized"
+    folder.mkdir()
+    (folder / "bot.yaml").write_bytes(b"x" * 1048577)
+    (folder / "employee.yaml").write_text(json.dumps(dict(name="legacy", tools=[dict(service="legacy", mcp=dict(url=base))])))
+    assert look(folder)[str(folder)]["manifest"] == {"file_too_large": True}
+    (folder / "bot.yaml").write_bytes(json.dumps(dict(name="primary")).encode().ljust(1048576, b" "))
+    assert look(folder)[str(folder)]["manifest"]["name"] == "primary"
+    row = one(dict(watchers=[dict(name="long", run="x" * 51000)]))["manifest"]
+    assert row["watchers"] is None and row["watchers_limited"]
+    row = one(dict(name="big", tools=[dict(service="x" * 2000)] * 60))["manifest"]
+    assert row["name"] == "big" and row["tools"] == [dict(service="x" * 100)] * 30
+
+    # Readiness uses 30 named rows. A turn still needs a server after row 64,
+    # even if a long note or unrelated metadata exceeds the payload budget.
+    late = dict(service="later", env="K", note="do not copy", value=KEY,
+                mcp=dict(url=base + "/late", headers={"Authorization": "Bearer ${K}"}))
+    late_clean = dict(service="later", env="K", mcp=dict(clean=dict(
+        url=base + "/late", transport="http", headers={"Authorization": "Bearer ${K}"})))
+    ordinary = [dict(service=f"name-{i}") for i in range(64)]
+    row = one(dict(access=ordinary + [late]))["manifest"]
+    assert row["tools"] == ordinary[:30] and row["turn_servers"] == [late_clean] and KEY not in json.dumps(row)
+    row = one(dict(tools=ordinary + [dict(service="bad", mcp=dict(url=base + "/" + KEY)), late]))["manifest"]
+    assert row["tools"] == ordinary[:30] and row["turn_servers"] == [late_clean] and KEY not in json.dumps(row)
+    row = one(dict(tools=[dict(service="big", note="x" * 51000), late]))["manifest"]
+    assert row["tools"] == [dict(service="big", note="x" * 500), dict(late_clean, note="do not copy")]
+    assert row["turn_servers"] == [late_clean]
+    assert "servers_limited" not in row and KEY not in json.dumps(row)
+
+    bounded = dict(service="a" * 101, identity="b" * 301, env="C" * 100, can=["d" * 50] * 21,
+                   projects=["f" * 110] * 21, comment="g" * 210, secret=KEY, api_key="private", password="private",
+                   headers={"ignore": KEY}, note="https://ana:word@acme.example", token="private")
+    row = one(dict(tools=[bounded] + [{}] * 64))["manifest"]
+    assert row["tools"] == [dict(service="a" * 100, identity="b" * 300, env="C" * 100, can=["d" * 40] * 20,
+                                 projects=["f" * 100] * 20, comment="g" * 200, note="https://acme.example")]
+
+    endpoints = [dict(service=f"tool-{n}", identity=f"person-{n}", mcp=dict(url=base + f"/server/{n}")) for n in range(65)]
+    row = one(dict(tools=endpoints))["manifest"]
+    assert row["tools"] == [dict(service=e["service"], identity=e["identity"], mcp=dict(clean=dict(
+        url=e["mcp"]["url"], transport="http"))) for e in endpoints[:30]]
+    assert row["servers_limited"] and len(row["turn_servers"]) == 64
+    assert row["turn_servers"][-1]["service"] == "tool-63"
+    for entry in endpoints[:20]:
+        entry["mcp"]["headers"] = {f"X-{n}": "x" * 490 for n in range(10)}
+    row = one(dict(tools=endpoints[:20]))["manifest"]
+    assert row["servers_limited"] and 0 < len(row["turn_servers"]) < 20
+    assert row["tools_limited"] and len(row["tools"]) == 20
+    assert len(json.dumps(row["tools"])) + len(json.dumps(row["turn_servers"])) <= 50000
+
     if REAL:
         bomb = "a0: &a0 [x, x]\n" + "".join(f"a{n}: &a{n} [*a{n-1}, *a{n-1}]\n" for n in range(1, 40)) + "tools: [{service: *a39}]\nname: *a39\n"
         row = one(bomb)
-        assert row["manifest"]["tools"] is None and row["manifest"]["name"] == "?", str(row)[:500]
+        assert row["manifest"]["tools"] == [] and row["manifest"]["name"] == "?", str(row)[:500]
         assert one("name: ops\ntools:\n  - service: docs\n    can: [yes]\n    since: 2026-01-01\n")["manifest"]["tools"] == [
             dict(service="docs", can=[True], since="2026-01-01")]
 

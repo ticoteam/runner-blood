@@ -63,7 +63,13 @@ priv fn folder_warnings(entry: std.json.Value, id: str, signed: bool) -> Vec<str
     }
     let lines = child(entry, "instruction_lines").as_u64() ?? 0
     if lines > 150 { said.push("AGENTS.md is $lines lines; keep current rules under 150 and move dated history to memory/decisions.md") }
-    let tools = declared_list(child(entry, "manifest"))
+    let declaration = child(entry, "manifest")
+    if yes(declaration, "file_too_large") { said.push("The bot manifest exceeds 1 MiB and could not be read") }
+    if yes(declaration, "watchers_limited") { said.push("Watchers exceed the reader limit of 50,000 encoded characters") }
+    if yes(declaration, "tools_limited") { said.push("Some tool details exceed the reader limit of 50,000 encoded characters") }
+    if yes(declaration, "servers_limited") { said.push("Some MCP servers exceed the reader limit of 64 servers or 50,000 encoded characters") }
+    let compact = child(declaration, "turn_servers")
+    let tools = if compact.is_array() { compact } else { declared_list(declaration) }
     for i in 0..tools.len() {
         let server = child(child(at(tools, i), "mcp"), "clean")
         if !server.is_object() { continue }
@@ -127,4 +133,14 @@ test "a bot.yaml may name the bot, its slug, its original or what its folder was
     assert !same_manifest("id-1", cfg, decode(r#"{"name":"desk-0123"}"#)) && !same_manifest("id-1", cfg, .Str("unreadable"))
     assert !same_manifest("id-1", cfg, decode(r#"{"runtime":"pi"}"#)) && !same_manifest("id-1", cfg, decode(r#"{"model":"n"}"#))
     assert folder_named_from("bot-desk", "desk") && !folder_named_from("bot-desk-abc", "desk") && !folder_named_from("bot-desktop", "desk")
+}
+
+test "the heartbeat explains an oversized tool report or manifest" {
+    let entry = decode(r#"{"manifest":{"tools":null,"tools_limited":true}}"#)
+    let warnings = folder_warnings(entry, "codex", false)
+    assert warnings.len() == 1 && warnings[0].contains("reader limit")
+    let large = decode(r#"{"manifest":{"file_too_large":true}}"#)
+    assert folder_warnings(large, "codex", false)[0].contains("1 MiB")
+    let many = decode(r#"{"manifest":{"watchers_limited":true,"servers_limited":true}}"#)
+    assert folder_warnings(many, "codex", false).len() == 2
 }

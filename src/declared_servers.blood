@@ -79,9 +79,14 @@ priv fn declared_servers(real: RealTurn, mut gaps: Vec<ServerGap>) -> Vec<ToolSe
 priv fn declared_known(mut w: BotWords, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
     t.real.declared = .Null
     t.real.unread_file = false
+    t.real.servers_limited = false
+    t.real.manifest_too_large = false
     if page_request(t.attempt) { return true }
     let folder = real_folder(t)
-    if folder.is_empty() || !names_server(folder) { return true }
+    if folder.is_empty() { return true }
+    let scan = manifest_scan(folder)
+    t.real.manifest_too_large = scan == "large"
+    if scan != "mcp" { return true }
     if t.real.declared_by == 0 { t.real.declared_by = now + DECLARED_WAIT }
     if w.python.is_empty() { w.python = words_python() }
     // Every task of a bot has a folder of its own, and most are gone by now.
@@ -92,18 +97,31 @@ priv fn declared_known(mut w: BotWords, mut t: Turn, now: u64) -> bool needs { L
     let answered = words_read(w, folder, words_stamp(folder), now)
     if !answered && !w.python.is_empty() && now < t.real.declared_by { return false }
     t.real.unread_file = !answered || word.again > 0
-    t.real.declared = field(field(word.value, "manifest"), "tools")
+    let manifest = field(word.value, "manifest")
+    t.real.servers_limited = flag(manifest, "servers_limited")
+    t.real.manifest_too_large = flag(manifest, "file_too_large")
+    t.real.declared = manifest_server_entries(manifest)
     true
 }
 
-priv fn names_server(folder: str) -> bool needs { Local, std.sys.Fs } {
+priv fn manifest_server_entries(manifest: std.json.Value) -> std.json.Value {
+    let compact = field(manifest, "turn_servers")
+    if compact.is_array() { compact } else { field(manifest, "tools") }
+}
+
+priv fn manifest_scan(folder: str) -> str needs { Local, std.sys.Fs } {
     for name in ["bot.yaml", "employee.yaml"] {
         let path = "$folder/$name"
         if !is_present(path) { continue }
-        let text = bot_text(path) ?? ""
-        return text.contains("mcp")
+        let resolved = std.sys.Fs.resolve(path) ?? ""
+        if (try std.sys.Fs.lstat(resolved)) is .Ok(info) {
+            if info.kind == .File && info.len > 1048576 { return "large" }
+        }
+        let .Some(bytes) = bot_bytes(path, 1048576) else { return "" }
+        let text = bytes.to_str() ?? ""
+        return if text.contains("mcp") { "mcp" } else { "" }
     }
-    false
+    ""
 }
 
 priv fn declared_sample() -> RealTurn {
@@ -149,4 +167,20 @@ test "a declared server whose key the hub keeps is reached through the hub or na
     assert json(found.config).len() == 1 && found.problems.len() == 1 && found.problems[0].ends_with("in Library > Apps > Docs")
     assert through_tool("https://a.example.evil/x", "https://a.example", "p").is_empty() && through_tool("https://a.example", "", "p").is_empty()
     assert through_tool("https://a.example/", "https://a.example", "p/") == "p/" && through_tool("https://a.example?x", "https://a.example", "p") == "p/?x"
+}
+
+test "a compact turn declaration survives an oversized report and a limit is visible" {
+    let declaration = json(r#"{"tools":[{"service":"ordinary"}],"tools_limited":true,"turn_servers":[{"service":"late","mcp":{"clean":{"url":"https://example.invalid/mcp","transport":"http"}}}]}"#)
+    let real = RealTurn { active: true, declared: manifest_server_entries(declaration) }
+    let accepted = real_servers(real, "claude-code")
+    assert accepted.problems.is_empty() && json(accepted.config).len() == 1
+    real.servers_limited = true
+    let partial = real_servers(real, "claude-code")
+    assert partial.config == accepted.config && partial.problems.len() == 1
+    assert partial.problems[0].contains("reader limit")
+}
+
+test "a turn reports an oversized manifest without inventing any declared server" {
+    let report = real_servers(RealTurn { active: true, manifest_too_large: true }, "claude-code")
+    assert report.config.is_empty() && report.problems.len() == 1 && report.problems[0].contains("1 MiB")
 }

@@ -34,6 +34,8 @@ priv struct RealTurn {
     declared: std.json.Value = .Null
     declared_by: u64 = 0
     unread_file: bool = false
+    servers_limited: bool = false
+    manifest_too_large: bool = false
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
     program: str = ""
@@ -254,18 +256,16 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         }
         if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"
-        let pending = false
-        for plan in t.real.offers {
-            if string(plan, "runtime") == runtime && flag(plan, "activate") { pending = true }
+        if real_pending_plan(t, runtime).is_object() {
+            real_ask(mut t.real, "credential-runtime?subscription_runtime=$runtime", "activate", now)
         }
-        if pending { real_ask(mut t.real, "credential-runtime?subscription_runtime=$runtime", "activate", now) }
         return true
     }
     if t.real.stage == "activate" {
         let .Some(reply) = fetch_step(mut t.real.run, now) else { return false }
         let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
         if !body.is_object() && real_again(mut t.real, reply, "plan", now) { return false }
-        if !fetch_ok(reply) || !real_activated(mut t.real, runtime, body) {
+        if !fetch_ok(reply) || !real_activated(mut t, runtime, body) {
             real_fail(mut t.real, "Automatic fallback subscription could not be activated", false)
             return true
         }
@@ -343,17 +343,43 @@ priv fn real_ask(mut real: RealTurn, path: str, stage: str, now: u64) needs { Lo
     real.stage = stage.clone()
 }
 
-priv fn real_activated(mut real: RealTurn, runtime: str, body: std.json.Value) -> bool {
+// A pending fallback can be named only on the claim. Its first grant read
+// need not include it. Ask only at this runtime's hop, even on a retry.
+priv fn real_pending_plan(t: Turn, runtime: str) -> std.json.Value {
+    if routed_account(t.attempt) || flag(t.attempt, "attempt_credential_required") { return .Null }
+    for plan in rows(field(t.attempt, "subscriptions")) {
+        if string(plan, "runtime") == runtime && flag(plan, "activate") { return plan.clone() }
+    }
+    for plan in t.real.offers {
+        if string(plan, "runtime") == runtime && flag(plan, "activate") { return plan.clone() }
+    }
+    .Null
+}
+
+priv fn real_activated(mut t: Turn, runtime: str, body: std.json.Value) -> bool {
     if !flag(body, "subscription_activated") { return false }
-    for i in 0..real.offers.len() {
-        if string(real.offers[i], "runtime") != runtime { continue }
-        for row in rows(field(body, "subscriptions")) {
-            if string(row, "runtime") != runtime || flag(row, "activate") || string(row, "value").is_empty() ||
-                string(row, "id") != string(real.offers[i], "id") { continue }
-            real.offers[i] = row.clone()
-            return true
+    let expected = string(real_pending_plan(t, runtime), "id")
+    if !plan_identifier(expected) { return false }
+    for row in rows(field(body, "subscriptions")) {
+        if string(row, "runtime") != runtime || flag(row, "activate") || string(row, "value").is_empty() ||
+            string(row, "id") != expected { continue }
+        // Keep the delivered value in memory only. The claim used by the
+        // usage and pool selectors needs just its pending marker cleared.
+        let plans = rows(field(t.attempt, "subscriptions"))
+        for i in 0..plans.len() {
+            if string(plans[i], "runtime") != runtime || string(plans[i], "id") != expected || !flag(plans[i], "activate") { continue }
+            let ready = without_field(plans[i], "activate")
+            plans[i] = move ready
+            t.attempt = command_row(t.attempt, "subscriptions", json(std.json.encode(plans)))
+            break
         }
-        return false
+        let offers: Vec<std.json.Value> = []
+        for offer in t.real.offers {
+            if string(offer, "runtime") != runtime { offers.push(offer.clone()) }
+        }
+        offers.push(row.clone())
+        t.real.offers = move offers
+        return true
     }
     false
 }
@@ -1017,11 +1043,31 @@ test "a lost credential read is asked again for a minute and a refused one is no
 }
 
 test "an activation must return the plan that was offered" {
-    let real = RealTurn { active: true, offers: rows(json(r#"[{"id":"one","runtime":"codex","activate":true}]"#)) }
+    let t = real_sample("codex")
+    t.real.offers = rows(json(r#"[{"id":"one","runtime":"codex","activate":true}]"#))
     let other = json(r#"{"subscription_activated":true,"subscriptions":[{"id":"two","runtime":"codex","value":"v"}]}"#)
-    assert !real_activated(mut real, "codex", other)
+    assert !real_activated(mut t, "codex", other)
     let same = json(r#"{"subscription_activated":true,"subscriptions":[{"id":"one","runtime":"codex","value":"v"}]}"#)
-    assert real_activated(mut real, "codex", same) && string(real.offers[0], "value") == "v"
+    assert real_activated(mut t, "codex", same) && string(t.real.offers[0], "value") == "v"
+}
+
+test "a fallback named only in the claim waits for its own confirmed activation" {
+    let t = real_sample("claude-code")
+    let claim = json(r#"{"subscriptions":[{"id":"one","runtime":"codex","activate":true},{"id":"two","runtime":"antigravity","activate":true}]}"#)
+    t.attempt = real_claim(claim).0
+    t.real.offers = rows(json(r#"[{"id":"main","runtime":"claude","value":"primary"}]"#))
+    assert real_pending_plan(t, "claude").is_null()
+    assert string(real_pending_plan(t, "codex"), "id") == "one"
+    let denied = json(r#"{"subscription_activated":false,"subscriptions":[{"id":"one","runtime":"codex","value":"sample"}]}"#)
+    assert !real_activated(mut t, "codex", denied)
+    let other = json(r#"{"subscription_activated":true,"subscriptions":[{"id":"two","runtime":"codex","value":"sample"}]}"#)
+    assert !real_activated(mut t, "codex", other)
+    assert t.real.offers.len() == 1 && flag(turn_plan(t.attempt, "codex"), "activate")
+    assert real_activated(mut t, "codex", command_row(denied, "subscription_activated", .Bool(true)))
+    assert real_pending_plan(t, "codex").is_null() && !t.attempt.encode().contains("sample")
+    assert flag(real_pending_plan(t, "antigravity"), "activate")
+    let (plan, found) = real_plan(t, "codex")
+    assert found && string(plan, "value") == "sample" && string(t.real.offers[0], "id") == "main"
 }
 
 test "a required payer must match the claim and cannot be replaced" {

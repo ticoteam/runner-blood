@@ -26,20 +26,25 @@ priv struct StateFile {
 priv struct StateNote {
     // Too much to keep is not taken back.
     kept: bool = true
+    // Older notes have no identity. A new one must never rewind a
+    // replacement checkout that happens to have the same watcher name.
+    folder_key: str = ""
     files: Vec<StateFile> = []
 }
 
 // An unreadable folder is different from an empty one. Only the latter
 // authorizes removing every newly created state file during recovery.
 priv fn state_read(folder: str) -> Option<StateNote> needs { Local, std.sys.Fs } {
-    let note = StateNote {}
+    let directory = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return .None }
+    if directory.kind != .Dir { return .None }
+    let note = StateNote { folder_key: "${directory.dev}:${directory.inode}" }
     let size: u64 = 0
     let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
     for item in entries {
         let path = "$folder/${item.name}"
         let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
         if !(stat.kind is .File) { continue }
-        if stat.len > WATCH_STATE - size || note.files.len() >= 1000 { return .Some(StateNote { kept: false }) }
+        if stat.len > WATCH_STATE - size || note.files.len() >= 1024 { return .Some(StateNote { kept: false }) }
         let .Some(data) = bot_bytes(path, WATCH_STATE - size) else { return .None }
         size += data.len()
         note.files.push(StateFile { name: item.name.clone(), data: std.enc.base64_str(data.view_of(), .Standard) })
@@ -51,6 +56,9 @@ priv fn state_read(folder: str) -> Option<StateNote> needs { Local, std.sys.Fs }
 // can be retried from the same note, even after a second interruption.
 priv fn state_back(folder: str, note: StateNote) -> bool needs { std.sys.Fs } {
     if !note.kept { return note.files.is_empty() }
+    let directory = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return false }
+    if directory.kind != .Dir { return false }
+    if !note.folder_key.is_empty() && note.folder_key != "${directory.dev}:${directory.inode}" { return false }
     let names: Set<str> = Set.new()
     let size: u64 = 0
     for file in note.files {
@@ -81,7 +89,8 @@ priv fn previous_watch(page: str) -> Option<StateNote> needs { Local } {
     let text = raw.to_str() catch { std.Malformed { .. } => return .None }
     let body = json(text)
     if !(field(body, "kept") is .Bool(_)) || !field(body, "files").is_array() { return .None }
-    let note = std.json.decode<StateNote>(text) catch { std.json.Bad { .. } => return .None }
+    if (try body.get("folder_key")) is .Err(_) { body = command_row(body, "folder_key", .Str("")) }
+    let note = std.json.decode<StateNote>(body.encode()) catch { std.json.Bad { .. } => return .None }
     .Some(note)
 }
 
@@ -102,6 +111,7 @@ test "a report that did not arrive takes the program's state back" {
         std.sys.Fs.write_durable("$root/new", "more", .Stable)?
         let note = std.json.decode<StateNote>(text)?
         assert note.kept && note.files.len() == 1
+        assert !state_back("$root/deeper", note) && std.sys.Fs.exists("$root/deeper/before.json")?
         assert state_back(root, note)
         assert std.sys.Fs.read_text("$root/seen")? == "one" && !std.sys.Fs.exists("$root/new")? && std.sys.Fs.exists("$root/deeper")?
         assert state_back(root, StateNote { kept: false })

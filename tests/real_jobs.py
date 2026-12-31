@@ -304,7 +304,7 @@ def importers_run_where_the_hub_wants_them(company):
     computer.start()
     began = eventually(lambda: notes("close-calls", "start"), 60, "the Close import did not start")[0]
     assert began[2] == ["-m", "runner_support", "--config", str(computer.config)], began
-    assert began[3] is None and began[4] == str(real_hub.SOURCE), began
+    assert began[3] is None and began[4] == str(real_hub.runner_root(computer.runner)), began
     assert not notes("importers", "start"), "an importer runs that nobody asked for"
     hub.call("POST", "meeting-importers/zoom", dict(enabled=True, runner_id=computer.id))
     eventually(lambda: notes("importers", "start"), 30, "the importers did not start")

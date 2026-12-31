@@ -39,6 +39,36 @@ priv fn run_end(limit: RunLimit, loan: RelayLoan, start: u64) -> u64 {
     if loan.stage == "open" && loan.ends > 0 { std.num.min<u64>(end, loan.ends) } else { end }
 }
 
+// An unanswered start may have reached the hub. Resolve it before
+// returning the turn, even if the model lease expired in the meantime.
+priv fn gateway_expired(t: Turn, now: u64) -> bool {
+    !t.uncertain_start && t.loan.stage == "open" && t.loan.ends != 0 && now >= t.loan.ends
+}
+
+priv fn gateway_stop(db: runner.storage.Db, mut t: Turn, now: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let limit = run_limit(field(t.attempt, "config"))
+    let capped = key_ends_first(limit, t.loan, now)
+    let reason = std.json.encode(if capped { GATEWAY_LIMIT.clone() } else { limit.name.clone() })
+    t.outcome = "failed"
+    t.text = "Tico Gateway run time limit reached; start a new attempt to continue with its current key"
+    t.over = true
+    record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], now * 1000)?
+}
+
+test "a gateway lease that expired during preparation cannot start a provider" {
+    let t = real_sample("codex")
+    assert !gateway_expired(t, RELAY_DAY)
+    t.loan = RelayLoan { stage: "open", ends: RELAY_RUN }
+    assert !gateway_expired(t, RELAY_RUN - 1)
+    assert gateway_expired(t, RELAY_RUN)
+    t.uncertain_start = true
+    assert !gateway_expired(t, RELAY_DAY)
+    t.uncertain_start = false
+    t.admitted = true
+    assert gateway_expired(t, RELAY_DAY)
+}
+
 test "a run on the gateway's key ends before the key and says so only past a day" {
     let lent = RelayLoan { stage: "open", ends: 1000 + RELAY_RUN }
     let long = run_limit(json(r#"{"max_run_minutes":2880}"#))

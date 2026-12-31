@@ -15,13 +15,18 @@ import real_tools as tools
 
 def main():
     runner, role, shard = Path(sys.argv[1]).resolve(strict=True), sys.argv[2], int(sys.argv[3])
-    assert role in ("old", "rust", "blood") and 1 <= shard <= 5
+    assert role in ("old", "rust", "blood") and 1 <= shard <= 6
     failures = []
     old = Path(sys.argv[4]).resolve(strict=True) if shard == 5 else None
     if shard < 5:
         cases = list(hub.CASES)[shard - 1::4]
-    else:
+    elif shard == 5:
         cases = list(tools.CASES)
+    else:
+        # Import last. The jobs driver replaces the hub case list with its
+        # own, including the oversized event omitted by the Rust workflow.
+        import real_jobs
+        cases = list(real_jobs.real_hub.CASES)
     assert cases and len({case.__name__ for case in cases}) == len(cases)
 
     def run(batch, binary, other=None, direction=""):

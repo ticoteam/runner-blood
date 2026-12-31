@@ -127,6 +127,127 @@ def short(value, limit):
     return json.loads(''.join(out))
 
 
+# The hub matches both service and identity when reconciling requests.
+# Reserve these first, then pack validated servers for the turn, then
+# optional display fields. Both lists share the same serialized size cap.
+SCOPE = ("database channels channel project projects mailbox mailboxes sites site repo repos repositories "
+         "org organization workspace account region domain domains calendars folders drive drives bucket "
+         "buckets table tables dataset datasets collections read_only org_read max_rows timeout_seconds "
+         "read_preference").split()
+PRIVATE = re.compile(r'(?:^|_)(?:secrets?|passwords?|passwd|passphrases?|tokens?|api_?keys?|private_keys?|authorization|bearer|credentials?)(?:_|$)')
+PASSWORD = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', re.I)
+
+
+def display(value, size):
+    if not isinstance(value, (str, float, int)):
+        return ''
+    word = ('yes' if value else 'no') if isinstance(value, bool) else str(value)
+    word = ' '.join(PASSWORD.sub(r'\1', word).split())
+    folded = word.lower()
+    if secret(word) or any(marker in folded for marker in ('sk-', 'ghp_', 'github_pat_', 'bearer ', 'xoxb-',
+                                                           'xoxp-', '-----begin ', 'password=', 'token=')):
+        return ''
+    return ''.join(c for c in word if c >= ' ' and c != '\x7f')[:size]
+
+
+def display_fields(entry):
+    if entry.get('vault') == 'hub':
+        yield 'vault', 'hub'
+    yield 'env', display(entry.get('env'), 100)
+    if 'mcp' in entry:
+        mcp = entry['mcp']
+        if 'problem' in mcp:
+            mcp = dict(problem=display(mcp['problem'], 270) or 'invalid server declaration')
+        yield 'mcp', mcp
+    verbs = entry.get('can')
+    if isinstance(verbs, str):
+        verbs = [verbs]
+    if isinstance(verbs, list):
+        yield 'can', [v for v in (display(item, 40) for item in verbs[:20]) if v]
+    yield 'note', display(entry.get('note'), 500)
+    reserved = {'service', 'identity', 'can', 'env', 'note', 'mcp', 'scope', 'vault', 'headers', 'value'}
+    extra = (k for k in entry if isinstance(k, str) and k not in reserved and k not in SCOPE and
+             re.fullmatch(r'[a-z][a-z0-9_]{0,39}', k) and not PRIVATE.search(k))
+    count = 0
+    for keys in (SCOPE, extra):
+        for key in keys:
+            raw = entry.get(key)
+            if isinstance(raw, list):
+                value = [v for v in (display(item, 100) for item in raw[:20]) if v]
+            else:
+                value = display(raw, 200)
+            if value:
+                yield key, value
+                count += 1
+                if count == 20:
+                    return
+
+
+def wire_size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def declarations(entries):
+    if len(entries) <= 64:
+        tools = short([tool(e) for e in entries if isinstance(e, dict)], 50000)
+        if tools is not None:
+            return dict(tools=tools)
+    report, details, servers, limited = [], [], [], False
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        service = display(raw.get('service'), 100) if len(report) < 30 else ''
+        if not service and not raw.get('mcp'):
+            continue
+        if service:
+            entry = tool(raw)
+            row = dict(service=service)
+            identity = display(raw.get('identity'), 300)
+            if identity:
+                row['identity'] = identity
+            report.append(row)
+            details.append(entry)
+        else:
+            entry = tool({key: raw[key] for key in ('service', 'env', 'mcp', 'vault') if key in raw})
+        if not entry.get('mcp', {}).get('clean'):
+            continue
+        if len(servers) == 64:
+            limited = True
+            if len(report) == 30:
+                break
+            continue
+        server_row = dict(mcp=entry['mcp'])
+        for key in ('service', 'env'):
+            if isinstance(entry.get(key), str):
+                server_row[key] = entry[key]
+        if entry.get('vault') == 'hub':
+            server_row['vault'] = 'hub'
+        servers.append(server_row)
+    packed = []
+    left = 50000 - wire_size(report) - 2
+    for entry in servers:
+        size = wire_size(entry) + (2 if packed else 0)
+        if size > left:
+            limited = True
+            continue
+        packed.append(entry)
+        left -= size
+    kept = dict(tools=report, turn_servers=packed)
+    for row, entry in zip(report, details):
+        for key, value in display_fields(entry):
+            if not value:
+                continue
+            size = wire_size({key: value})
+            if size <= left:
+                row[key] = value
+                left -= size
+            else:
+                kept['tools_limited'] = True
+    if limited:
+        kept['servers_limited'] = True
+    return kept
+
+
 def manifest(raw):
     try:
         found = yaml.safe_load(raw.decode())
@@ -136,9 +257,11 @@ def manifest(raw):
         kept = {name: text(found.get(name)) for name in ('name', 'runtime', 'model', 'harness')}
         tools = found.get('tools' if 'tools' in found else 'access')
         if isinstance(tools, list):
-            kept['tools'] = short([tool(entry) for entry in tools[:64] if isinstance(entry, dict)], 50000)
+            kept.update(declarations(tools))
         if found.get('watchers') is not None:
             kept['watchers'] = short(found['watchers'], 50000)
+            if kept['watchers'] is None:
+                kept['watchers_limited'] = True
         for name in ('mail', 'forward_to', 'outbound_send'):
             if name in found:
                 kept[name] = short(found[name], 8000)
@@ -166,26 +289,37 @@ def asked_for(rules, denies):
     return sorted(name for name in found if any((name + ' ').startswith(rule + ' ') for rule in denies if rule.startswith('gh')))
 
 
-def read(folder, *names):
+TOO_LARGE = object()
+
+
+def read(folder, *names, declaration=False):
     root = os.path.realpath(folder)
     for name in names:
         path = os.path.realpath(os.path.join(folder, name))
-        if path.startswith(root + os.sep) and os.path.isfile(path) and os.path.getsize(path) <= 1048576:
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            continue
+        if os.path.getsize(path) <= 1048576:
             with open(path, 'rb') as file:
-                return file.read(1048577)
+                data = file.read(1048577)
+            if len(data) <= 1048576:
+                return data
+        if declaration:
+            return TOO_LARGE
 
 
 for folder in sys.argv[1:]:
     row = dict(folder=folder)
     try:
-        raw = read(folder, 'bot.yaml', 'employee.yaml')
-        if raw is not None:
+        raw = read(folder, 'bot.yaml', 'employee.yaml', declaration=True)
+        if raw is TOO_LARGE:
+            row['manifest'] = dict(file_too_large=True)
+        elif raw is not None:
             row['manifest'] = manifest(raw)
         rules = (read(folder, 'AGENTS.md', 'AGENT.md') or b'').decode(errors='replace')
         row['lines'] = rules.count('\n') + (not rules.endswith('\n') and rules != '')
         denies = denied(read(folder, '.claude/settings.json') or b'')
         row.update(denies=short(denies, 2000) or [], denied=short(asked_for(rules, denies), 2000) or [])
-        print(json.dumps(row), flush=True)
+        print(json.dumps(row, ensure_ascii=False), flush=True)
     except OSError:
         pass
 "#

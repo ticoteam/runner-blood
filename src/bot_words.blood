@@ -165,7 +165,17 @@ priv fn words_take(mut w: BotWords, text: str, now: u64) -> bool {
     changed
 }
 
-priv fn declared_tools_in(value: std.json.Value) -> Vec<std.json.Value> { rows(field(field(value, "manifest"), "tools")) }
+// Only the named rows shown in readiness get a reachability check. A later
+// declaration belongs to the turn and never causes a background connection.
+priv fn declared_tools_in(value: std.json.Value) -> Vec<std.json.Value> {
+    let reported: Vec<std.json.Value> = []
+    for tool in rows(field(field(value, "manifest"), "tools")) {
+        if string(tool, "service").trim().is_empty() { continue }
+        reported.push(tool.clone())
+        if reported.len() == 30 { break }
+    }
+    reported
+}
 
 // A server that needs its key is not asked, for the key comes with a turn. One
 // whose key stays in the hub is asked without it, and refusing is an answer.
@@ -295,4 +305,12 @@ test "only a changed file has a folder read again" {
         words_look(mut w, folder, "", 3000)
         assert w.queue.len() == 1
     }
+}
+
+test "a turn-only declaration never adds a readiness probe" {
+    let tools: Vec<std.json.Value> = [.Null]
+    for i in 0..30 { tools.push(json("{\"service\":\"row-$i\"}")) }
+    tools.push(json(r#"{"service":"late","mcp":{"clean":{"url":"https://fixture.invalid/mcp"}}}"#))
+    let reported = declared_tools_in(json("{\"manifest\":{\"tools\":${std.json.encode(tools)}}}"))
+    assert reported.len() == 30 && string(reported[29], "service") == "row-29"
 }

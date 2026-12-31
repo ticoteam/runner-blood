@@ -252,8 +252,22 @@ priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs
 
 priv fn watch_stamp_of(path: str) -> str needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
-    if !(stat.kind is .File) || stat.len > 1048576 { return "" }
+    if !(stat.kind is .File) { return "" }
+    if stat.len > 1048576 { return "large" }
     "$path:${stat.dev}:${stat.inode}:${stat.len}:${stat.modified.ns}"
+}
+
+priv fn watch_declarations(manifest: std.json.Value) -> (Vec<WatchSpec>, str) {
+    if !manifest.is_object() { return ([], "bot.yaml cannot be read") }
+    if flag(manifest, "file_too_large") { return ([], "the bot manifest exceeds 1 MiB") }
+    if flag(manifest, "watchers_limited") { return ([], "watchers exceed the reader limit of 50,000 encoded characters") }
+    watch_specs(field(manifest, "watchers"))
+}
+
+test "ignored watchers say whether their file or their list was too large" {
+    assert watch_declarations(json(r#"{"file_too_large":true}"#)).1.contains("1 MiB")
+    assert watch_declarations(json(r#"{"watchers_limited":true}"#)).1.contains("50,000")
+    assert watch_declarations(json("{}")).1.is_empty()
 }
 
 // One changed declaration after another, by the reader that Health uses too.
@@ -264,8 +278,7 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
         if step == "waiting" { return }
         let said = if step == "done" && d.reader.code == 0 { json(real_run_text(d.reader).trim()) } else { json("null") }
         real_run_stop(mut d.reader)
-        let (specs, why) = watch_specs(field(field(said, "manifest"), "watchers"))
-        if !field(said, "manifest").is_object() { why = "bot.yaml cannot be read" }
+        let (specs, why) = watch_declarations(field(said, "manifest"))
         let bot = d.reading.clone()
         d.reading = ""
         // One that could not be asked is asked again.
@@ -277,9 +290,13 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
         // The bot can change the file, or put a pipe or a link in its place.
         let was = Local.act(bot)
         let stamp = watch_stamp_of(d.bots[i].manifest)
-        let text = if stamp.is_empty() || stamp == d.bots[i].stamp { "" } else { bot_text(d.bots[i].manifest) ?? "" }
+        let text = if stamp.is_empty() || stamp == "large" || stamp == d.bots[i].stamp { "" } else { bot_text(d.bots[i].manifest) ?? "" }
         Local.act_back(was)
         if stamp == d.bots[i].stamp { continue }
+        if stamp == "large" {
+            watch_take(mut d, bot, stamp, [], "the bot manifest exceeds 1 MiB")
+            continue
+        }
         if !text.contains("watchers") {
             watch_take(mut d, bot, stamp, [], "")
             continue
