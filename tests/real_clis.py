@@ -151,6 +151,9 @@ class Bench:
             (root / "bin" / name).chmod(0o755)
         (root / "bin" / COMMANDS[harness]).symlink_to(options.clis / COMMANDS[harness])
         (root / "bin/node").symlink_to(shutil.which("node"))
+        # Rust puts its interpreter's directory first on the turn PATH.
+        # Keep the fixture gh ahead of the VM's system gh for every role.
+        (root / "bin/python3").symlink_to("/usr/bin/python3")
         self.server = Quiet(("127.0.0.1", 0), Hub)
         self.server.bench = self
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -235,7 +238,7 @@ class Bench:
         env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9",
                    SHELL="/bin/bash", LANG="C.UTF-8", SSL_CERT_FILE=str(self.vendors.ca))
         if self.options.tico:
-            env.update(TICO_ROOT=str(self.options.tico), TICO_RUNNER_PYTHON="/usr/bin/python3")
+            env.update(TICO_ROOT=str(self.options.tico), TICO_RUNNER_PYTHON=str(self.root / "bin/python3"))
         self.log = (self.root / "run.log").open("a")
         self.process = subprocess.Popen([self.options.runner, "--config", self.config, "run"], cwd=self.root, env=env,
                                         stdout=self.log, stderr=self.log)
