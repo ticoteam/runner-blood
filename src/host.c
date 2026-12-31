@@ -1498,6 +1498,22 @@ static int checkout_dir(const char *path, size_t length) {
     return dir;
 }
 
+/* Ends a child that could not become its command. The turn shows what it says
+ * here. After a fork only calls that are safe in a signal handler may run. */
+static void not_started(int said, const char *step, int code) {
+    int why = errno, n = 0;
+    char number[12], line[96] = "The command could not be started: ";
+    do { number[n++] = (char)('0' + why % 10); why /= 10; } while (why && n < 11);
+    size_t used = strlen(line);
+    while (*step && used < 70) line[used++] = *step++;
+    memcpy(line + used, " failed, error ", 15);
+    used += 15;
+    while (n) line[used++] = number[--n];
+    line[used++] = '\n';
+    if (said >= 0) (void)!write(said, line, used);
+    _exit(code);
+}
+
 /* Start one prepared command in its own process group. Every pipe end closes
  * on exec except the child's three standard descriptors. */
 static int launch(struct child *c, int work, char *const *argv, char *const *env) {
@@ -1511,7 +1527,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
     (void)parent;
     pid_t pid = fork();
     if (pid == 0) {
-        if (setpgid(0, 0)) _exit(126);
+        if (setpgid(0, 0)) not_started(c->errors, "setpgid", 126);
 #ifdef __linux__
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
 #endif
@@ -1521,12 +1537,13 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         close(in[1]);
         close(out[0]);
         int nullfd = open("/dev/null", O_WRONLY);
-        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0)
+            not_started(c->errors, "dup2", 126);
         close(nullfd);
-        if (fchdir(work)) _exit(126);
+        if (fchdir(work)) not_started(2, "fchdir", 126);
         dev_files_back();
         execve(argv[0], argv, env);
-        _exit(127);
+        not_started(2, "execve", 127);
     }
     close(in[0]); close(out[1]);
     if (pid < 0) { close(in[1]); close(out[0]); return 0; }
@@ -1690,6 +1707,40 @@ int64_t dev_environment(uint8_t *out, size_t cap) {
     return (int64_t)used;
 }
 
+/* What the run loop said since it last looked, one line each. A burst that does
+ * not fit keeps its first lines, which name the cause. */
+static struct { size_t used; uint8_t text[65536]; } notes;
+static pthread_mutex_t notes_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void dev_note_line(const uint8_t *text, size_t n) {
+    if (n > 4096) n = 4096;
+    pthread_mutex_lock(&notes_lock);
+    if (n && n + 1 <= sizeof notes.text - notes.used) {
+        for (size_t i = 0; i < n; i++) {
+            uint8_t c = text[i];
+            notes.text[notes.used++] = c < 32 || c == 127 ? ' ' : c;
+        }
+        notes.text[notes.used++] = '\n';
+    }
+    pthread_mutex_unlock(&notes_lock);
+}
+
+uint64_t dev_noted_size(void) {
+    pthread_mutex_lock(&notes_lock);
+    size_t n = notes.used;
+    pthread_mutex_unlock(&notes_lock);
+    return n;
+}
+
+uint64_t dev_noted(uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&notes_lock);
+    size_t n = notes.used < cap ? notes.used : cap;
+    memcpy(out, notes.text, n);
+    notes.used = 0;
+    pthread_mutex_unlock(&notes_lock);
+    return n;
+}
+
 /* What this process's own input holds now: its size, 0 for nothing yet, or -1
  * once whoever held the other end is gone. */
 int32_t dev_heard(uint8_t *out, size_t cap) {
@@ -1837,6 +1888,20 @@ int32_t dev_exited(struct child *c) {
     if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
         return errno != EINTR;
     return info.si_pid == c->pid;
+}
+
+/* How a command that closed its input ended: its exit code, a negative signal,
+ * or 1000 while it still runs. Its pipes close a moment before it counts as
+ * ended, so it gets that moment. */
+int64_t dev_ending(struct child *c) {
+    if (!c || c->pid <= 1) return 1000;
+    for (int i = 0; i < 20; ++i) {
+        siginfo_t info = {0};
+        if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0 && errno != EINTR) return 1000;
+        if (info.si_pid == c->pid) return info.si_code == CLD_EXITED ? info.si_status : -info.si_status;
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
+    }
+    return 1000;
 }
 
 int64_t dev_reap(struct child *c) {

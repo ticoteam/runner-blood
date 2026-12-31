@@ -1,0 +1,405 @@
+// What Check health asks of a real computer beyond its programs: whether a
+// container starts, whether the GitHub App signs in and whether Chromium runs.
+// Each can take many seconds, so one child of the run loop does them all. A
+// failure is reported only after it happened twice in a row, and a check that
+// has nothing to look at says nothing.
+namespace runner
+
+priv const PROBE_FIRST: u64 = 15000
+priv const PROBE_EVERY: u64 = 900000
+priv const PROBE_FAILING: u64 = 300000
+priv const PROBE_LIMIT: u64 = 420000
+priv const PROBE_LABEL: str = "tico.probe=1"
+priv const PROBE_FOLDER: str = "browser-probe"
+priv const GITHUB_API: str = "https://api.github.com"
+
+priv struct Probed {
+    ok: bool = true
+    error: str = ""
+}
+
+priv struct Ran {
+    // done, late or failed.
+    state: str
+    code: i64 = 0
+    out: str = ""
+    wrong: str = ""
+}
+
+priv fn probe_run(program: str, args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * 1000000000
+    let began = std.time.wall_ns()
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let ran = Ran { state: "done", code: -1, out: output.stdout.clone(), wrong: output.stderr.clone() }
+            if output.status is .Code { code } { ran.code = code.to_i64() }
+            return ran
+        },
+        std.sys.IoError { .. } => {
+            let late = std.time.wall_ns() - began >= (seconds * 1000000000).to_i64()
+            return Ran { state: if late { "late" } else { "failed" } }
+        },
+    }
+    Ran { state: "done", out: done.stdout.clone(), wrong: done.stderr.clone() }
+}
+
+priv fn last_line(text: str) -> str {
+    let shown = ""
+    for line in text.split("\n") { if !line.trim().is_empty() { shown = line.trim().clone() } }
+    shown
+}
+
+// No folder, address or key of this computer leaves it with a reason.
+priv fn probe_words(text: str) -> str {
+    if looks_secret(text, []) { return "the reason holds a key and is not shown" }
+    let words: Vec<str> = []
+    for word in capture_text(text, []).split(" ") { words.push(plain_word(word)) }
+    short_line(std.text.join(words, " "), 300)
+}
+
+// ---- Containers ----
+
+// The full ID of an image that is here, the likeliest to hold `true` first. An
+// ID cannot be pulled when its image has gone.
+priv fn probe_image(listed: str, wanted: str) -> str {
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for line in listed.split("\n") {
+        let (id, name) = cut_at(line.trim(), " ")
+        if id.is_empty() || name.is_empty() || name.contains("<none>") || names.contains(name) { continue }
+        names.push(name)
+        ids.push(id)
+    }
+    if !wanted.is_empty() {
+        for i in 0..names.len() { if names[i] == wanted { return ids[i].clone() } }
+        return ""
+    }
+    for lead in ["ghcr.io/ticoteam/tico", "tico-runner", "busybox", "alpine", "debian", "ubuntu", "python"] {
+        for i in 0..names.len() { if names[i].starts_with(lead) { return ids[i].clone() } }
+    }
+    if ids.is_empty() { "" } else { ids[0].clone() }
+}
+
+// Nothing when the image went away since it was listed. An image without
+// `true` still had its container made, which is what this asks.
+priv fn container_outcome(ran: Ran) -> Option<Probed> {
+    let said = std.text.ascii_lower_str(ran.wrong)
+    let missing = (said.contains("exec") && said.contains("no such file or directory")) || said.contains("executable file not found")
+    if ran.code == 0 || ran.code == 126 || ran.code == 127 || missing { return .Some(Probed {}) }
+    if said.contains("no such image") { return .None }
+    let last = last_line(if ran.wrong.trim().is_empty() { ran.out } else { ran.wrong })
+    let error = if last.is_empty() { "exit ${ran.code}" } else { "exit ${ran.code}: $last" }
+    .Some(Probed { ok: false, error })
+}
+
+priv fn docker_trouble(ran: Ran, seconds: u64) -> Option<Probed> {
+    if ran.state == "late" { return .Some(Probed { ok: false, error: "docker did not answer within $seconds s" }) }
+    if ran.state == "failed" { return .Some(Probed { ok: false, error: "docker could not be started" }) }
+    .None
+}
+
+priv fn probe_container(wanted: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let docker = runner.catalog.locate("docker", runner.catalog.search_order(host_env("PATH"), ""))
+    if docker.is_empty() { return .None }
+    let listed = probe_run(docker, ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"], 10)
+    if docker_trouble(listed, 10) is .Some(trouble) { return .Some(trouble) }
+    // A client without a daemon is no container trouble.
+    if listed.code != 0 { return .None }
+    let image = probe_image(listed.out, wanted)
+    if image.is_empty() { return .Some(Probed {}) }
+    // A wedged daemon leaves earlier ones behind. Only this label is touched.
+    let old = probe_run(docker, ["ps", "-aq", "--filter", "label=$PROBE_LABEL"], 10)
+    if docker_trouble(old, 10) is .Some(trouble) { return .Some(trouble) }
+    let clear: Vec<str> = ["rm", "-fv"]
+    for id in old.out.split("\n") { if identifier(id.trim()) { clear.push(id.trim().clone()) } }
+    if clear.len() > 2 {
+        if docker_trouble(probe_run(docker, clear, 20), 20) is .Some(trouble) { return .Some(trouble) }
+    }
+    let name = "tico-probe-${short_line(random_name(), 8)}"
+    let ran = probe_run(docker, ["run", "--rm", "--name", name.clone(), "--label", PROBE_LABEL.clone(), "--network", "none", "--entrypoint", "true", image], 20)
+    if ran.state == "late" {
+        let _ = probe_run(docker, ["rm", "-fv", name], 20)
+        return .Some(Probed { ok: false, error: "a container did not start within 20 s" })
+    }
+    if docker_trouble(ran, 20) is .Some(trouble) { return .Some(trouble) }
+    container_outcome(ran)
+}
+
+// ---- GitHub ----
+
+// Only a refused sign-in is a finding. A rate limit or an outage is none.
+priv fn github_outcome(bot: str, status: u64, body: str) -> Option<Probed> {
+    if status >= 200 && status < 300 { return .Some(Probed {}) }
+    if status != 401 { return .None }
+    let said = empty_or(string(json(body), "message"), "Bad credentials")
+    .Some(Probed { ok: false, error: "$bot: GitHub answered 401 $said" })
+}
+
+priv fn probe_github(bots: Vec<str>, address: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs } {
+    for bot in bots {
+        let ask = std.json.object()
+        ask.push("bot", .Str(bot.clone()))
+        let granted = request(0, "github/token", ask.finish().encode(), "")
+        if !success(granted) { continue }
+        if !flag(granted.body, "configured") { return .None }
+        let token = string(granted.body, "token")
+        if token.is_empty() || token.contains("\n") { continue }
+        let run = RealRun {}
+        let look = RealFetch { url: "$address/installation/repositories?per_page=1", headers: ["Authorization: token $token"], total_s: 15 }
+        if !fetch_open(mut run, look, "/", now_us() / 1000) { return .None }
+        loop {
+            if fetch_step(mut run, now_us() / 1000) is .Some(reply) { return github_outcome(bot, reply.status, reply.body) }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    .None
+}
+
+// ---- Chromium ----
+
+// How a folder of Playwright's begins, and the program below it.
+priv fn chromium_places() -> Vec<str> {
+    ["chromium_headless_shell-:chrome-headless-shell", "chromium_headless_shell-:headless_shell", "chromium-:chrome",
+        "chromium-:Chromium.app/Contents/MacOS/Chromium",
+        "chromium-:Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"]
+}
+
+// The newest Chromium that Playwright installed, or nothing.
+priv fn installed_chromium(set: str, home: str) -> str needs { Local, std.sys.Fs } {
+    let usual = if Local.darwin() != 0 { "$home/Library/Caches/ms-playwright" } else { "$home/.cache/ms-playwright" }
+    let root = if set.is_empty() || set == "0" { usual } else { set.clone() }
+    if !root.starts_with("/") { return "" }
+    let last = ""
+    for top in std.sys.Fs.list(root) ?? [] {
+        for place in chromium_places() {
+            let (lead, rest) = cut_at(place, ":")
+            if !top.name.starts_with(lead) { continue }
+            for inner in std.sys.Fs.list("$root/${top.name}") ?? [] {
+                let path = "$root/${top.name}/${inner.name}/$rest"
+                if (last.is_empty() || comes_after(path, last)) && runner.catalog.runnable(path) { last = path }
+            }
+        }
+    }
+    last
+}
+
+priv fn browser_outcome(ran: Ran) -> Probed {
+    if ran.state == "late" { return Probed { ok: false, error: "the browser did not start within 30 s" } }
+    if ran.state == "failed" { return Probed { ok: false, error: "the browser could not be started" } }
+    if ran.code == 0 { return Probed {} }
+    let text = if ran.wrong.trim().is_empty() { ran.out.clone() } else { ran.wrong.clone() }
+    for line in text.split("\n") { if line.contains("shared librar") { return Probed { ok: false, error: line.trim().clone() } } }
+    Probed { ok: false, error: empty_or(last_line(text), "exit ${ran.code}") }
+}
+
+priv fn probe_browser(set: str) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let program = installed_chromium(set, host_env("HOME"))
+    let here = std.sys.Fs.resolve(".") ?? ""
+    if program.is_empty() || !here.starts_with("/") { return .None }
+    // This is the private state folder. A copy cut off by a crash goes first.
+    let folder = "$here/$PROBE_FOLDER"
+    if is_present(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
+    let ran = probe_run(program, ["--user-data-dir=$folder", "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", "about:blank"], 30)
+    if is_present(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
+    .Some(browser_outcome(ran))
+}
+
+// ---- The child ----
+
+priv fn probe_row(found: Probed, began: u64, ended: u64) -> std.json.Value {
+    let tenths = (ended - std.num.min<u64>(began, ended) + 50000) / 100000
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (ended / 1000000).to_i64() * 1000000000 }).replace("Z", "+00:00")
+    let row = std.json.object()
+    row.push("ok", .Bool(found.ok))
+    row.push("seconds", json("${tenths / 10}.${tenths % 10}"))
+    row.push("error", .Str(probe_words(found.error)))
+    row.push("checked_at", .Str(at))
+    row.finish()
+}
+
+priv fn probe_once(name: str, ask: std.json.Value) -> Option<Probed> needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match name {
+        "container_exec" => probe_container(string(ask, "image")),
+        "github_auth" => probe_github(texts(field(ask, "bots")), string(ask, "github")),
+        "browser_launch" => probe_browser(string(ask, "browsers")),
+        _ => .None,
+    }
+}
+
+// Started by the run loop alone, in its state folder. One whole line follows
+// each check, so a slow one costs the others nothing.
+priv fn health_probes() -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ask = json(input())
+    let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
+    if !trouble.is_empty() { return give_up("this computer could not be checked: $trouble") }
+    let failing = texts(field(ask, "failing"))
+    for name in texts(field(ask, "checks")) {
+        let began = (std.time.wall_ns() / 1000).to_u64()
+        let found = probe_once(name, ask)
+        if found is .Some(first) {
+            if !first.ok && !failing.contains(name) {
+                began = (std.time.wall_ns() / 1000).to_u64()
+                found = probe_once(name, ask)
+            }
+        }
+        let row: std.json.Value = .Null
+        if found is .Some(last) { row = probe_row(last, began, (std.time.wall_ns() / 1000).to_u64()) }
+        let line = std.json.object()
+        line.push(name, row)
+        if !output(line.finish().encode()) { return 1 }
+    }
+    0
+}
+
+// ---- The run loop's side ----
+
+priv struct ProbeDesk {
+    on: bool = false
+    containers: bool = true
+    url: str = ""
+    token: str = ""
+    runner: str = ""
+    root: str = ""
+    run: RealRun = RealRun {}
+    asked: Vec<str> = []
+    due: Map<str, u64> = []
+    found: Map<str, std.json.Value> = []
+}
+
+priv fn open_probe_desk(config: std.json.Value, root: str, live: bool) -> ProbeDesk needs { Local } {
+    if !live || !root.starts_with("/") { return ProbeDesk {} }
+    // One old setting turns all three off.
+    let on = host_env("TICO_RUNNER_CONTAINER_PROBE") != "off"
+    ProbeDesk { on, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"), root: root.clone() }
+}
+
+priv fn probe_desk_shut(mut d: ProbeDesk) needs { Local } {
+    real_run_stop(mut d.run)
+    d.asked.clear()
+}
+
+priv fn hosted_here(snapshot: std.json.Value, runner: str) -> Vec<str> {
+    let bots: Vec<str> = []
+    let listed = if snapshot.is_array() { snapshot.clone() } else { field(snapshot, "assignments") }
+    for row in rows(listed) {
+        if string(row, "runner_id") == runner && !string(row, "bot").is_empty() { bots.push(string(row, "bot")) }
+    }
+    bots
+}
+
+// Whole lines only. A check that says null has nothing to look at here.
+priv fn probes_heard(mut d: ProbeDesk, text: str, every: u64, failing: u64, now: u64) -> bool {
+    let changed = false
+    let lines = text.split("\n")
+    for i in 0..lines.len() - 1 {
+        let .Object { keys, values } = json(lines[i]) else { continue }
+        if keys.len() != 1 || !d.asked.contains(keys[0]) { continue }
+        let had = d.found.lookup(keys[0]) ?? .Null
+        changed = changed || flag(had, "ok") != flag(values[0], "ok") || had.is_null() != values[0].is_null()
+        d.found.insert(keys[0].clone(), values[0].clone())
+        let bad = values[0].is_object() && !flag(values[0], "ok")
+        d.due.insert(keys[0].clone(), now + if bad { failing } else { every })
+    }
+    changed
+}
+
+// True when the hub should hear of a change now.
+priv fn probe_desk_tick(mut d: ProbeDesk, snapshot: std.json.Value, open: bool, now: u64) -> bool needs { Local } {
+    if !d.on { return false }
+    // A test cannot wait a quarter of an hour.
+    let wait = host_env("TICO_FIXTURE_PROBE_MS")
+    if !d.asked.is_empty() {
+        let step = real_run_step(mut d.run, now)
+        if step == "waiting" { return false }
+        let changed = probes_heard(mut d, real_run_text(d.run), std.num.parse_u64(wait) ?? PROBE_EVERY, std.num.parse_u64(wait) ?? PROBE_FAILING, now)
+        probe_desk_shut(mut d)
+        return changed
+    }
+    if !open || snapshot.is_null() { return false }
+    let checks: Vec<str> = []
+    let failing: Vec<str> = []
+    for name in ["container_exec", "github_auth", "browser_launch"] {
+        if !d.due.contains(name) { d.due.insert(name.clone(), now + (std.num.parse_u64(wait) ?? PROBE_FIRST)) }
+        if now >= (d.due.lookup(name) ?? 0) { checks.push(name.clone()) }
+        let had = d.found.lookup(name) ?? .Null
+        if had.is_object() && !flag(had, "ok") { failing.push(name.clone()) }
+    }
+    if checks.is_empty() { return false }
+    let ask = std.json.object()
+    ask.push("url", .Str(d.url.clone()))
+    ask.push("token", .Str(d.token.clone()))
+    ask.push("checks", json(std.json.encode(checks)))
+    ask.push("failing", json(std.json.encode(failing)))
+    ask.push("bots", json(std.json.encode(hosted_here(snapshot, d.runner))))
+    ask.push("image", .Str(host_env("TICO_RUNNER_PROBE_IMAGE")))
+    ask.push("browsers", .Str(host_env("PLAYWRIGHT_BROWSERS_PATH")))
+    // A fixture stands in for GitHub on this computer and nowhere else.
+    let stand_in = host_env("TICO_FIXTURE_GITHUB")
+    ask.push("github", .Str(if stand_in.starts_with("http://127.0.0.1:") { stand_in } else { GITHUB_API.clone() }))
+    let vars = real_inherited()
+    for name in ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    for name in checks { d.due.insert(name.clone(), now + PROBE_FAILING) }
+    d.run = RealRun {}
+    if real_run_open(mut d.run, own_program(), ["housekeeping", "probes"], d.root, vars, ask.finish().encode(), now + PROBE_LIMIT) { d.asked = checks }
+    false
+}
+
+priv fn probe_readiness(d: ProbeDesk, root: str, ready: std.json.Value) -> std.json.Value needs { runner.isolation.Probe } {
+    let out = command_row(ready, "engine", json("{\"name\":\"rust\",\"build\":${std.json.encode(short_line(BUILD_ID, 64))}}"))
+    let total = runner.isolation.Probe.space(root, 0)
+    let free = runner.isolation.Probe.space(root, 1)
+    if total > 0 && total != std.u64.MAX && free <= total { out = command_row(out, "disk", json("{\"total_bytes\":$total,\"free_bytes\":$free}")) }
+    for name in ["container_exec", "github_auth", "browser_launch"] {
+        let row = d.found.lookup(name) ?? .Null
+        if row.is_object() { out = command_row(out, name, row) }
+    }
+    out
+}
+
+test "the image to start is a known small one, the one asked for, or the first with a name" {
+    let listed = "sha256:1 custom/app:1\nsha256:2 <none>:<none>\nsha256:3 alpine:3\nsha256:4 busybox:1\n"
+    assert probe_image(listed, "") == "sha256:4" && probe_image(listed, "custom/app:1") == "sha256:1" && probe_image(listed, "gone:1").is_empty()
+    assert probe_image("sha256:1 custom/app:1\n", "") == "sha256:1" && probe_image("sha256:2 <none>:<none>\n", "").is_empty() && probe_image("", "").is_empty()
+}
+
+test "a container that was made counts as started and a vanished image says nothing" {
+    let ran = Ran { state: "done", code: 125, wrong: "docker: Error response from daemon:\nno space left\n" }
+    let said = container_outcome(ran) ?? Probed {}
+    assert !said.ok && said.error == "exit 125: no space left"
+    ran.wrong = "exec: \"true\": executable file not found in PATH"
+    assert (container_outcome(ran) ?? Probed { ok: false }).ok
+    ran.wrong = "Unable to find image: No such image: sha256:4"
+    assert container_outcome(ran) is .None
+    ran = Ran { state: "done", code: 1 }
+    assert (container_outcome(ran) ?? Probed {}).error == "exit 1"
+    assert docker_trouble(Ran { state: "late" }, 10) is .Some(_) && docker_trouble(ran, 10) is .None
+}
+
+test "only a refused GitHub sign-in is a finding" {
+    assert (github_outcome("demo", 200, "") ?? Probed { ok: false }).ok && github_outcome("demo", 403, "") is .None && github_outcome("demo", 0, "") is .None
+    let said = github_outcome("demo", 401, "{\"message\":\"Bad credentials\"}") ?? Probed {}
+    assert !said.ok && said.error == "demo: GitHub answered 401 Bad credentials"
+}
+
+test "a browser names its missing library and no folder of this computer" {
+    let ran = Ran { state: "done", code: 127, wrong: "/home/quinn/shell: error while loading shared libraries: libnss3.so: cannot open\nlast words\n" }
+    let row = probe_row(browser_outcome(ran), 1000000, 3260000)
+    assert string(row, "error") == "[path]: error while loading shared libraries: libnss3.so: cannot open"
+    assert field(row, "seconds").as_f64() == .Some(2.3) && string(row, "checked_at") == "1970-01-01T00:00:03+00:00" && !flag(row, "ok")
+    ran.wrong = "one\nlast words\n\n"
+    assert browser_outcome(ran).error == "last words" && browser_outcome(Ran { state: "late" }).error.contains("30 s")
+}
+
+test "a failing check is asked again sooner and a cut line counts for nothing" {
+    let d = ProbeDesk { on: true, asked: ["container_exec", "github_auth", "browser_launch"] }
+    assert probes_heard(mut d, "{\"container_exec\":{\"ok\":false}}\n{\"github_auth\":null}\n{\"browser_lau", 900, 300, 1000)
+    assert d.due.lookup("container_exec") == .Some(1300) && d.due.lookup("github_auth") == .Some(1900) && d.due.lookup("browser_launch") is .None
+    assert !probes_heard(mut d, "{\"container_exec\":{\"ok\":false}}\n", 900, 300, 1000)
+    assert probes_heard(mut d, "{\"container_exec\":{\"ok\":true}}\n", 900, 300, 1000) && d.due.lookup("container_exec") == .Some(1900)
+    assert hosted_here(json(r#"{"assignments":[{"bot":"a","runner_id":"r"},{"bot":"b","runner_id":"s"}]}"#), "r") == ["a"]
+}

@@ -144,7 +144,9 @@ class Site(BaseHTTPRequestHandler):
                         "<a href=/closing target=_blank rel=opener>Open and close</a>"))
 
     def at_closing(self, asked):
-        self.reply(page("Closing", "<h1>Closing soon</h1><button onclick=window.close()>Finish</button>"))
+        self.reply(page("Closing", "<h1>Closing soon</h1><button onclick=window.close()>Finish</button>"
+                        "<button onmousedown=window.close()>Leave</button>"
+                        "<script>onkeydown = () => window.close()</script>"))
 
     def at_upload(self, asked):
         """The page itself says what it was given."""

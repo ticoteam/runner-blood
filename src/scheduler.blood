@@ -654,6 +654,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer sessions_shut(mut sessions, mut pool)
     let repositories = open_repository_desk(config, checkup.base, live)
     defer repository_desk_shut(mut repositories)
+    let probes = open_probe_desk(config, checkup.base.root, live)
+    defer probe_desk_shut(mut probes)
+    let clearing = open_room_desk(config, checkup.base, chores, checkup.cloud)
+    defer room_desk_shut(mut clearing)
+    let idle_load = open_idle_load(live)
+    defer idle_load_stop(mut idle_load)
+    let trouble = open_error_log(string(config, "token"), live)
     let clones = CheckoutDesk {}
     defer clones_stop(mut clones)
     // A registration can only make this shorter, which costs fetches and no work.
@@ -774,7 +781,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if browser_tick(mut browsers, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
-            if harness_round(mut harnesses, mut checkup, pool, jobs, accounts, active, at / 1000) {
+            if harness_round(mut harnesses, mut checkup, pool, jobs, accounts, active, clearing_now(clearing, chores), at / 1000) {
                 beat_at = 0
                 offer_antigravity(mut negotiation, runner.commands.harness_found(harnesses.tools, "antigravity") == .Some(true))
             }
@@ -795,13 +802,17 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             negotiation.browser = browsers.chrome
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
             left_tick(mut pool.left, active, port, at / 1000, mut scratch)
-            chores_tick(mut chores, mut pool, active, at / 1000)
+            chores_tick(mut chores, mut pool, active, harnesses.work.busy, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
-            if worktree_desk_tick(mut trees, active, open, chores.level == "low", at / 1000) { beat_at = 0 }
+            if worktree_desk_tick(mut trees, active, open, chores.level == "low" || clearing.low, at / 1000) { beat_at = 0 }
             watch_desk_tick(mut watching, negotiation.clock.snapshot, string(config, "runner_id"), open && claims_open && !hub_away(outage), at / 1000)
             if sessions_tick(mut sessions, mut pool, active, jobs.publish, negotiation.clock.snapshot, port, open && recovering.is_empty(), at / 1000, mut scratch) { beat_at = 0 }
             if repository_desk_tick(mut repositories, open, at / 1000) { beat_at = 0 }
+            if probe_desk_tick(mut probes, negotiation.clock.snapshot, open, at / 1000) { beat_at = 0 }
+            if room_desk_tick(mut clearing, mut disk, chores, active, pool, jobs.publish, !negotiation.clock.snapshot.is_null(), open, harnesses.work.busy, at / 1000) { beat_at = 0 }
+            idle_load_tick(mut idle_load, port, open, at / 1000, mut scratch)
+            errors_tick(mut trouble, active, feed.live, at / 1000)
             if fetch_tick(mut fetches, mut desk, pool.tools.socket, stop_at == 0, at / 1000) { idle_since = at }
         }
         if stop_at == 0 {
@@ -959,6 +970,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, list, places))
                 let usage = usage_readiness(mut windows, prepared, config, list)
                 let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
+                if live { ready = errors_readiness(trouble, probe_readiness(probes, checkup.base.root, ready)) }
                 harness_remember(mut harnesses, ready)
                 harnesses.company.grants = checkup.grants.clone()
                 if flag(field(config, "synthetic"), "observe_bridge") {
@@ -1022,6 +1034,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     else if feed.live { at + negotiation.clock.interval } else { at + 10000000 }
                 beat_at = std.num.min<u64>(beat_at, usual)
                 if live && !quiet {
+                    heartbeat_said(mut trouble, reply.status)
                     let next = outage_next(mut outage, ok, now_us())
                     if next != 0 { beat_at = next }
                 }

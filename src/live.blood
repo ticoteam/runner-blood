@@ -46,7 +46,7 @@ priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Fs, std.sys.Pr
 // Take the registration's lock, migrate what older releases left, then serve.
 // Everything from here on runs inside the private state folder.
 priv fn live_run(r: Registration) -> u8
-    needs { Local, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
+    needs { Local, Notes, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
     if flag(r.data, "claim_work") && other_bot_user(host_env("TICO_RUNNER_BOT_UID"), runner.isolation.Probe.identity(0)) {
         // Without this the turns would run as the runner's own user, who can
         // read its token. The operator asked for the opposite.
@@ -72,13 +72,16 @@ priv fn live_run(r: Registration) -> u8
     }
     make_room(current.data)
     let _ = Local.store_guard()
-    run_loop(r.port, measured_config(current)) catch {
-        e => {
-            if Local.store_starved() == 0 && Local.store_room() != 0 {
-                std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
-                return 1
+    // The hub is told of the trouble among these lines.
+    provide { KeptLines } {
+        run_loop(r.port, measured_config(current)) catch {
+            e => {
+                if Local.store_starved() == 0 && Local.store_room() != 0 {
+                    std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
+                    return 1
+                }
+                wait_for_room(r.path)
             }
-            wait_for_room(r.path)
         }
     }
 }
@@ -100,7 +103,7 @@ priv fn wait_for_room(registration: str) -> u8 needs { Local, std.sys.Clock, std
 }
 
 priv fn live_dispatch(args: Vec<str>, named: str) -> u8
-    needs { Local, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
+    needs { Local, Notes, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
     let command = arg(args, 0)
     let path = absolute(if named.is_empty() { default_registration() } else { named.clone() })
     if path.is_empty() { return usage_error("there is no default registration without HOME; use --config PATH") }

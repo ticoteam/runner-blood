@@ -5,6 +5,8 @@
 namespace runner
 
 priv const SPACE_EVERY: u64 = 600000
+// How soon to look again when an install was in the way.
+priv const SPACE_SOON: u64 = 60000
 priv const CLEAN_EVERY: u64 = 3600000
 priv const NO_ROOM: u64 = 67108864
 priv const MARKS: str = "turn-marks.json"
@@ -142,7 +144,19 @@ priv fn chores_say(mut chores: Chores, note: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Tico runner: $note")
 }
 
-priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: u64)
+// Old package caches go when there is little room, but not under an install.
+priv fn caches_due(chores: Chores, installing: bool, now: u64) -> bool {
+    chores.level == "low" && chores.caches && !installing && now >= chores.clean_at
+}
+
+test "package caches are not cleaned while an AI command is installed" {
+    let chores = Chores { enabled: true, caches: true, level: "low", clean_at: 500 }
+    assert caches_due(chores, false, 500) && !caches_due(chores, true, 500) && !caches_due(chores, false, 499)
+    chores.level = "daily"
+    assert !caches_due(chores, false, 500)
+}
+
+priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, installing: bool, now: u64)
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
     if !chores.enabled { return }
     if !chores.busy.is_empty() {
@@ -182,7 +196,8 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: 
     let caches = chores.caches
     let state = "{\"level\":\"$level\",\"total\":$total,\"free\":$free,\"checked_at\":$seconds,\"cleaning\":$caches}"
     let _ = try std.sys.Fs.write_durable("disk-space.json", state, .Stable)
-    if level == "low" && chores.caches && now >= chores.clean_at {
+    if installing { chores.space_at = now + SPACE_SOON }
+    if caches_due(chores, installing, now) {
         chores.clean_at = now + CLEAN_EVERY
         chore_start(mut chores, "disk", ["disk"], home, now)
     }
@@ -234,6 +249,8 @@ priv fn housekeeping(args: Vec<str>) -> u8
     if args.len() == 3 && args[1] == "sweep" {
         return if output(runner.isolation.run(sweep_request([args[2].clone()]))) { 0 } else { 1 }
     }
+    if args.len() == 2 && args[1] == "probes" { return health_probes() }
+    if args.len() == 2 && args[1] == "room" { return room_pass() }
     if args.len() == 2 && args[1] == "sizes" {
         let .Some(groups) = scan_space() else { return give_up("a session worktree could not be read") }
         return if output(usage_report(groups).encode()) { 0 } else { 1 }

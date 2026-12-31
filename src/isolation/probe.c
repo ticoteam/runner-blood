@@ -369,9 +369,7 @@ static int service_manager(int pid) {
 }
 #endif
 
-/* Whether a running process uses the folder: 1 yes, 0 no, -1 unknown. Only
- * Linux can answer. Unknown must keep the folder. */
-int32_t dev_disk_held(const char *path, size_t n) {
+static int32_t held_now(const char *path, size_t n) {
 #ifdef __linux__
     char name[PATH_MAX], full[PATH_MAX];
     if (!text_of(name, sizeof name, path, n) || !realpath(name, full)) return -1;
@@ -420,6 +418,22 @@ int32_t dev_disk_held(const char *path, size_t n) {
     (void)path; (void)n;
     return -1;
 #endif
+}
+
+/* Whether a running process uses the folder: 1 yes, 0 no, -1 unknown. Only
+ * Linux can answer. Unknown must keep the folder. For a moment while a process
+ * starts another program nobody may look into it, so unknown is asked again,
+ * each time of every process. */
+int32_t dev_disk_held(const char *path, size_t n) {
+    int32_t answer = held_now(path, n);
+#ifdef __linux__
+    for (int tries = 0; answer < 0 && tries < 20; ++tries) {
+        struct timespec pause = {.tv_nsec = 5000000};
+        nanosleep(&pause, NULL);
+        answer = held_now(path, n);
+    }
+#endif
+    return answer;
 }
 
 static int remove_entry(int parent, const char *name, dev_t device, unsigned depth) {

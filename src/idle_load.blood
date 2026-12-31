@@ -1,0 +1,145 @@
+// Once an hour a real computer names the programs and containers that were
+// busy in two samples in a row, for Check health. A sample holds base names and
+// numbers, never a command line. An empty list goes out too, because it is how
+// the hub clears what it found before.
+namespace runner
+
+priv const LOAD_FIRST: u64 = 60000
+priv const LOAD_EVERY: u64 = 3600000
+
+priv struct IdleLoad {
+    on: bool = false
+    health: Health = Health {}
+    // "ps", "docker", "post", or nothing between two samples.
+    doing: str = ""
+    run: RealRun = RealRun {}
+    ps: str = ""
+    docker: str = ""
+    body: str = ""
+    call: Flight = Flight {}
+    next: u64 = 0
+    refused: bool = false
+}
+
+priv fn open_idle_load(live: bool) -> IdleLoad { IdleLoad { on: live } }
+
+priv fn idle_load_stop(mut load: IdleLoad) needs { Local } {
+    real_run_stop(mut load.run)
+    abandon(mut load.call)
+    load.doing = ""
+}
+
+// A setting that is no number keeps the usual limit.
+priv fn busy_limit(raw: str, usual: f64) -> f64 {
+    let value = std.num.parse_f64(raw.trim()) ?? usual
+    if value > -1_000_000_000_000.0 && value < 1_000_000_000_000.0 { value } else { usual }
+}
+
+// A hub without this route says so with most answers in the 400s. The others
+// are about sign-in, time or rate, and say nothing of the route.
+priv fn load_not_taken(status: u64) -> bool {
+    status >= 400 && status < 500 && status != 401 && status != 403 && status != 407 && status != 408 && status != 429
+}
+
+priv fn load_ask(mut load: IdleLoad, program: str, args: Vec<str>, limit: u64, now: u64) -> bool needs { Local, std.sys.Fs } {
+    let vars = real_inherited()
+    let found = runner.catalog.locate(program, runner.catalog.search_order(vars.lookup("PATH") ?? "", ""))
+    if found.is_empty() { return false }
+    load.run = RealRun {}
+    real_run_open(mut load.run, found, args, "/", vars, "", now + limit)
+}
+
+// What the command printed counts whatever its exit status. One that ran out
+// of time counts for nothing.
+priv fn load_heard(mut load: IdleLoad, now: u64) -> Option<str> needs { Local } {
+    let step = real_run_step(mut load.run, now)
+    if step == "waiting" { return .None }
+    let text = if step == "timeout" { "" } else { real_run_text(load.run) }
+    real_run_stop(mut load.run)
+    .Some(text)
+}
+
+priv fn load_sampled(mut load: IdleLoad, cpu: str, mb: str, now_s: u64) {
+    let sample = std.json.object()
+    sample.push("ps", .Str(load.ps.clone()))
+    sample.push("docker", .Str(load.docker.clone()))
+    sample.push("cpu_threshold", std.json.Value.from_f64(busy_limit(cpu, 50.0)))
+    sample.push("mb_threshold", std.json.Value.from_f64(busy_limit(mb, 2048.0)))
+    load.health.epoch = now_s
+    load.body = busy_report(mut load.health, sample.finish(), 0)
+    load.doing = "post"
+}
+
+priv fn load_answered(mut load: IdleLoad, reply: Reply) needs { std.sys.Stdio } {
+    let refused = load_not_taken(reply.status)
+    if refused && !load.refused { std.sys.Stdio.eprintln("Tico runner: this server does not take idle load; it is asked again at the next hour") }
+    if reply.status >= 200 && reply.status < 300 { load.refused = false }
+    else if refused { load.refused = true }
+    else {
+        let why = if reply.status == 0 { "the hub did not answer" } else { "the hub answered ${reply.status}" }
+        std.sys.Stdio.eprintln("Tico runner: idle load not sent: $why")
+    }
+    load.doing = ""
+}
+
+priv fn idle_load_tick(mut load: IdleLoad, port: u64, open: bool, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !load.on { return }
+    let doing = load.doing.clone()
+    match doing {
+        "ps" => {
+            let .Some(text) = load_heard(mut load, now) else { return }
+            load.ps = text
+            load.docker = ""
+            let args: Vec<str> = ["stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"]
+            if load_ask(mut load, "docker", args, 40000, now) { load.doing = "docker" }
+            else { load_sampled(mut load, host_env("HEALTH_BUSY_CPU"), host_env("HEALTH_BUSY_MB"), wall_s()) }
+        }
+        "docker" => {
+            let .Some(text) = load_heard(mut load, now) else { return }
+            load.docker = text
+            load_sampled(mut load, host_env("HEALTH_BUSY_CPU"), host_env("HEALTH_BUSY_MB"), wall_s())
+        }
+        "post" => {
+            if hub_ask(mut load.call, false, port, "runners/idle-load", load.body, "", mut scratch) is .Some(reply) { load_answered(mut load, reply) }
+        }
+        _ => {
+            let test_wait = host_env("TICO_FIXTURE_IDLE_LOAD_MS")
+            let first = std.num.parse_u64(test_wait) ?? LOAD_FIRST
+            let every = std.num.parse_u64(test_wait) ?? LOAD_EVERY
+            if load.next == 0 { load.next = now + first }
+            if !open || now < load.next { return }
+            load.next = now + every
+            load.ps = ""
+            load.docker = ""
+            if load_ask(mut load, "ps", ["-axo", "pcpu=,rss=,etime=,comm="], 20000, now) { load.doing = "ps" }
+        }
+    }
+}
+
+// The checks of the logins on this computer run now and then, and are no load of its own.
+test "only a program that was busy in two samples in a row is named, and never its path" {
+    let load = open_idle_load(true)
+    load.ps = "90.0 1024 02:00:00 /opt/private place/worker\n99.0 10 01:00 /usr/bin/claude\n95.0 10 01:20 /usr/bin/codex\n90.0 10 00:09 node\n80.0 10 00:30 /bin/new\n0.1 1024 01:00:00 calm\n"
+    load.docker = "db\t75.5%\t3GiB / 8GiB\n"
+    load_sampled(mut load, "", "", 1800000000)
+    assert load.doing == "post" && field(json(load.body), "busy").len() == 0 && string(json(load.body), "sampled_at") == "2027-01-15T08:00:00+00:00"
+    load_sampled(mut load, "", "", 1800003600)
+    let busy = rows(field(json(load.body), "busy"))
+    assert busy.len() == 2 && string(busy[0], "name") == "process:worker" && string(busy[1], "name") == "container:db"
+    assert !load.body.contains("private") && !load.body.contains("claude") && !load.body.contains("codex") && !load.body.contains("node") && !load.body.contains("calm")
+}
+
+test "the limits come from numbers only and an unknown route is said once" {
+    assert busy_limit("12.5", 50.0) == 12.5 && busy_limit("", 50.0) == 50.0 && busy_limit("many", 50.0) == 50.0 && busy_limit("inf", 50.0) == 50.0
+    assert load_not_taken(404) && load_not_taken(422) && !load_not_taken(401) && !load_not_taken(429) && !load_not_taken(500) && !load_not_taken(0)
+    provide { std.sys.Stdio.Capture } {
+        let load = open_idle_load(true)
+        load_answered(mut load, Reply { status: 404 })
+        assert load.refused
+        load_answered(mut load, Reply { status: 500 })
+        assert load.refused
+        load_answered(mut load, Reply { status: 200 })
+        assert !load.refused && load.doing.is_empty()
+    }
+}

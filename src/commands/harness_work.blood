@@ -157,9 +157,11 @@ priv fn harness_keys(host: HarnessHost, mut real: RealAccounts, mut checkup: Che
     true
 }
 
-// One look between other work, right after harness_tick.
+// One look between other work, right after harness_tick. While the disk is
+// being cleared no download or install begins. The switch to a copy that is
+// ready does not wait, because the cleaners never touch the tools folder.
 priv fn harness_round(mut host: HarnessHost, mut checkup: Checkup, pool: Pool, jobs: JobPool, accounts: AccountHost,
-                      active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs } {
+                      active: Vec<Turn>, clearing: bool, now: u64) -> bool needs { Local, std.sys.Fs } {
     if !host.work.on || host.closed { return false }
     let changed = false
     if host.config.is_object() {
@@ -187,7 +189,7 @@ priv fn harness_round(mut host: HarnessHost, mut checkup: Checkup, pool: Pool, j
         host.work.heard = checkup.answers
         if harness_look(mut host, checkup.found) { changed = true }
     }
-    if !runner.commands.harness_asks(host.tools) { return changed }
+    if clearing || !runner.commands.harness_asks(host.tools) { return changed }
     let order = runner.commands.harness_ask(mut host.tools, harness_users(pool, jobs, accounts, checkup, active))
     let .Some(ask) = order else { return changed }
     let words: Vec<str> = ["harness-work"]

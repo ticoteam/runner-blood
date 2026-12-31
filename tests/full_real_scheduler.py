@@ -439,7 +439,7 @@ def apart(rows):
 @contextmanager
 def runner(hub, **settings):
     """A runner that a case stops, or kills, by itself."""
-    env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
+    env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9",
                LANG="C.UTF-8", **base.OPERATOR, **settings)
     with (hub.root / "run.log").open("a") as log:
         process = subprocess.Popen([base.RUNNER, "--config", hub.config, "run"], cwd=hub.root, env=env,

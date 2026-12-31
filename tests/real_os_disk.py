@@ -6,9 +6,12 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 
 from real_os import LINUX, RUNNER_TOKEN, call, eventually, root_call, suite
@@ -306,6 +309,322 @@ def low(suite):
             bench.stop()
 
 
+class Projects:
+    """Repositories with a published history, whose address is on a computer that nothing here can reach."""
+
+    def __init__(self, outside):
+        self.source = outside / "published"
+        self.source.mkdir()
+        git(self.source, "init", "--quiet", "--initial-branch=main")
+        (self.source / ".gitignore").write_text("node_modules/\nprivate.txt\n")
+        (self.source / "package.json").write_text("{}\n")
+        (self.source / "package-lock.json").write_text("{}\n")
+        git(self.source, "add", ".")
+        commit(self.source, "app.txt")
+
+    def clone(self, place, *words):
+        place.parent.mkdir(parents=True, exist_ok=True)
+        call("/usr/bin/git", "clone", "--quiet", *words, self.source, place, env=GIT)
+        git(place, "remote", "set-url", "origin", "https://example.invalid/acme/web.git")
+        return place
+
+    def built(self, place):
+        """Beside its files it has a dependency folder, as `npm ci` leaves it."""
+        self.clone(place)
+        modules = place / "node_modules"
+        (modules / "left").mkdir(parents=True)
+        (modules / ".package-lock.json").write_text("{}\n")
+        (modules / "left/index.js").write_bytes(b"x" * 200000)
+        return place
+
+
+def room(suite):
+    """On the projects' own low disk goes what can be made again. The hub hears what went and why the rest stays."""
+    with volume("real-os-room-", 256) as disk, tempfile.TemporaryDirectory(prefix="real-os-outside-") as outside:
+        projects = Projects(Path(outside))
+        with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
+            work, temps = bench.work, disk.path / "temps"
+            goes, stays = [], []
+
+            # What bots left behind that work on another computer now.
+            gone = work / "bot-gone.data"
+            goes.append(projects.clone(gone / "published"))
+            goes.append(projects.clone(work / "emp-away.data/published"))
+            stays.append(projects.clone(work / "bot-demo.data/published"))
+            commit(projects.clone(gone / "ahead"), "only-here.txt")
+            (projects.clone(gone / "untracked") / "new.txt").write_text("mine\n")
+            (projects.clone(gone / "edited") / "app.txt").write_text("changed\n")
+            (projects.clone(gone / "ignored") / "private.txt").write_text("mine\n")
+            stashed = projects.built(gone / "stashed")
+            (stashed / "app.txt").write_text("for later\n")
+            git(stashed, "stash", "--quiet")
+            goes.append(stashed / "node_modules")
+            stays += [gone / name for name in ("ahead", "untracked", "edited", "ignored", "stashed/app.txt", "stashed/.git")]
+            (gone / "notes.txt").write_text("mine\n")
+            stays.append(gone / "notes.txt")
+            # Work of a task that was set aside in Git, though its commit is on the origin too.
+            for kind in ("wip", "recovery"):
+                aside = projects.clone(gone / f"task-{kind}")
+                git(aside, "update-ref", f"refs/tico/session-{kind}/task-1", "HEAD")
+                stays.append(aside)
+            # A bot's folder that was replaced, and one whose new clone is not whole yet.
+            stays += [projects.clone(work / name) for name in ("bot-away.set-aside-1700000000", ".bot-away.part", "repos/.acme__app.part")]
+            # One that borrows the objects of its neighbour keeps both.
+            lent = work / "bot-lent.data"
+            stays.append(projects.clone(lent / "lender"))
+            call("/usr/bin/git", "clone", "--quiet", "--shared", lent / "lender", lent / "borrower", env=GIT)
+            stays.append(lent / "borrower")
+            # A link leads out of the folder.
+            elsewhere = projects.clone(disk.path / "elsewhere")
+            (gone / "link").symlink_to(elsewhere)
+            stays += [elsewhere, gone / "link"]
+            # A program still reads a file of this one.
+            opened = projects.clone(work / "bot-open.data/published")
+            stays.append(opened)
+
+            # Tasks: the dependencies of a finished one go, and nothing else.
+            listing = []
+
+            def task(name, owner="bot:demo", **more):
+                place = projects.built(work / "tasks" / name / "acme__web")
+                listing.append(dict(id=f"link-{name}", path=f"tasks/{name}/acme__web", owner=owner, task_id=name,
+                                    repository="acme/web", branch="main", state="ready", **more))
+                return place
+
+            done = task("done", task_closed=True)
+            goes.append(done / "node_modules")
+            stays.append(done / "app.txt")
+            stays.append(task("open", task_status="todo") / "node_modules/left/index.js")
+            stays.append(task("person", owner="chris", task_closed=True) / "node_modules/left/index.js")
+            stays.append(task("stuck", task_closed=True, detail_json='{"cleanup_gave_up":true}') / "node_modules/left/index.js")
+            unsaved = task("unsaved", task_closed=True)
+            (unsaved / "new.txt").write_text("mine\n")
+            ahead = task("ahead", task_closed=True)
+            commit(ahead, "only-here.txt")
+            stays += [unsaved / "node_modules/left/index.js", ahead / "node_modules/left/index.js"]
+            stays.append(projects.built(work / "tasks/unlisted/acme__web") / "node_modules/left/index.js")
+
+            # Worktrees of a bot's tasks that nobody used for days.
+            main = projects.clone(work / "repos/acme__web")
+            sessions = work / "sessions/bot-demo"
+            sessions.mkdir(parents=True)
+            for name in ("idle", "fresh", "changed", "saved-here", "other-branch", "used"):
+                branch = "tico-session/" + (name if name != "other-branch" else "another")
+                git(main, "worktree", "add", "--quiet", "-b", branch, str(sessions / name), "origin/main")
+            goes.append(sessions / "idle")
+            # What was set aside for that task outlives its worktree.
+            for kind in ("wip", "recovery"):
+                git(main, "update-ref", f"refs/tico/session-{kind}/idle", "origin/main")
+            aside = git(main, "for-each-ref", "refs/tico")
+            assert len(aside.splitlines()) == 2, aside
+            (sessions / "changed/new.txt").write_text("mine\n")
+            commit(sessions / "saved-here", "only-here.txt")
+            stays += [sessions / name for name in ("fresh", "changed/new.txt", "saved-here/only-here.txt", "other-branch", "used")]
+
+            # Temporary folders: only those of known tools, and only old ones.
+            for name in ("pip-build-old", "pip-build-new", "notes-of-a-bot"):
+                (temps / name).mkdir(parents=True)
+                (temps / name / "blob").write_bytes(b"x" * 100000)
+            goes.append(temps / "pip-build-old")
+            stays += [temps / "pip-build-new/blob", temps / "notes-of-a-bot/blob"]
+
+            # A tool's old folder that holds the runner's own program and a version on trial.
+            own = temps / "pip-runner"
+            own.mkdir()
+            staged = own / "tico-runner.staged-1"
+            staged.write_text("synthetic\n")
+            shutil.copy(bench.runner, own / "tico-runner")
+            bench.runner = own / "tico-runner"
+            stays += [bench.runner, staged]
+
+            for place in (work, elsewhere, temps):
+                age(place, 3 * DAY)
+            age(temps / "pip-build-new", 0)
+            age(sessions / "fresh", 0)
+            assert all(os.path.lexists(path) for path in goes + stays)
+            before = {path: contents(path) for path in stays if path.is_dir() and not path.is_symlink() and path != stashed / ".git"}
+
+            usual, answers = bench.answer, {"runners/me/worktrees": dict(worktrees=listing),
+                                            "config": dict(readiness_disk_cleanup_details=True)}
+            bench.answer = lambda path, body, token: (200, answers[path]) if path in answers else usual(path, body, token)
+            # The room for running turns is there from an earlier run. A new one would hide that it was removed.
+            bench.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            reserve = bench.state / "reserve"
+            reserve.write_bytes(bytes(16 << 20))
+            age(reserve, 3 * DAY)
+            kept = reserve.stat()
+            disk.fill(leave=30 << 20)
+            with (opened / "app.txt").open() as file:
+                users = [subprocess.Popen(["/usr/bin/sleep", "600"], stdin=file, cwd="/"),
+                         subprocess.Popen(["/usr/bin/sleep", "600"], cwd=sessions / "used")]
+            bench.start(TMPDIR=str(temps))
+
+            def told():
+                return next((beat["readiness"]["disk_cleanup"] for beat in reversed(bench.beats)
+                             if beat.get("readiness", {}).get("disk_cleanup", {}).get("blocked")), None)
+
+            try:
+                report = eventually(told, 120, "the hub to hear of the clean-up")
+            finally:
+                print("      ", bench.said()[-1500:], flush=True)
+                alive = [user.poll() is None for user in users]
+                for user in users:
+                    user.kill()
+                    user.wait()
+            assert all(alive), "a program that used a file was stopped"
+            print("      ", json.dumps(report), flush=True)
+            for path in goes:
+                suite.expect(not os.path.lexists(path), f"{path.relative_to(disk.path)} is still there")
+            for path in stays:
+                assert os.path.lexists(path), f"{path.relative_to(disk.path)} was removed"
+            assert all(contents(path) == held for path, held in before.items()), "something that had to stay was changed"
+            now = reserve.stat()
+            assert (now.st_ino, now.st_mtime_ns, now.st_size) == (kept.st_ino, kept.st_mtime_ns, 16 << 20), "the room kept for running turns was touched"
+            assert git(stashed, "stash", "list"), "a stash is gone"
+            assert git(main, "for-each-ref", "refs/tico") == aside, "work that was set aside for a task is gone"
+            assert not (work / "emp-away.data").exists() and disk.filler.exists()
+
+            kinds = {row["kind"]: row["count"] for row in report["classes"]}
+            assert kinds == dict(tmp=1, finished_task_cache=1, orphaned_bot_data=2, migrated_cache=1, idle_session_worktree=1), kinds
+            blocked = {(row["kind"], row["cause"]) for row in report["blocked"]}
+            assert blocked and all(cause for _, cause in blocked), report
+            assert report["still_low"] and report["freed_bytes"] > 0 and report["free_after_bytes"] > report["free_before_bytes"]
+            assert report["volumes"][0]["name"] == "workspace"
+            words = json.dumps(report)
+            for private in (str(disk.path), "bot-gone", "acme", "notes", "only-here"):
+                assert private not in words, f"the hub was told {private}"
+            bench.stop()
+
+
+NPM = r"""#!/bin/sh
+echo "$*" >> @/npm.log
+version=$(cat @/latest)
+[ "$1" = install ] || { echo "$version"; exit; }
+while [ -e @/hold-npm ]; do sleep .05; done
+[ ! -e @/warm ] || [ -f "$npm_config_cache/blob" ] || { echo "the cache went during the install" >&2; exit 1; }
+mkdir -p "$3/node_modules/.bin"
+printf '#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli %s" && exit\nexit 1\n' "$version" > "$3/node_modules/.bin/codex"
+chmod 755 "$3/node_modules/.bin/codex"
+"""
+
+
+def cleaner():
+    """The runner's child that makes room, if it is at work."""
+    for path in Path("/proc").glob("[0-9]*"):
+        try:
+            if (path / "cmdline").read_bytes().endswith(b"\0housekeeping\0room\0"):
+                return int(path.name)
+        except OSError:
+            pass
+    return None
+
+
+def installs(suite):
+    """An AI command is not installed while the disk is cleared, nor the other way round, and no copy of it is ever cleared."""
+    with volume("real-os-installs-", 256) as disk:
+        with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
+            # The tools are where a tool's leftovers would be, so only the runner's care keeps them.
+            temps = disk.path / "temps"
+            tools, old, npm_cache = temps / "pip-tools", temps / "pip-build-old", temps / "npm-cache"
+            temps.mkdir()
+            (bench.work / "tasks").mkdir()
+            npm = bench.root / "bin/npm"
+            npm.write_text(NPM.replace("@", str(bench.root)))
+            npm.chmod(0o755)
+            latest, log, hold = (bench.root / name for name in ("latest", "npm.log", "hold-npm"))
+            latest.write_text("99.0.0\n")
+            env = dict(TMPDIR=str(temps), TICO_TOOLS_DIR=str(tools), npm_config_cache=str(npm_cache))
+            bench.setup = lambda: dict(runtime="codex", harness="codex", model="gpt-5.6")
+            usual, actions, listed, stopped, pids = bench.answer, [], [True], threading.Event(), []
+
+            def answer(path, body, token):
+                if path == "runner-harness-actions":
+                    return 200, dict(choices={}, actions=actions)
+                if path.startswith("runner-harness-actions/"):
+                    return 200, {}
+                if path == "config":
+                    return 200, dict(readiness_disk_cleanup_details=True)
+                if path == "runners/me/worktrees":
+                    return 200, dict(worktrees=[])
+                if path == "runners/assignments" and not listed[0]:
+                    return 503, {}
+                return usual(path, body, token)
+
+            def keep(path):
+                # The cleaner is stopped in the middle, and only then may anything be installed.
+                if path == "runners/me/worktrees" and not pids and cleaner():
+                    pids.append(cleaner())
+                    os.kill(pids[0], signal.SIGSTOP)
+                    stopped.set()
+                if path == "runner-harness-actions":
+                    stopped.wait(90)
+
+            def asked():
+                return [line for line in log.read_text().splitlines() if line.startswith("install")] if log.exists() else []
+
+            def release():
+                program = tools / "bin/codex"
+                return call(program, "--version", check=False).stdout.split()[-1:] == [latest.read_text().strip()] if program.exists() else False
+
+            def state():
+                return (bench.beats[-1].get("readiness", {}).get("harnesses") or {}).get("codex", {}).get("state") if bench.beats else None
+
+            def leftovers(*folders):
+                for folder in folders:
+                    folder.mkdir(exist_ok=True)
+                    (folder / "blob").write_bytes(b"x" * 100000)
+                    age(folder, 3 * DAY)
+
+            bench.answer, bench.hold = answer, keep
+            leftovers(old)
+            disk.fill(leave=30 << 20)
+            bench.start(**env)
+            try:
+                bench.wait(stopped.is_set, 90, "the cleaner to begin")
+                bench.wait(lambda: state() == "installing", 90, "Codex to be due")
+                bench.beat()
+                assert not asked(), "an install began while the disk was cleared"
+            finally:
+                for pid in pids:
+                    os.kill(pid, signal.SIGCONT)
+            bench.wait(release, 90, "the install after the clean-up")
+            assert not old.exists() and len(asked()) == 1, asked()
+            bench.stop()
+
+            # Now the install is first. Without a list of its bots a runner waits a minute before it clears.
+            disk.drain()
+            bench.hold = lambda path: None
+            leftovers(old, npm_cache)
+            for path in (hold, bench.root / "warm"):
+                path.touch()
+            listed[0] = False
+            latest.write_text("99.1.0\n")
+            actions.append(dict(id="update-1", harness="codex", action="update"))
+            began = time.monotonic()
+            bench.start(**env)
+            bench.wait(lambda: len(asked()) == 2, 50, "the update to begin")
+            disk.fill(leave=30 << 20)
+            bench.wait(lambda: time.monotonic() - began > 80, 90, "the time at which the disk would be cleared")
+            assert not cleaner() and old.exists() and (npm_cache / "blob").exists(), "the disk was cleared during an install"
+            hold.unlink()
+            bench.wait(release, 90, "the update")
+            bench.wait(lambda: not old.exists() and not npm_cache.exists(), 90, "the clean-up after the update")
+            assert release(), "the clean-up took the new version"
+            bench.stop()
+
+            # Old copies that nothing runs are no leftovers either.
+            actions.clear()
+            listed[0] = True
+            leftovers(old)
+            age(tools, 3 * DAY)
+            before = contents(tools)
+            count = len(bench.beats)
+            bench.start(**env)
+            bench.wait(lambda: any(beat.get("readiness", {}).get("disk_cleanup") for beat in bench.beats[count:]), 120, "the last clean-up")
+            assert not old.exists() and contents(tools) == before and release(), "an installed AI command was cleared"
+            bench.stop()
+
+
 def worktrees(suite):
     """A worktree that does not fit is refused whole, the others keep their unsaved work, and it fits later."""
     with volume("blood-runner-", 96) as disk:
@@ -349,4 +668,4 @@ if __name__ == "__main__":
     this = suite()
     eventually(lambda: Path("/dev/loop-control").exists(), 5, "loop devices")
     # Worktrees are asked for by a command of Blood's own.
-    this.run(*[full, taken, restarted, makes_room, low], *([] if this.rust else [worktrees]))
+    this.run(*[full, taken, restarted, makes_room, low], *([] if this.rust else [room, installs, worktrees]))

@@ -198,7 +198,7 @@ if sys.platform == "darwin":
 # An older hub answers these with 404. Without push the runner asks on a timer,
 # and without the wanted release it leaves out a result's optional fields. Other
 # drivers serve them. Any other route this hub does not know is a fault.
-UNSERVED = re.compile(r"runner-harness-actions|runners/(me/events|desired)\?kind=(mac|linux)")
+UNSERVED = re.compile(r"runner-harness-actions|runners/(me/events|desired)\?kind=(mac|linux)|runners/idle-load")
 
 
 class API(BaseHTTPRequestHandler):
@@ -413,7 +413,7 @@ def authority(root):
 
 
 def environment(root, **extra):
-    return dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", LANG="C.UTF-8",
+    return dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9", LANG="C.UTF-8",
                 GH_TOKEN="operator-gh-token", **extra)
 
 
@@ -669,7 +669,10 @@ def check_turn(root, hub, models, state, wait):
     assert len(quiet) == ASKS and all(row["password"] == GIT_TOKEN for row in quiet), quiet
     times = sorted(row["seconds"] for row in quiet)
     assert times[ASKS // 2] < 2 and times[-1] < 10, times
-    assert hub.git_asks == [dict(bot="demo"), dict(bot="demo", purpose="git")], "one answer serves every question"
+    # A turn asks without a purpose, and so does check health, once, whenever it is due.
+    plain = [ask for ask in hub.git_asks if ask == dict(bot="demo")]
+    named = [ask for ask in hub.git_asks if ask != dict(bot="demo")]
+    assert named == [dict(bot="demo", purpose="git")] and 1 <= len(plain) <= 2, f"one answer serves every question: {hub.git_asks}"
 
     assert hub.completions["t1"]["outcome"] == "completed", hub.completions
     wire = json.dumps([hub.events, hub.completions])

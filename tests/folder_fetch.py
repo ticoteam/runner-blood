@@ -146,7 +146,7 @@ class World:
             (root / name).mkdir(parents=True)
         shutil.copy(__file__, root / "bin/pi")
         (root / "bin/pi").chmod(0o700)
-        self.env = dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", LANG="C.UTF-8",
+        self.env = dict(HOME=str(root), PATH=f"{root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester", TICO_FIXTURE_GITHUB="http://127.0.0.1:9", LANG="C.UTF-8",
                         GIT_CONFIG_NOSYSTEM="1")
         (self.elsewhere / "AGENTS.md").write_text("# Ops\n")
         (self.elsewhere / "knowledge/plan.md").write_text("The plan\n")

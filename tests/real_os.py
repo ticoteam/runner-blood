@@ -111,6 +111,7 @@ class Hub(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         token = self.headers.get("Authorization", "").removeprefix("Bearer ")
         path = self.path.removeprefix("/api/v2/")
+        self.server.bench.hold(path)
         with self.server.bench.guard:
             status, answer = self.server.bench.answer(path, body, token)
         data = json.dumps(answer).encode()
@@ -144,7 +145,7 @@ class Bench:
         self.errors, self.turns, self.unknown, self.beats = [], [], set(), []
         self.events, self.completions, self.started = defaultdict(list), {}, []
         self.serial, self.process, self.repositories = 0, None, ["acme/one"]
-        self.leases, self.given = {}, defaultdict(int)
+        self.leases, self.given, self.complaints = {}, defaultdict(int), {}
         # What the hub says of the release that it runs.
         self.desired = None
         for name in ("bin", "do", "pids"):
@@ -172,6 +173,9 @@ class Bench:
 
     def setup(self):
         return dict(runtime="pi", harness="pi", model="kimi-k3")
+
+    def hold(self, path):
+        """A test may keep one question waiting here while others are answered."""
 
     def answer(self, path, body, token):
         if token.endswith("-attempt-token"):
@@ -215,6 +219,10 @@ class Bench:
             if action == "complete":
                 self.completions[self.named(attempt)] = body
                 return 200, {}
+            if action == "diagnostics":
+                # What a command wrote to its error output.
+                self.complaints[self.named(attempt)] = body
+                return 200, {}
             if action == "renew":
                 return 200, dict(lease_seconds=LEASE)
             if action == "started":
@@ -251,7 +259,9 @@ class Bench:
 
     def environment(self, **extra):
         env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
-                   SHELL="/bin/bash", LANG="C.UTF-8" if LINUX else "en_US.UTF-8")
+                   SHELL="/bin/bash", LANG="C.UTF-8" if LINUX else "en_US.UTF-8",
+                   # No test token leaves this computer, not even to be refused.
+                   TICO_FIXTURE_GITHUB="http://127.0.0.1:9")
         if self.tico:
             env.update(TICO_ROOT=str(self.tico), TICO_RUNNER_PYTHON="/usr/bin/python3")
         return {**env, **extra}
@@ -330,7 +340,7 @@ class Bench:
     def explain(self):
         print("      hub errors", self.errors[-3:], "unknown", sorted(self.unknown), "started", self.started)
         for name, done in list(self.completions.items())[-3:]:
-            print("      completed", name, json.dumps(done)[:600])
+            print("      completed", name, json.dumps(done)[:600], json.dumps(self.complaints.get(name))[:1500])
         for path in sorted((self.root / "journal").glob("*")):
             print("      journal", path.name, path.read_text()[-1500:])
         print("      log", self.said()[-3500:].replace("\n", "\n        "), flush=True)

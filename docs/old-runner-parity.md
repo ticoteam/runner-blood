@@ -24,6 +24,21 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | `repositories.py` |
 | A person's own chat without the owner's Git access | Such a chat could push as the computer's owner | Every such chat | unit test in `credential_desk.blood` |
 
+These are on `disk-health`, each with a test too.
+
+| What was missing | What a user would notice | How common | Test |
+| --- | --- | --- | --- |
+| Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | `real_os_disk.py`, case `room`; unit tests in `disk_sweep.blood` and `disk_desk.blood` |
+| `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | `computer_health.py`, unit tests in `health_probes.blood` and `recent_errors.blood` |
+| Load of an idle computer | The Pool cannot see what slows one down | Pool only | `computer_health.py`, unit tests in `idle_load.blood` |
+
+The clean-up keeps more than the Rust runner did:
+
+* What a bot that moved away left behind goes only when it is a checkout that its origin has whole. The Rust runner also removed loose files there.
+* A temporary folder goes only when a known tool made it. The Rust runner went by age alone.
+* An idle task's worktree with unsaved work stays. The Rust runner saved that work to a hidden reference and removed the worktree.
+* `engine` says `rust`, because the hub accepts no other name than that and `python`.
+
 ## Needed, and built after this list
 
 These are on `turn-setup`, each with a test that fails without it.
@@ -44,7 +59,7 @@ These two are on `ai-commands`.
 
 | What was missing | What a user would notice | How common | Test |
 | --- | --- | --- | --- |
-| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`; `real_hub.py`, cases `an_ai_turned_off_…`; unit tests in `harness_update.blood` and `harness_work.blood` |
+| Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | `real_tools.py`; `real_hub.py`, cases `an_ai_turned_off_…`; `real_os_disk.py`, case `installs`; unit tests in `harness_update.blood` and `harness_work.blood` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | `real_tools.py`, unit tests in `claude_offers.blood` |
 
 ## Needed, and built on `logins`
@@ -72,9 +87,6 @@ These two are on `ai-commands`.
 
 | What is missing | What a user would notice | How common | Size | Old code, and this one's |
 | --- | --- | --- | --- | --- |
-| Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
-| `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | M | `readiness.rs:1477`, `readiness_extra.rs:655`; `heartbeat_fields.blood:26` |
-| Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
 
 ## Rare
@@ -103,4 +115,4 @@ One difference is a choice. The Rust runner asked for relay hints each minute, w
 
 These old modules were read quickly, and no difference was found in them: `drive`, `continuity`, `capture`, `redact`, `run_diagnostics`, `reap`, `turn_sweep`, `wire`, `manifest`, `cli_contract`, `hosts/pi`, `hub_paths`, `events`, `client`, `lease`, `upload_pace`, `model_subscriptions`, `tool_relay`, and the start and outline of the browser. A difference there would show in the real hub suite only for what that suite does. Whether Claude gives its reset credits to this runner's user agent, `tico-runner`, was not proven either way.
 
-These settings of the Rust runner are ignored: `TICO_RUNNER_COMPOSE`, `TICO_RUNNER_ENTRY`, `TICO_UPDATER_URL`, `TICO_UPDATER_TOKEN_FILE`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD`, `TICO_GITHUB_BOT` and `PLAYWRIGHT_BROWSERS_PATH`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
+These settings of the Rust runner are ignored: `TICO_RUNNER_COMPOSE`, `TICO_RUNNER_ENTRY`, `TICO_UPDATER_URL`, `TICO_UPDATER_TOKEN_FILE`, `TICO_UPDATER_CHECKOUT_PARSER`, `TICO_UPDATE_RETRY`, `TICO_GIT_OWNED_ROOTS`, `TICO_TURN_PATH`, `TICO_TURN_DISPLAYS`, `TICO_FLIGHT_RECORDER`, `TICO_RUNNER_TIMINGS`, `TICO_REPLAY_RECORD` and `TICO_GITHUB_BOT`. `TICO_WATCHER`, `TICO_WATCHER_STATE`, `TICO_RUNNER_BOT_GID`, `TICO_RUNNER_TURN_DIR`, `TICO_RUNNER_TURN_UIDS` and the Docker ones belong to the branches above.
