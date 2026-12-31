@@ -19,7 +19,7 @@ fi
 cd "$(dirname "$0")/.."
 old=975f3542995bfadd5a729e461fe0a5568e2b037e
 current=995d5ccbcec0dd7545181745e7b6becce4fae029
-candidate=b79453020f83ed5a5046ad93a9fbc01eb0e6147a
+candidate=bf4786d713105a9b6815ff1aa254241510b2c957
 export TICO_SOURCE="${TICO_SRC:?missing Tico checkout}"
 test "$(git -C "$TICO_SOURCE" rev-parse HEAD)" = "$current"
 # The runner can advance independently of the hub. A missing candidate
