@@ -1311,11 +1311,14 @@ def bot_new_to_the_computer(company):
     published(remotes, "fresh")
     # A clone that failed is tried again after two minutes, by both runners. The work must not wait beyond that.
     eventually((computer.projects / "bot-fresh/AGENTS.md").exists, 200, "the repository was never cloned")
-    began = time.monotonic()
+    functional = getattr(company, "functional_only", False)
+    if not functional:
+        began = time.monotonic()
     one_answer(hub, message, "fresh", "done fresh sh=0", seconds=420)
-    took = time.monotonic() - began
-    print(f"  {took:5.1f} s from the clone to the answer")
-    assert company.reference or took < 20, f"the turn came {took:.1f} s after the clone"
+    if not functional:
+        took = time.monotonic() - began
+        print(f"  {took:5.1f} s from the clone to the answer")
+        assert company.reference or took < 20, f"the turn came {took:.1f} s after the clone"
     assert computer.journal("start", "fresh")[0]["cwd"] == str(computer.projects / "bot-fresh")
     assert "You help Acme" in computer.journal("sh", "fresh")[0]["out"]
     assert sorted(path.name for path in computer.projects.iterdir()) == ["bot-fresh"]
@@ -1736,18 +1739,25 @@ def a_person_asks_a_quiet_computer(company):
     def began():
         return [row["at"] for row in computer.journal("unknown") if row["argv"][:1] == ["login"]]
 
+    functional = getattr(company, "functional_only", False)
+
     def sign_in(limit):
-        before, asked = len(began()), time.time()
+        before = len(began())
+        if not functional:
+            asked = time.time()
         path = f"computers/{computer.id}/logins"
         login = hub.call("POST", path, dict(runtime="codex"))["id"]
         eventually(lambda: len(began()) > before, 60, lambda: "never began: " + json.dumps(hub.call("GET", f"{path}/{login}")))
-        took = began()[before] - asked
+        if not functional:
+            took = began()[before] - asked
         eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
-        print("  the sign-in began after %.2f s" % took)
-        assert company.reference or took < limit, took
+        if not functional:
+            print("  the sign-in began after %.2f s" % took)
+            assert company.reference or took < limit, took
 
     def bring_in(limit):
-        asked = time.time()
+        if not functional:
+            asked = time.time()
         made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
         # The hub writes the hint for an import but wakes no stream for it: its five-second look finds the hint, or the
         # next write that does wake this computer's stream takes it along. A sign-in is such a write, so what is
@@ -1756,9 +1766,11 @@ def a_person_asks_a_quiet_computer(company):
         login = hub.call("POST", path, dict(runtime="codex"))["id"]
         done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
                           "the import never ended")
-        took = time.time() - asked
-        print("  the import took %.2f s" % took, done["state"], done["message"])
-        assert done["state"] == "done" and (company.reference or took < limit), (done, took)
+        assert done["state"] == "done", done
+        if not functional:
+            took = time.time() - asked
+            print("  the import took %.2f s" % took, done["state"], done["message"])
+            assert company.reference or took < limit, (done, took)
         eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
 
     # Past the first round of questions after a connection, only a hint is this quick.
