@@ -15,11 +15,13 @@ priv struct ClaudeOffers {
     run: RealRun = RealRun {}
     // Rows in the catalog's words. An answer without any changes nothing.
     list: std.json.Value = .Null
+    // The folder that the last question was asked in, until it is gone.
+    place: str = ""
 }
 
 priv fn offers_forget(mut o: ClaudeOffers) needs { Local } {
     real_run_stop(mut o.run)
-    o = ClaudeOffers {}
+    o = ClaudeOffers { place: o.place.clone() }
 }
 
 // A company that manages Claude Code decides what runs there at every start.
@@ -40,21 +42,35 @@ priv fn offered_models(text: str) -> std.json.Value {
     .Null
 }
 
+// Who asks cannot write in the state folder when the bots have users.
+priv fn offers_place(root: str, vars: Map<str, str>) -> str needs { Local } {
+    if Local.users_acting() == 0 { return "$root/$OFFERS_PLACE" }
+    "${empty_or(vars.lookup("TMPDIR") ?? "", "/tmp")}/$OFFERS_PLACE-${random_name()}"
+}
+
+priv fn offers_clear(mut o: ClaudeOffers) needs { Local, std.sys.Fs } {
+    if o.place.is_empty() { return }
+    let was = Local.act(CHECK_USER)
+    let _ = try std.sys.Fs.remove_tree(o.place)
+    Local.act_back(was)
+    o.place = ""
+}
+
 // Whether the list changed. `probe` is what the command answered last.
 priv fn offers_tick(mut o: ClaudeOffers, base: RealTurn, wanted: bool, probe: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs } {
-    let place = "${base.root}/$OFFERS_PLACE"
     if o.run.child.is_some() {
         let state = real_run_step(mut o.run, now)
         if state == "waiting" { return false }
         let found: std.json.Value = .Null
         if state == "done" && o.run.code == 0 { found = offered_models(real_run_text(o.run)) }
         o.run = RealRun {}
-        let _ = try std.sys.Fs.remove_tree(place)
+        offers_clear(mut o)
         if !found.is_array() || found == o.list { return false }
         o.list = found
         return true
     }
+    offers_clear(mut o)
     let reply = field(field(probe, "fixture_status"), "reply")
     if field(reply, "loggedIn") == .Bool(false) || field(probe, "installed") == .Bool(false) {
         let had = o.list.is_array()
@@ -70,17 +86,26 @@ priv fn offers_tick(mut o: ClaudeOffers, base: RealTurn, wanted: bool, probe: st
         o.due = now + 60000
         return false
     }
+    o.due = now + OFFERS_EVERY
+    // Like the check itself, which found the login as this user.
+    let was = Local.act(CHECK_USER)
+    offers_ask(mut o, base, now)
+    Local.act_back(was)
+    false
+}
+
+priv fn offers_ask(mut o: ClaudeOffers, base: RealTurn, now: u64) needs { Local, std.sys.Fs } {
     let vars = real_inherited()
     let program = account_program(base, "claude-code", mut vars)
-    o.due = now + OFFERS_EVERY
-    if program.is_empty() || !own_login(mut vars, base.registration, "claude-code") || claude_managed(vars, Local.darwin() == 1) { return false }
+    if program.is_empty() || !bot_login(mut vars, base.registration, "claude-code") || claude_managed(vars, Local.darwin() == 1) { return }
+    let place = offers_place(base.root, vars)
     // An empty folder of its own, so no project adds its settings.
     let _ = try std.sys.Fs.remove_tree(place)
-    if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return false }
+    if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return }
+    o.place = place.clone()
     let words: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--setting-sources", "project,local", "--no-session-persistence", "--strict-mcp-config", "--settings", "{\"disableAllHooks\":true}"]
     let _ = real_run_open(mut o.run, program, words, place, vars, OFFERS_ASK, now + OFFERS_WAIT)
-    false
 }
 
 test "Claude's first answer names its models and nothing else counts" {

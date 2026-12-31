@@ -54,6 +54,7 @@ CUTS = [
     # Who runs npm and the install scripts of the AI commands, and the browser that Health tries.
     ("src/commands/harness_work.blood", "Local.act(TOOLS_USER)\n    let said = copy_command(", 'Local.act("")\n    let said = copy_command(', 1),
     ("src/isolation/users.c", "        if (link) {\n", "        if (link && !users.on) {\n", 1),
+    ("src/claude_offers.blood", "Local.act(CHECK_USER)\n    offers_ask", 'Local.act("")\n    offers_ask', 1),
     ("src/health_probes.blood", "Local.act(CHECK_USER)", 'Local.act("")', 1),
     # What the hub hears of the runner's last errors.
     ("src/scheduler.blood", "trouble.apart = Local.users_on() != 0", "trouble.apart = false", 1),

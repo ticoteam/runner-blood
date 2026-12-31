@@ -524,6 +524,60 @@ def profile(suite):
         bench.halt()
 
 
+# A `claude` that notes who asks it for its models. It is signed in where it can read its login.
+OFFERING = r"""#!/usr/bin/env -S python3 -I
+import json, os, sys
+from pathlib import Path
+words, signed = sys.argv[1:], False
+try:
+    signed = (Path.home() / "login").read_text() == "synthetic"
+except OSError:
+    pass
+if words == ["--version"]:
+    print("99.0.0 (Claude Code)")
+elif words[:2] == ["auth", "status"]:
+    print(json.dumps(dict(loggedIn=signed, authMethod="claude.ai" if signed else "none", apiProvider="firstParty")))
+    raise SystemExit(0 if signed else 1)
+elif "stream-json" in words:
+    ask = json.loads(sys.stdin.readline())
+    out = os.open("NOTES", os.O_WRONLY | os.O_APPEND)
+    os.write(out, f"{os.getuid()} {len(os.listdir())} {os.getcwd()}\n".encode())
+    os.close(out)
+    rows = [dict(value="nova", resolvedModel="claude-nova-9", displayName="Nova 9", supportedEffortLevels=["low", "high"])]
+    print(json.dumps(dict(type="control_response", response=dict(
+        subtype="success", request_id=ask["request_id"], response=dict(models=rows if signed else [])))), flush=True)
+else:
+    raise SystemExit(2)
+"""
+
+
+def model_list(suite):
+    """Claude is asked for its models as the agents' user, who alone can read the login of a profile."""
+    with image(suite) as bench:
+        path, home = bench.volume / "runner.json", bench.volume / "profiles/team/claude"
+        config = json.loads(root_call("cat", path).stdout)
+        config.update(default_profile="team", profiles=dict(team=dict(dir=f"{HOME}/profiles/team")))
+        root_call("tee", path, input=json.dumps(config))
+        root_call("mkdir", "-p", home)
+        root_call("tee", home / "login", input="synthetic")
+        root_call("chmod", "0600", home / "login")
+        notes = bench.root / "notes/claude"
+        notes.touch()
+        notes.chmod(0o666)
+        (bench.root / "bin/claude").write_text(OFFERING.replace("NOTES", str(notes)))
+        (bench.root / "bin/claude").chmod(0o755)
+        answer = bench.answer
+        bench.answer = lambda path, body, token: (200, dict(readiness_listed_models=True)) if path == "config" else answer(path, body, token)
+        bench.start()
+        bench.wait(lambda: notes.read_text().endswith("\n"), 120, "the question for the models")
+        user, entries, place = notes.read_text().splitlines()[0].split(" ", 2)
+        holds(user == str(SHARED), f"user {user} was started to ask for the models")
+        assert entries == "0", "the question was not asked in an empty folder"
+        bench.wait(lambda: any("claude-nova-9" in json.dumps(beat) for beat in bench.beats), 60, "the models in the report")
+        assert call("docker", "exec", NAME, "test", "-e", place, check=False).returncode == 1, "the folder of the question is left"
+        bench.halt()
+
+
 SKILL = "# How to look at a synthetic anvil\n"
 
 
@@ -835,7 +889,7 @@ def killed(suite):
 
 if __name__ == "__main__":
     hosted()
-    attacks = [pi_key, model_keys, sign_in, profile, chat_hop, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions, installed]
+    attacks = [pi_key, model_keys, sign_in, profile, model_list, chat_hop, checkouts, base_owner, base_busy, tree_busy, sweep_busy, desk_crowd, desk_questions, installed]
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:
