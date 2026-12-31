@@ -558,9 +558,11 @@ def model_list(suite):
         config = json.loads(root_call("cat", path).stdout)
         config.update(default_profile="team", profiles=dict(team=dict(dir=f"{HOME}/profiles/team")))
         root_call("tee", path, input=json.dumps(config))
-        root_call("mkdir", "-p", home)
+        root_call("mkdir", "-p", home, home.with_name("codex"))
         root_call("tee", home / "login", input="synthetic")
         root_call("chmod", "0600", home / "login")
+        # Like the rest of a volume of an older image. Without FOWNER the image cannot move what is root's.
+        root_call("chown", "-R", f"{RUNNER}:{GROUP}", bench.volume / "profiles")
         notes = bench.root / "notes/claude"
         notes.touch()
         notes.chmod(0o666)
