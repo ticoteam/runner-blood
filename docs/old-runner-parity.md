@@ -82,6 +82,7 @@ These two are on `ai-commands`.
 | The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
 | The live browser's `download` | Merged |
 | Antigravity plans, Gemini keys and Agent Platform | [Registered ACP tests](../tests/real_antigravity.py) exercise method selection, a switch from legacy to unified sign-in, and a revision change. Keeping the thread ID alone loses the conversation on a new plan. The command needs access to its conversation folder and index, while each plan keeps its login private. |
+| Private Git mirrors | [Local Git tests](../tests/repositories.py) cover a renamed default branch, stale hub metadata, an offline task and refusal to use a damaged mirror. [Image checks](../tests/real_image.py) check ownership. The authenticated fetch belongs in the supervisor's state folder. A separate checkout owner receives only a Git bundle, so the runner's folder remains private. A damaged or unsupported mirror is kept for inspection. Automatic rebuilding after proving every ref is published still differs from Rust. |
 | Burst workers | [Registered Burst checks](../tests/real_burst.py) use a private local Git remote. Preparation and launch each check the checkout. A successful push alone cannot establish handoff to Base. The commit must be on the remote default branch before completion. A restart can verify it but cannot push unreviewed commits. |
 | Voice sessions, resume and input hints | Implemented in real mode. [Registered call checks](../tests/real_voice.py) cover subscription requirements, long notes, interruptions and accounting. The shared loop already handled speech in fixtures. The real HTTP path capped a query-bearing input poll at 64 KiB, and settlement dropped the filtered token events. |
 | A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
@@ -101,7 +102,6 @@ These two are on `ai-commands`.
 | Claude managed by an organisation | M |
 | Moving an older computer's secrets into the vault | M |
 | Certificates from the macOS keychain, and an embedded root list | M |
-| A private Git mirror beside each clone | M |
 | Ending a turn's search of the whole disk | S |
 | `flight summary`, `screen` commands, and a `doctor` that asks the providers | M |
 | The status that `scripts/tico-computer` reads from files | S |

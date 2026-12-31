@@ -60,6 +60,11 @@ def git(*words, cwd):
                    capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1"})
 
 
+def runner_root(binary):
+    """Use the matching checkout for an older Rust binary in parity-hub."""
+    return Path(binary).parent if Path(binary).name == "runner" and (Path(binary).parent / "runner-rs/Cargo.toml").is_file() else SOURCE
+
+
 class Computer:
     """One enrolled computer: its home, its projects folder and the runner process on it."""
 
@@ -74,7 +79,7 @@ class Computer:
         self.log, self.process, self.id = self.root / "runner.log", None, ""
         self.env = {
             "HOME": str(self.home), "PATH": f"{self.bin}:{PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
-            "LANG": "C.UTF-8", "TICO_ROOT": str(SOURCE), "TICO_RUNNER_PYTHON": str(PYTHON), "TICO_RUNNER_SELF_UPDATE": "0",
+            "LANG": "C.UTF-8", "TICO_ROOT": str(runner_root(self.runner)), "TICO_RUNNER_PYTHON": str(PYTHON), "TICO_RUNNER_SELF_UPDATE": "0",
             "OPENAI_API_KEY": "fixture-openai-key",
         }
 
@@ -82,6 +87,7 @@ class Computer:
         """The same computer and state folder, with another program as its runner."""
         assert self.process is None
         self.runner = Path(runner)
+        self.env["TICO_ROOT"] = str(runner_root(self.runner))
         (self.bin / "tico-runner").unlink()
         (self.bin / "tico-runner").symlink_to(self.runner)
 
@@ -896,7 +902,7 @@ def commit_nobody_looked_at_stays_here(company):
     link = worktree_of(hub, task)
     head = tip(first.projects / link["path"])
     first.kill()
-    if company.reference:
+    if company.rust_layout:
         for folder in (*closes.folders.values(), *moves.folders.values(), first.projects / link["path"]):
             shared = folder / git_said(folder, "rev-parse", "--git-common-dir")
             assert list(shared.glob("tico-unchecked-*")), f"the killed turn left no mark in {folder}"
@@ -905,7 +911,7 @@ def commit_nobody_looked_at_stays_here(company):
     first.start()
     # The Rust runner may have tried its copy while the turn still ran. It then knew the secret, and goes on saying that
     # the commit holds one, which is as true.
-    why = "secret" if company.reference else "not checked for secrets yet"
+    why = "secret" if company.rust_layout else "not checked for secrets yet"
     closes.until_told("backup_error", why)
     moves.until_told("backup_error", why)
     assert not tip(origin, saved_branch(task, link)), UNSEEN
@@ -2352,6 +2358,7 @@ def usage_is_read_when_asked(company):
 
 class Company:
     def __init__(self, root, runner, other, reference):
+        self.rust_layout = reference
         self.root, self.runner, self.other, self.reference = Path(root), runner, other, reference
         self.hub, self.computers, self.facts = Hub(self.root / "hub", SOURCE, PYTHON), [], {}
         self.hub.start()

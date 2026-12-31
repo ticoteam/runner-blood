@@ -26,12 +26,16 @@ priv struct RealSide {
     asked: bool = false
     asked_at: u64 = 0
     asked_hinted: bool = false
+    asking: bool = false
+    asking_hinted: bool = false
+    checked_key: bool = false
+    key_at: u64 = 0
     complaint: str = ""
 }
 
 priv fn open_side(config: std.json.Value) -> RealSide needs { Local } {
     let registration = string(field(config, "synthetic"), "registration")
-    if host_env("TICO_SIDE_JOBS") != "1" || !registration.starts_with("/") || !flag(config, "claim_work") { return RealSide {} }
+    if host_env("TICO_SIDE_JOBS") != "1" || !registration.starts_with("/") { return RealSide {} }
     let seconds = std.num.parse_u64(host_env("TICO_SIDE_JOBS_POLL")) ?? 0
     let every = if seconds > 0 && seconds < 3600 { seconds * 1000 } else { SIDE_EVERY }
     let children: Vec<SideChild> = [
@@ -74,18 +78,33 @@ priv fn side_say(mut side: RealSide, note: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Tico side jobs: $note")
 }
 
-// What is wanted here changes only with an answer. A hub that cannot say
-// leaves everything as it is.
+// A hint arriving during a read belongs to the next read. Keep the short
+// interval if the previous answer predates the hub's acceptance of hints.
+priv fn begin_side_read(mut side: RealSide, mut hint: bool, hinted: bool, now: u64) -> bool {
+    if side.asking { return true }
+    let every = if hinted && side.asked_hinted { SIDE_HINTED } else { side.every }
+    if side.asked && !hint && job_elapsed(now, side.asked_at) < every { return false }
+    hint = false
+    side.asking = true
+    side.asking_hinted = hinted
+    true
+}
+
+// Only a reply changes the assignment. The local Close key still needs a
+// check at the ordinary interval, even while the hub pushes importer hints.
 priv fn side_ask(mut side: RealSide, mut hint: bool, hinted: bool, port: u64, config: std.json.Value, now: u64)
     needs { Local, std.sys.Fs, std.sys.Stdio } {
-    let every = if hinted && side.asked_hinted { SIDE_HINTED } else { side.every }
-    if side.asked && !hint && job_elapsed(now, side.asked_at) < every { return }
+    if !side.checked_key || (hint && !side.asking) || job_elapsed(now, side.key_at) >= side.every {
+        side.checked_key = true
+        side.key_at = now
+        side.children[1].job.sources = if close_wanted(config) { ["close"] } else { [] }
+    }
+    if !begin_side_read(mut side, mut hint, hinted, now) { return }
     let .Some(answer) = ask(port, "runners/importers", "", "") else { return }
-    hint = false
+    side.asking = false
     side.asked = true
     side.asked_at = now
-    side.asked_hinted = hinted
-    side.children[1].job.sources = if close_wanted(config) { ["close"] } else { [] }
+    side.asked_hinted = side.asking_hinted && hinted
     if success(answer) { side.children[0].job.sources = importer_sources(answer.body) }
     // This computer's person may not run importers.
     else if answer.status == 403 { side.children[0].job.sources = [] }
@@ -206,4 +225,21 @@ test "an importer is known by name and any other is left alone" {
 test "a Close key counts only when it has a value" {
     assert has_close_key("# x\nOTHER=1\n CLOSE_API_KEY = 'abc'\n")
     assert !has_close_key("CLOSE_API_KEY=\"\"\n") && !has_close_key("#CLOSE_API_KEY=abc\n") && !has_close_key("")
+}
+
+test "a change during an importer read survives until the next request starts" {
+    let side = RealSide {}
+    let hint = true
+    assert begin_side_read(mut side, mut hint, false, 1) && !hint
+    hint = true
+    assert begin_side_read(mut side, mut hint, true, 2) && hint && !side.asking_hinted
+    side.asking = false
+    side.asked = true
+    side.asked_at = 3
+    assert begin_side_read(mut side, mut hint, true, 4) && !hint && side.asking_hinted
+    side.asking = false
+    side.asked_at = 5
+    side.asked_hinted = true
+    assert !begin_side_read(mut side, mut hint, true, 60005)
+    assert begin_side_read(mut side, mut hint, false, 60005)
 }

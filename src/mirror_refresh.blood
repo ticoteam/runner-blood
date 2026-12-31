@@ -8,13 +8,17 @@ priv struct MirrorJob {
     run: RealRun = RealRun {}
 }
 
-priv fn mirror_offer(mut desk: CredentialDesk, ask: DeskAsk, token: str) -> bool needs { Local, std.sys.Clock } {
+priv fn mirror_offer(mut desk: CredentialDesk, ask: DeskAsk, token: str, owner: str) -> bool needs { Local, std.sys.Clock } {
     let name = string(json(ask.line), "repository")
     if desk.mirrors.len() >= 4 || !desk.root.starts_with("/") || !github_name(name) ||
         !runner.commands.plain_token(token) || Local.users_acting() != 0 { return false }
     let request = std.json.object()
     request.push("repository", .Str(name))
     request.push("token", .Str(token.clone()))
+    if Local.users_on() != 0 {
+        request.push("projects", .Str(desk.projects.clone()))
+        request.push("owner", .Str(owner.clone()))
+    }
     let job = MirrorJob { id: ask.id, bearer: ask.bearer.clone() }
     if !real_run_open(mut job.run, own_program(), ["mirror-refresh"], desk.root, pass_vars(),
         request.finish().encode(), now_us() / 1000 + 55000) { return false }
@@ -36,17 +40,47 @@ priv fn mirror_jobs(mut desk: CredentialDesk, active: Vec<Turn>, now: u64) needs
     }
 }
 
+// An isolated turn cannot open the runner's state folder. Install only
+// the default branch as that same checkout owner, using a private bundle.
+priv fn mirror_for_turn(ask: std.json.Value) -> BaseMirror
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Kept } {
+    let name = string(ask, "repository")
+    let token = string(ask, "token")
+    if !github_name(name) || !runner.commands.plain_token(token) { fail kept("No mirror grant") }
+    let owner = string(ask, "owner")
+    if owner.is_empty() { return mirror_refresh(name, "", token, 15, true)? }
+    let projects = string(ask, "projects")
+    if !projects.starts_with("/") || projects == "/" || !users_begin(projects, "").is_empty() { fail kept("No checkout owner") }
+    let was = Local.act(owner)
+    defer Local.act_back(was)
+    if Local.users_acting() == 0 || !users_refusal().is_empty() { fail kept("No checkout owner") }
+    let workspace = bot_projects(projects, owner)
+    let path = "$workspace/repos/${repository_folder(name)}"
+    if !install_git_problem(path).is_empty() { fail kept("Reserved checkout") }
+    work_folder(workspace, "repos", false)?
+    let w = base_work(workspace, name)
+    w.seconds = 15
+    let m = mirror_for_base(w, token)?
+    if m.empty { return m }
+    defer { if !m.bundle.is_empty() { let _ = try std.sys.Fs.remove(m.bundle) } }
+    let adopted = is_present(path) && (!base_marker(path).is_object() || flag(base_marker(path), "adopted"))
+    mirror_apply(mut w, m, path, adopted)?
+    m.supplied = true
+    m
+}
+
 // The child gets the read grant on stdin, never on its command line. A
 // refresh returns a location and branch or a warning, never a credential.
 priv fn mirror_command(ask: std.json.Value) -> u8
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let mirror = mirror_refresh(string(ask, "repository"), "", string(ask, "token"), 15, true) catch {
+    let mirror = mirror_for_turn(ask) catch {
         Kept { .. } => return 1
     }
     let reply = std.json.object()
     if mirror.empty { reply.push("empty", .Bool(true)) }
     else {
-        reply.push("mirror", .Str(mirror_uri(mirror.path)))
+        if mirror.supplied { reply.push("supplied", .Bool(true)) }
+        else { reply.push("mirror", .Str(mirror_uri(mirror.path))) }
         reply.push("default_branch", .Str(mirror.branch.clone()))
         if mirror.warning.is_empty() { reply.push("refreshed", .Bool(true)) }
         else {
@@ -76,6 +110,13 @@ priv fn mirror_local(w: TaskCheckout, base: str) -> BaseMirror
     let path = mirror_location(string(reply, "mirror"), w.name)
     let warning = string(reply, "warning")
     let clean = work_basis(false)
+    if flag(reply, "supplied") && is_folder("$base/.git") {
+        let branch = string(reply, "default_branch")
+        if branch_name(branch) && origin_matches(work_git_for(base, clean, ["config", "--get", "remote.origin.url"], 10).out.trim(), w) &&
+            work_git_for(base, clean, ["show-ref", "--verify", "refs/remotes/origin/$branch"], 10).ok {
+            return BaseMirror { supplied: true, branch, warning }
+        }
+    }
     if path.is_empty() && is_folder("$base/.git") {
         let said = work_git_for(base, clean, ["config", "--local", "--get", "remote.tico-mirror.url"], 10)
         if said.ok { path = mirror_location(said.out.trim(), w.name) }

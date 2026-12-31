@@ -45,6 +45,7 @@ priv struct HarnessHost {
     config_wake: bool = false
     next_poll: u64 = 0
     next_config: u64 = 0
+    config_extended: bool = false
     next_roster: u64 = 0
     failures: u64 = 0
     pause: u64 = 0
@@ -364,13 +365,23 @@ priv fn harness_signed_out(mut holds: Vec<HarnessHold>, profiles: std.json.Value
     }
 }
 
+// A quiet stream or an assignment shared from another computer puts the
+// config back on its minute clock even halfway through a longer interval.
+priv fn harness_config_due(next: u64, pushed: bool, shared: bool, now: u64) -> bool {
+    if now >= next { return true }
+    (!pushed || !shared) && next - now <= HARNESS_BACKUP_MS - HARNESS_CONFIG_MS
+}
+
 priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes)
     needs { Local, std.sys.Fs, std.sys.Clock } {
     if host.config_wake && host.config_read.handle.is_none() {
         host.config_wake = false
         host.next_config = now
     }
-    if host.config_read.handle.is_some() || (now >= host.next_config && now >= host.pause) {
+    let shared = !host.branch && !host.roster.is_null()
+    let due = if host.config_extended { harness_config_due(host.next_config, pushed, shared, now) }
+        else { now >= host.next_config }
+    if host.config_read.handle.is_some() || (due && now >= host.pause) {
         if browser_http(mut host.config_read, port, "config", "", "", now, mut scratch) is .Some(r) {
             harness_heard(mut host, r.status, now)
             let ok = success(r) && r.body.is_object()
@@ -387,7 +398,8 @@ priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, 
             // A refused first read still leaves the bots' own harnesses to
             // install. A hub that is down decides nothing until the next read.
             if ok || !harness_down(r.status) { host.settled_config = true }
-            let wait = if ok && pushed && !host.branch { HARNESS_BACKUP_MS } else { HARNESS_CONFIG_MS }
+            host.config_extended = ok && pushed && shared
+            let wait = if host.config_extended { HARNESS_BACKUP_MS } else { HARNESS_CONFIG_MS }
             host.next_config = now + wait
         }
     }
@@ -796,4 +808,12 @@ test "computer quota is shared only where the named profile shares that login" {
     t.outcome = "completed"
     settle_login(mut holds, profiles, t, Windows {}, now)
     assert holds.is_empty()
+}
+
+test "a five minute config interval reverts to one minute when hints stop" {
+    assert !harness_config_due(300001, true, true, 60001)
+    assert !harness_config_due(300001, false, true, 60000)
+    assert harness_config_due(300001, false, true, 60001)
+    assert harness_config_due(300001, true, false, 60001)
+    assert harness_config_due(300001, true, true, 300001)
 }
