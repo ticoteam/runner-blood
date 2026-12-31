@@ -51,8 +51,8 @@ SILENT = 20  # seconds after which a turn that is over and has no answer will no
 # work back within 20 s of its start, or its lease runs out, and until then the run is not over.
 UNSURE = 40
 # Of each fault: the letter of its names, and for each round (seconds after the last model was asked, seconds it lasts).
-PASSES, EACH = 3, 4
-FAULTS = dict(hub=("u", ((3, 9),) * PASSES * EACH))
+FAULTS = dict(killed=("k", ((3, 0), (8, 0))), cut=("l", ((3, 5), (3, 12))), garbled=("g", ((0, 0), (0, 0))),
+              bytes=("b", ((0, 0), (0, 0))), hub=("u", ((3, 2), (3, 9), (3, 9), (3, 9))))
 
 
 def finish(agent, row):
@@ -144,8 +144,8 @@ def round_of(case, fault, number, pool):
     requests = case.relay.take()[0]
     case.relay.reader.read = read
     seen = [[round((one["arrived"] - over) / MS), one["path"].split("?")[0], one["status"], round((one["answered"] - one["arrived"]) / MS), one["connection"]]
-            for one in requests if one["answered"] >= begun]
-    found = dict(case=fault, round=number, turns=len(names), seen=seen, opens=[round((at - over) / MS) for at in opens if at >= begun], began_ms=(begun - over) / MS, lost=0, repeated=0, asked_again=0, runs=0, text_gone=0,
+            for one in requests if over and one["answered"] >= begun]
+    found = dict(case=fault, round=number, turns=len(names), seen=seen, opens=[round((at - over) / MS) for at in opens if at >= begun] if over else [], began_ms=(begun - over) / MS if over else 0, lost=0, repeated=0, asked_again=0, runs=0, text_gone=0,
                  lasted_ms=(over - begun) / MS if over else 0, times=dict(recovered=[]), wrong=[])
     for agent, row, (done, runs) in zip(case.agents, rows, ends, strict=True):
         name = row["name"]
@@ -201,7 +201,7 @@ def main():
             tico.reported(company.hub, computer, build)
             assert computer.stop() == 0, "the runner did not stop cleanly"
         places = orders(len(builds))
-        for turn, place, index in [(turn, place, index) for turn in range(PASSES) for place, index in enumerate(places[turn % len(places)])]:
+        for place, index in enumerate(places[worker % len(places)]):
             label, began = builds[index]["label"], time.monotonic()
             computer, bots = computers[label]
             where = dict(worker=worker, build=label, kind="fault", road="far", place=place, cpu=cpu and cpu[1])
@@ -211,11 +211,11 @@ def main():
                 link.choose("far")
                 link.check("far")
                 computer.start()
-                case.open(f"f{turn}", plan["agents"])
+                case.open("f", plan["agents"])
                 case.close()
                 with ThreadPoolExecutor(plan["agents"]) as pool:
                     for fault in FAULTS:
-                        for number in range(turn * EACH, turn * EACH + EACH):
+                        for number in range(len(FAULTS[fault][1])):
                             row = where | round_of(case, fault, number, pool)
                             rows.append(row)
                             failed += bool(row["wrong"])
