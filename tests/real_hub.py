@@ -2129,11 +2129,11 @@ def turn_ai(hub, computer, harness, on):
 def an_ai_turned_off_takes_no_company_turn(company):
     """The owner turned Claude off on this computer. A person's own copy of it still answers and is signed in, and yet no
     turn goes there when Codex runs out."""
-    hub, computer = company.hub, company.computer("refused").enrol()
+    hub, computer = company.hub, company.computer("switched-off").enrol()
     shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
     computer.release("claude")
     with claude_allowed(company):
-        bot = computer.bot("refused")
+        bot = computer.bot("switched-off")
         computer.start()
         until_ready(hub, computer, "claude")
         # On first, so that the report shows when the runner heard of "off".
