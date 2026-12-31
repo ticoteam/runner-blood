@@ -31,6 +31,14 @@ class API(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_CONNECT(self):
+        # A corporate proxy handshake ends here. No forwarding or dial.
+        with self.server.guard:
+            self.server.seen.append((time.monotonic(), "CONNECT", self.path, dict(self.headers)))
+        self.send_response(403)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         hub = self.server
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -165,7 +173,11 @@ def check_https_enrollment():
         _, stranger = certificate(root, "stranger")
         with serving(context) as hub:
             path = root / ".config/tico/runner.json"
-            for bundle in (stranger, root / "missing.pem", root / "code.json"):
+            incomplete = root / "incomplete.pem"
+            incomplete.write_text("-----BEGIN CERTIFICATE-----\n")
+            enroll(root, hub.url, expected=1)
+            assert not hub.seen and not path.exists()
+            for bundle in (stranger, root / "missing.pem", root / "code.json", incomplete):
                 enroll(root, hub.url, expected=1, TICO_CA_BUNDLE=str(bundle))
                 assert not hub.seen and not path.exists()
             done = enroll(root, hub.url + "/", "--environment", "staging", TICO_CA_BUNDLE=str(trusted))
@@ -186,6 +198,25 @@ def check_https_enrollment():
             asked = len(hub.seen)
             call(root, "status", expected=1, TICO_CA_BUNDLE=str(stranger))
             assert len(hub.seen) == asked
+
+
+def check_https_proxy():
+    # A trusted TLS proxy can see the hub authority. It cannot see the
+    # registration bearer. An untrusted TLS proxy must see neither.
+    with home() as root:
+        context, trusted = certificate(root, "proxy")
+        _, stranger = certificate(root, "stranger")
+        with serving(context) as proxy, serving(context) as hub:
+            config = register(root, hub)
+            env = dict(https_proxy=proxy.url, no_proxy="")
+            call(root, "--config", config, "status", expected=1, TICO_CA_BUNDLE=str(stranger), **env)
+            assert not proxy.seen and not hub.seen
+            call(root, "--config", config, "status", expected=1, TICO_CA_BUNDLE=str(trusted), **env)
+            connects = proxy.requests("CONNECT")
+            assert connects and not hub.seen
+            for _, _, authority, headers in connects:
+                assert authority == f"127.0.0.1:{hub.server_port}", authority
+                assert TOKEN not in repr(headers) and "Authorization" not in headers
 
 
 def check_enrollment_answers():
@@ -351,6 +382,43 @@ def running(root, path, program=RUNNER, **extra):
             if process.poll() is None:
                 process.kill()
             process.wait()
+
+
+def check_private_registration():
+    """Use a disposable Tico Cloud VM and a new registration with separate bot users."""
+    assert os.geteuid() == 0 and PLATFORM == "linux"
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "self-hosted"
+    assert os.environ.get("GITHUB_WORKFLOW_REF") == "ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main"
+    with home() as root, serving() as hub:
+        root.chmod(0o711)
+        binary = root / "runner"
+        shutil.copyfile(RUNNER, binary)
+        binary.chmod(0o755)
+        path = register(root, hub)
+        secrets = root / "work/secrets"
+        nested = secrets / "profiles"
+        nested.mkdir(parents=True)
+        value = nested / "example.env"
+        value.write_text("EXAMPLE=fixture\n")
+        value.chmod(0o644)
+        regular = root / "untouched"
+        regular.write_text("outside")
+        regular.chmod(0o644)
+        (secrets / "link").symlink_to(regular)
+        settings = dict(TICO_RUNNER_BOT_UIDS="20000-20999")
+        with running(root, path, program=binary, **settings) as proc:
+            wait_for(proc, lambda: hub.requests("runners/heartbeat"), 40, "separate users")
+            assert mode(secrets) == mode(nested) == 0o700 and mode(value) == 0o600
+            assert mode(regular) == 0o644 and (secrets / "link").is_symlink()
+            # A second command can check the same registration without taking
+            # its lock, altering the caller's folder or stopping the runner.
+            report = subprocess.run([binary, "--config", path, "doctor"], cwd=root,
+                                    env=environment(root, **settings), capture_output=True, text=True, timeout=45)
+            assert report.returncode == 0, report.stderr
+            assert json.loads(report.stdout)["runner_id"] == "live-1"
+            assert mode(root) == 0o711 and mode(regular) == 0o644
+            assert not (root / "users").exists() and proc.poll() is None
+    print("PASS separate bot users, private files and concurrent doctor")
 
 
 def check_doctor_logins():
@@ -619,7 +687,10 @@ def check_service():
 
 
 assert "TICO_SYNTHETIC" not in os.environ
-for check in (check_https_enrollment, check_enrollment_answers, check_commands, check_run_migrations,
+if sys.argv[2:] == ["--private-registration"]:
+    check_private_registration()
+    sys.exit(0)
+for check in (check_https_enrollment, check_https_proxy, check_enrollment_answers, check_commands, check_run_migrations,
               check_doctor_logins, check_local_status, check_outage, check_update, check_follow, check_service):
     check()
     print("ok", check.__name__, flush=True)

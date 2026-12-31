@@ -214,10 +214,19 @@ priv struct Trust {
 // TICO_CA_BUNDLE is for a hub behind a private authority. If it is unusable
 // the runner stops, because falling back would hide the operator's mistake.
 priv fn choose_trust() -> Trust needs { Local } {
-    let named = absolute(host_env("TICO_CA_BUNDLE"))
-    if !named.is_empty() {
+    let configured = host_env("TICO_CA_BUNDLE")
+    if !configured.is_empty() {
+        let named = absolute(configured)
+        if named.is_empty() { return Trust { problem: "TICO_CA_BUNDLE cannot be resolved" } }
         if Local.ca_usable(named) == 1 { return Trust { path: named, source: "TICO_CA_BUNDLE" } }
         return Trust { problem: "TICO_CA_BUNDLE names $named, which holds no readable certificate" }
+    }
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = Local.platform_ca(mut room.slice_mut(0, 8192))
+    if size < 0 { return Trust { source: "the system trust store" } }
+    if size > 0 {
+        let path = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+        if !path.is_empty() { return Trust { path, source: "the system trust store" } }
     }
     for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
                  "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"] {
@@ -240,8 +249,12 @@ priv fn own_program() -> str needs { Local } {
 
 // A program inside a turn may be told its trust list only in the common way.
 priv fn turn_trust() -> Trust needs { Local } {
-    let common = absolute(host_env("SSL_CERT_FILE"))
-    if host_env("TICO_CA_BUNDLE").is_empty() && !common.is_empty() && Local.ca_usable(common) == 1 {
+    let supplied = host_env("SSL_CERT_FILE")
+    if host_env("TICO_CA_BUNDLE").is_empty() && !supplied.is_empty() {
+        let common = absolute(supplied)
+        if common.is_empty() || Local.ca_usable(common) != 1 {
+            return Trust { problem: "SSL_CERT_FILE holds no readable certificate" }
+        }
         return Trust { path: common, source: "SSL_CERT_FILE" }
     }
     choose_trust()

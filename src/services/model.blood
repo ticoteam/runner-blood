@@ -405,3 +405,14 @@ test "a local model request belongs to the selected listener only" {
     assert ok == 200 && length == 5 && !wire.contains("fixture-value") && !wire.contains("127.0.0.1")
     assert !model_done(mut w, "turn", true, "")
 }
+
+test "the owner checks the provider, host, length and route and rebuilds the headers" {
+    let head = "POST /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 2"
+    let (ok, canonical, n) = model_wire("codex", "$head\r\nAuthorization: Bearer example\r\nCookie: private\r\nOpenAI-Beta: test", 2)
+    assert ok == 200 && n == 2 && canonical == "$head\r\nopenai-beta: test\r\n\r\n"
+    let (other, _, _) = model_wire("claude", head, 0)
+    let (extra, _, _) = model_wire("codex", head, 3)
+    let (host, _, _) = model_wire("codex", "$head\r\nHost: example.invalid", 0)
+    let (path, _, _) = model_wire("codex", "POST /anything HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 0", 0)
+    assert other == 400 && extra == 400 && host == 400 && path == 400
+}

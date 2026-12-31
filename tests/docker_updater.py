@@ -1,9 +1,13 @@
 #!/usr/bin/python3 -B
-"""A runner in a container and the updater beside it: python3 tests/docker_updater.py RUNNER
+"""A runner in a container and the updater beside it: python3 tests/docker_updater.py RUNNER [--long]
 
 The updater is simulated and answers as Tico's docker/updater.py does. An image
 is only the release that TICO_VERSION names. Nothing here talks to Docker. The
-runner looks at the updater every 30 seconds, so the long case takes minutes."""
+runner asks the updater before each heartbeat, about every ten seconds here.
+--long also waits out the real twenty minutes that an older hub is given. No
+setting shortens that wait: the unit tests of docker_updater.blood pass the time
+instead. tests/docker_real_updater.py runs the same runner against Tico's own
+updater."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -19,6 +23,7 @@ import time
 sys.dont_write_bytecode = True
 OLD, NEW = "0.7.1", "0.7.2"
 SECRET = "synthetic-updater-token"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 def peer(root):
@@ -68,7 +73,10 @@ class Updater(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != f"Bearer {SECRET}":
             status, answer = 401, dict(error="unauthorized")
         elif self.command == "GET" and self.path == "/status":
+            server.looks.append(time.monotonic())
             status, answer = 200, server.status
+            if answer.get("counted"):
+                answer = dict(answer, message=f"look {len(server.looks)}")
         elif self.command == "POST" and self.path == "/update":
             server.asked.append(json.loads(raw))
             status, answer = server.code, {}
@@ -92,18 +100,24 @@ class Box:
     def __init__(self, hub):
         self.hub, self.process, self.sidecar, self.port = hub, None, None, 0
         self.status, self.code, self.claims = dict(state="idle", to="", message=""), 202, 0
-        self.asked, self.token = [], hub.root / "updater-token"
+        self.asked, self.looks, self.told, self.token = [], [], [], hub.root / "updater-token"
+        self.features = dict(runner_drain=True, runner_commit=True)
+        self.image = hub.root / "image"  # where the image keeps the installation
+        self.image.mkdir()
+        (self.image / "release-manifest.json").write_text(json.dumps(dict(commit=COMMIT, repository="acme/synthetic")))
         self.token.write_text(SECRET + "\n")
         self.hold = hub.state / "docker-update-hold.json"
         answer = hub.answer
 
         def with_release(path, body, token, key):
             if path == "runners/desired?kind=docker":
-                return 200, dict(version=NEW, features=dict(runner_drain=True))
+                return 200, dict(version=NEW, features=self.features)
             if path.startswith("runners/me/events?") and "kind=docker" in path:
                 return 404, {}
             if path == "jobs/claim":
                 self.claims += 1
+            if path == "runners/heartbeat":
+                self.told.append((body.get("update", {}).get("error"), len(self.looks)))
             return answer(path, body, token, key)
 
         hub.answer = with_release
@@ -112,6 +126,7 @@ class Box:
         self.sidecar = ThreadingHTTPServer(("127.0.0.1", self.port), Updater)
         self.port = self.sidecar.server_port
         self.sidecar.status, self.sidecar.code, self.sidecar.asked = self.status, self.code, self.asked
+        self.sidecar.looks = self.looks
         threading.Thread(target=self.sidecar.serve_forever, kwargs=dict(poll_interval=.05), daemon=True).start()
 
     def down(self):
@@ -124,7 +139,7 @@ class Box:
         self.hub.beats.clear()
         self.hub.offered = None
         env = dict(HOME=str(self.hub.root), PATH=f"{self.hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
-                   LANG="C.UTF-8", TICO_RUNNER_KIND="docker", TICO_VERSION=image,
+                   LANG="C.UTF-8", TICO_RUNNER_KIND="docker", TICO_VERSION=image, TICO_ROOT=str(self.image),
                    TICO_UPDATER_URL=f"http://127.0.0.1:{self.port}/", TICO_UPDATER_TOKEN_FILE=str(self.token))
         env.update(more)
         with (self.hub.root / "run.log").open("a") as log:
@@ -200,6 +215,7 @@ def replaced():
         this.start(OLD)
         beat = this.says("failed", "the updater did not answer")
         assert beat["release"] == OLD and beat["kind"] == "docker" and beat["update"]["target"] == NEW, beat
+        assert beat["commit"] == COMMIT, beat
         turn(this, "m1")
         this.until((this.hub.root / "working").exists, "a turn starts while the updater is away")
 
@@ -251,6 +267,7 @@ def answers():
             if state == "failed" and asked:
                 saved = json.loads((this.hub.state / "update-status.json").read_text())
                 assert saved["state"] == "failed" and saved["target"] == NEW and error in saved["error"], saved
+                assert f"Tico update: {error}\n" in (this.hub.state / "update.log").read_text()
             if state != "updating":
                 (this.hub.root / "finish").touch()
                 turn(this, "m1")
@@ -294,7 +311,68 @@ def broken_hold():
         this.stop()
 
 
+def in_step():
+    """Each heartbeat carries what the updater said just before it, and nothing else asks the updater."""
+    with box() as this:
+        this.status = dict(state="uncertain", to=f"v{NEW}", message="", counted=True)
+        this.up()
+        this.start(NEW)
+        this.until(lambda: len(this.looks) >= 5, "the updater is asked again and again", 90)
+        this.stop()
+        told = [(error, looks) for error, looks in this.told if error and error.startswith("look ")]
+        assert len(told) >= 3 and all(error == f"look {looks}" for error, looks in told), told
+        gaps = [after - before for before, after in zip(this.looks[2:], this.looks[3:])]
+        assert all(gap < 20 for gap in gaps), gaps
+
+
+def hold_errors():
+    """A hold that cannot be saved or removed keeps holding, says so, and ends once the disk lets it."""
+    with box() as this:
+        this.up()
+        this.start(NEW)
+        this.says("idle")
+        # A folder in the place of the file: neither a rename nor a removal of a file gets past it.
+        this.hold.mkdir()
+        (this.hold / "kept").touch()
+        this.sidecar.status = dict(state="restarting", to=f"v{NEW}", message="switching")
+        this.says("updating", "switching (could not save this hold, so a restart would lose it")
+        turn(this, "m1")
+        (this.hub.root / "finish").touch()
+        this.sidecar.status = dict(state="healthy", to=f"v{NEW}", message="")
+        this.says("updating", f"the update to v{NEW} settled, but its saved hold could not be removed")
+        this.quiet()
+        assert this.hub.turns and not this.asked
+        # The place is free again, so the next check saves the hold, and the outcome then ends it.
+        this.hold.rename(this.hub.root / "moved")
+        this.says("idle")
+        this.until(lambda: "m1" in this.hub.completions, "work goes on")
+        assert not this.hold.exists()
+        this.stop()
+
+
+def older_hub():
+    """A hub without drains keeps getting claims for twenty minutes, although the update is due."""
+    with box() as this:
+        this.features = {}
+        this.up()
+        turn(this, "m1")
+        this.start(OLD)
+        this.until((this.hub.root / "working").exists, "the turn starts")
+        this.says("waiting")
+        begun = time.monotonic()
+        assert "commit" not in this.beat(), "a hub that did not ask for the commit gets none"
+        time.sleep(19 * 60)
+        before = this.claims
+        this.until(lambda: this.claims > before, "work is still taken after nineteen minutes", 50)
+        time.sleep(max(0, begun + 20 * 60 + 5 - time.monotonic()))
+        this.quiet(60)
+        assert not this.asked and this.process.poll() is None, "the update waits for the running turn"
+        (this.hub.root / "finish").touch()
+        this.until(lambda: this.asked, "the updater is asked")
+        this.stop()
+
+
 if __name__ == "__main__":
-    for run in (answers, broken_hold, replaced):
+    for run in (answers, in_step, broken_hold, hold_errors, replaced, *([older_hub] if "--long" in sys.argv else [])):
         run()
         print("PASS", run.__name__, flush=True)

@@ -123,7 +123,10 @@ priv fn fetch_config(request: RealFetch) -> str {
         "header = \"Accept: application/json\""]
     lines.push(if plain { "proto = \"=http\"" } else { "proto = \"=https\"" })
     if plain { lines.push("noproxy = \"*\"") }
-    if !request.ca.is_empty() { lines.push("cacert = ${fetch_quoted(request.ca)}") }
+    if !request.ca.is_empty() {
+        lines.push("cacert = ${fetch_quoted(request.ca)}")
+        lines.push("proxy-cacert = ${fetch_quoted(request.ca)}")
+    }
     if !secret.is_empty() { lines.push("header = ${fetch_quoted(secret)}") }
     for header in request.headers { lines.push("header = ${fetch_quoted(header)}") }
     if !request.body.is_empty() {
@@ -197,6 +200,8 @@ test "a private request keeps its token off the command line and refuses odd inp
     assert config.contains(r#"header = "Authorization: Bearer quo\"te\\d""#)
     assert config.contains(r#"data-raw = "{\"a\":\"b\"}""#)
     assert config.contains("proto = \"=https\"") && !config.contains("location")
+    let pinned = fetch_config(RealFetch { url: "https://hub.example", ca: "/private/roots.pem" })
+    assert pinned.contains(r#"cacert = "/private/roots.pem""#) && pinned.contains(r#"proxy-cacert = "/private/roots.pem""#)
     assert fetch_config(RealFetch { url: "file:///etc/passwd" }).is_empty()
     assert fetch_config(RealFetch { url: "https://hub.example", token: "a\nurl = \"https://other.example\"" }).is_empty()
 }

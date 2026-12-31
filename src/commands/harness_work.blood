@@ -378,7 +378,9 @@ priv fn newest_release(install: std.json.Value, at: WorkPlace) -> WorkSaid
         return said
     }
     let file = "${at.own}/newest"
-    let status = Local.fetch(string(install, "latest_url"), file, choose_trust().path, 1000000)
+    let trust = choose_trust()
+    if !trust.problem.is_empty() { return WorkSaid { why: trust.problem.clone() } }
+    let status = Local.fetch(string(install, "latest_url"), file, trust.path, 1000000)
     let why = fetch_problem(status)
     let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     discard(file)
@@ -410,7 +412,9 @@ priv fn fill_copy(install: std.json.Value, copy: str, version: str, at: WorkPlac
         if work_program(name, at.vars).is_empty() { return "$name is not installed on this computer, and this harness needs it" }
     }
     let script = "${at.own}/install.sh"
-    let why = fetch_problem(Local.fetch(string(install, "url"), script, choose_trust().path, 1000000))
+    let trust = choose_trust()
+    if !trust.problem.is_empty() { return trust.problem.clone() }
+    let why = fetch_problem(Local.fetch(string(install, "url"), script, trust.path, 1000000))
     if !why.is_empty() { return why }
     let bytes = std.sys.Fs.read(script) catch { std.sys.IoError { .. } => return "download failed" }
     if !script_accepts(bytes, string(install, "sha256")) { return "the install script does not match its pinned checksum" }

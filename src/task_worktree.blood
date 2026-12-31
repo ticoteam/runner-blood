@@ -497,11 +497,18 @@ test "the remote names its own default branch" {
     assert remote_default("ref: refs/heads/main\tHEAD\n0123\tHEAD\n") == "main" && remote_default("0123\tHEAD\n").is_empty()
 }
 
-priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, std.sys.Fs, std.sys.Clock, runner.isolation.Probe } fails { Kept } {
     let path = "${w.workspace}/repos/${repository_folder(w.name)}"
     let issue = install_git_problem(path)
     if !issue.is_empty() { fail kept(issue) }
     work_folder(w.workspace, "repos", false)?
+    let mirror = mirror_local(w, path)
+    if mirror.empty { fail kept("${w.name} has no commits yet, so there is nothing to check out") }
+    if !mirror.path.is_empty() {
+        let adopted = is_present(path) && (!base_marker(path).is_object() || flag(base_marker(path), "adopted"))
+        mirror_apply(mut w, mirror, path, adopted)?
+        return path
+    }
     let url = repository_address(w.name)
     if is_present(path) {
         if !is_folder(path) || !is_folder("$path/.git") { fail kept("Base clone folder is not a Git repository") }

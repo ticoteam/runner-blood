@@ -1,0 +1,243 @@
+namespace runner
+
+// A private bare copy contains only Git history. The remote, read grant
+// and credential helper are arguments to a single fetch, never its settings.
+priv struct BaseMirror {
+    path: str = ""
+    branch: str = ""
+    warning: str = ""
+    empty: bool = false
+    bundle: str = ""
+}
+
+priv fn mirror_leaf(name: str) -> str {
+    "${std.text.ascii_lower_str(name).replace("/", "__")}.git"
+}
+
+priv fn mirror_uri(path: str) -> str {
+    "file://${query_quote(path).replace("%2F", "/").replace("+", "%20")}"
+}
+
+priv fn mirror_location(url: str, name: str) -> str {
+    let .Some(rest) = std.text.strip_prefix(url, "file://") else { return "" }
+    let path = ""
+    std.enc.push_percent_decode(mut path, rest) catch { std.Malformed { .. } => return "" }
+    if !path.starts_with("/") || path.contains("/../") || path.contains("/./") || path.contains("\n") ||
+        !path.ends_with("/mirrors/${mirror_leaf(name)}") { return "" }
+    path
+}
+
+test "mirror paths follow the names and file URLs of an earlier runner" {
+    let path = "/state with +/mirrors/acme__web.git"
+    assert mirror_uri(path) == "file:///state%20with%20%2B/mirrors/acme__web.git"
+    assert mirror_location(mirror_uri(path), "Acme/Web") == path
+    assert mirror_location(mirror_uri(path), "Acme/Other").is_empty()
+    assert mirror_location("file://other/mirrors/acme__web.git", "acme/web").is_empty()
+}
+
+// Check before opening a config or invoking Git. Never follow a link, read a
+// pipe, or remove a damaged mirror to make a fetch succeed.
+priv fn mirror_safe(path: str, clean: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    if !is_folder(path) || runner.isolation.Probe.folder_owner(path) != runner.isolation.Probe.identity(0).to_i64() { return false }
+    let pending: Vec<str> = [path.clone()]
+    while !pending.is_empty() {
+        let dir = pending.pop() catch { std.NotFound {} => return false }
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+        for entry in entries {
+            let file = "$dir/${entry.name}"
+            let info = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+            if info.kind is .Dir { pending.push(file) }
+            else if info.kind != .File || info.nlink > 1 { return false }
+        }
+    }
+    if is_present("$path/objects/info/alternates") || is_present("$path/objects/info/http-alternates") ||
+        is_present("$path/commondir") || !is_folder("$path/objects") || !is_folder("$path/refs") { return false }
+    // No URL rewriting, helper, external include or per-host HTTP setting
+    // can override the supervisor's connection to GitHub.
+    let cfg = work_git_for("/", clean, ["config", "--file", "$path/config", "--no-includes", "--list"], 10)
+    if !cfg.ok { return false }
+    let bare = false
+    for line in cfg.out.lines() {
+        let (key, value) = cut_at(line, "=")
+        if key == "core.bare" { bare = value == "true" }
+        else if !key.is_empty() && key != "core.filemode" && key != "core.repositoryformatversion" &&
+            key != "core.ignorecase" && key != "core.precomposeunicode" && key != "core.logallrefupdates" &&
+            key != "extensions.objectformat" && key != "extensions.refstorage" { return false }
+    }
+    bare
+}
+
+priv fn mirror_warning(path: str, now: u64) -> str needs { std.sys.Fs } {
+    let age = "age unknown"
+    let file = "$path/tico-fetched-at"
+    if (try std.sys.Fs.lstat(file)) is .Ok(info) && info.kind is .File && info.len <= 64 {
+        let (whole, _) = cut_at("${(std.sys.Fs.read_text(file) ?? "").trim()}.", ".")
+        let fetched = std.num.parse_u64(whole) ?? 0
+        if fetched > 0 { age = "${perf_sub(now, fetched) / 60} minutes old" }
+    }
+    "Could not refresh origin; using the local mirror ($age)"
+}
+
+priv fn mirror_pull(path: str, address: str, branch: str, env: Vec<str>, seconds: u64) -> GitSaid
+    needs { Local, std.sys.Process } {
+    work_git_for(path, env, ["-c", "protocol.file.allow=never", "-c", "protocol.ssh.allow=never",
+        "-c", "http.sslVerify=true", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+        "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", address.clone(),
+        "+refs/heads/$branch:refs/heads/$branch"], seconds)
+}
+
+// Called only as the supervisor in its state folder. A refresh from a turn
+// has a short budget. A pass for the whole computer has the repository's.
+priv fn mirror_refresh(name: str, wanted: str, token: str, seconds: u64, cached: bool) -> BaseMirror
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } fails { Kept } {
+    if !github_name(name) || !runner.commands.plain_token(token) || Local.users_acting() != 0 { fail kept("Mirror refresh unavailable") }
+    let root = std.sys.Fs.resolve(".") ?? ""
+    if !root.starts_with("/") || root == "/" { fail kept("No private runner state folder") }
+    work_folder(root, "mirrors", true)?
+    let parent = "$root/mirrors"
+    if runner.isolation.Probe.folder_owner(parent) != runner.isolation.Probe.identity(0).to_i64() { fail kept("Unexpected mirror owner") }
+    let path = "$parent/${mirror_leaf(name)}"
+    let lock = runner.isolation.Probe.lock("$path.tico-lock", 1000)
+    if lock < 0 { fail kept("Another mirror refresh is still running") }
+    defer runner.isolation.Probe.unlock(lock)
+    if runner.isolation.Probe.space(parent, 1) < ROOM_NEEDED { fail kept("Not enough disk to refresh the mirror") }
+    let clean = work_basis(false)
+    let env = lent_environment(token)
+    env.push("LC_ALL=C")
+    let url = repository_address(name)
+    let last = ""
+    if is_present(path) {
+        if !mirror_safe(path, clean) { fail kept("The mirror of $name needs attention; left as it is") }
+        let head = work_git_for(path, clean, ["symbolic-ref", "HEAD"], 10)
+        if head.ok { last = std.text.strip_prefix(head.out.trim(), "refs/heads/") ?? "" }
+    }
+    let branch = empty_or(wanted, last)
+    let result = GitSaid {}
+    if !branch.is_empty() && !branch_name(branch) { fail kept("Invalid default branch for $name") }
+    if !is_present(path) {
+        let first = empty_or(branch, "main")
+        if !work_git_for(parent, clean, ["init", "--quiet", "--bare", "--template=", "--initial-branch=$first", path.clone()], 15).ok {
+            fail kept("Could not create the mirror of $name")
+        }
+    }
+    if !branch.is_empty() { result = mirror_pull(path, url, branch, env, seconds) }
+    if branch.is_empty() || (!result.ok && result.why.contains("couldn't find remote ref")) {
+        let listed = work_git_for("/", env, ["-c", "protocol.file.allow=never", "-c", "protocol.ssh.allow=never",
+            "-c", "http.sslVerify=true", "ls-remote", "--symref", "--", url.clone(), "HEAD", "refs/heads/*"], 15)
+        if listed.ok {
+            let next = remote_default(listed.out)
+            if branch_name(next) {
+                branch = next
+                result = mirror_pull(path, url, branch, env, seconds)
+            } else if listed.out.trim().is_empty() {
+                let refs = work_git_for(path, clean, ["for-each-ref", "--count=1"], 10)
+                if refs.ok && refs.out.trim().is_empty() { return BaseMirror { empty: true } }
+            }
+        }
+    }
+    let now = wall_s()
+    if !result.ok {
+        if cached && branch_name(last) && work_git_for(path, clean, ["show-ref", "--verify", "refs/heads/$last"], 10).ok {
+            return BaseMirror { path: path.clone(), branch: last, warning: mirror_warning(path, now) }
+        }
+        fail kept("Git mirror fetch of $name failed; its last copy is still used")
+    }
+    if !work_git_for(path, clean, ["symbolic-ref", "HEAD", "refs/heads/$branch"], 10).ok {
+        fail kept("Could not set the mirror's default branch for $name")
+    }
+    std.sys.Fs.write_durable("$path/tico-fetched-at", "$now", .Stable) catch {
+        std.sys.IoError { .. } => fail kept("Could not mark the fetch time of $name")
+    }
+    BaseMirror { path, branch }
+}
+
+// The state directory is never made traversable to another user. An image's
+// checkout owner receives just the Git bundle on a new file, opened as that
+// user. Its path is never resolved by a privileged Git process.
+priv fn mirror_copy(file: std.os.Fd, to: str) -> bool needs { std.sys.Fs } {
+    let output = std.sys.Fs.open(to, .CreateNew) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move output)
+    let size = std.sys.Fs.size(file) catch { std.sys.IoError { .. } => return false }
+    let at: u64 = 0
+    while at < size {
+        let bytes = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(file, at, std.num.min<u64>(size - at, 262144), mut bytes) catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+        std.sys.Fs.write_all(output, bytes.view_of()) catch { std.sys.IoError { .. } => return false }
+        at += n
+    }
+    size > 0
+}
+
+priv fn mirror_for_base(w: TaskCheckout) -> BaseMirror
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } fails { Kept } {
+    let separate = Local.users_acting() != 0
+    let was = Local.act("")
+    defer Local.act_back(was)
+    let m = mirror_refresh(w.name, w.default_branch, base_token(w.name)?, w.seconds, false)?
+    if m.empty || !separate { return m }
+    let nonce = random_name()
+    let file = "${m.path}.$nonce.bundle"
+    defer { let _ = try std.sys.Fs.remove(file) }
+    if !work_git_for(m.path, work_basis(false), ["bundle", "create", file.clone(), "refs/heads/${m.branch}"], w.seconds).ok {
+        fail kept("Could not make a local copy of ${w.name}")
+    }
+    let input = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => fail kept("Could not read the local copy") }
+    defer std.sys.Fs.close_quiet(move input)
+    let supervisor = Local.act(CHECK_USER)
+    defer Local.act_back(supervisor)
+    if Local.users_acting() == 0 { fail kept("Could not become the checkout owner") }
+    m.bundle = "${w.workspace}/repos/.mirror-$nonce.bundle"
+    if !mirror_copy(input, m.bundle) {
+        let _ = try std.sys.Fs.remove(m.bundle)
+        fail kept("Could not deliver the local copy to the checkout owner")
+    }
+    m
+}
+
+// Copy the default branch without a hard link, object alternate or network
+// grant. Refresh only tracking refs. A user's own branch and origin stay put.
+priv fn mirror_apply(mut w: TaskCheckout, m: BaseMirror, path: str, adopted: bool)
+    needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let branch = m.branch.clone()
+    if !branch_name(branch) { fail kept("The local mirror has no default branch") }
+    let url = mirror_uri(m.path)
+    let source = empty_or(m.bundle, url)
+    let clean = work_basis(false)
+    let local: Vec<str> = ["-c", "protocol.https.allow=never", "-c", "protocol.ssh.allow=never"]
+    let remote = repository_address(w.name)
+    if !is_present(path) {
+        let args = local.clone()
+        for value in ["clone", "--quiet", "--no-local", "--template=", "--single-branch", "--origin", "tico-mirror",
+            "--branch", branch.clone(), "--", source.clone(), path.clone()] { args.push(value.clone()) }
+        if !work_git_for(w.workspace, clean, args, w.seconds).ok { fail kept("Could not copy this computer's mirror of ${w.name}") }
+        let mark = std.json.object()
+        mark.push("full_name", .Str(w.name.clone()))
+        std.sys.write_text("$path/.git/tico-managed", mark.finish().encode()) catch {
+            std.sys.IoError { .. } => fail kept("Could not mark managed base clone; check permissions")
+        }
+    } else if !is_folder(path) || !is_folder("$path/.git") ||
+        !origin_matches(work_git(path, clean, ["config", "--get", "remote.origin.url"]).out.trim(), w) {
+        fail kept("Base clone remote does not match this repository")
+    }
+    let result = "refs/remotes/origin/$branch"
+    let copy = "+refs/heads/$branch:refs/remotes/tico-mirror/$branch"
+    let _ = asked_git(path, clean, ["config", "--replace-all", "remote.tico-mirror.url", url])?
+    let _ = asked_git(path, clean, ["config", "--replace-all", "remote.tico-mirror.fetch", copy.clone()])?
+    if !adopted {
+        let _ = asked_git(path, clean, ["config", "--replace-all", "remote.origin.url", remote.clone()])?
+        let _ = asked_git(path, clean, ["config", "--replace-all", "remote.origin.pushurl", remote.clone()])?
+        let _ = asked_git(path, clean, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?
+        let _ = asked_git(path, clean, ["config", "branch.$branch.remote", "origin"])?
+        let _ = asked_git(path, clean, ["config", "branch.$branch.merge", "refs/heads/$branch"])?
+    }
+    for value in ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", source.clone(),
+        "+refs/heads/$branch:$result", copy.clone()] { local.push(value.clone()) }
+    if !work_git_for(path, clean, local, w.seconds).ok { fail kept("Could not fetch from the local mirror of ${w.name}") }
+    let _ = asked_git(path, clean, ["symbolic-ref", "refs/remotes/origin/HEAD", result])?
+    let _ = asked_git(path, clean, ["symbolic-ref", "refs/remotes/tico-mirror/HEAD", "refs/remotes/tico-mirror/$branch"])?
+    w.default_branch = branch
+    w.warning = m.warning.clone()
+}

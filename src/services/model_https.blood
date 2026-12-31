@@ -1,0 +1,168 @@
+namespace runner.live
+
+// One authenticated provider request. No URL, login or target from the
+// tunnel is used here. Sys.upstream verifies TLS and disables proxies and
+// redirects. It has no shared session or cookies.
+pub struct ModelHttp {
+    priv server: Stream = Stream {}
+    priv answer: Content = Content {}
+    priv stage: str = ""
+    pub packet: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub finished: bool = false
+}
+
+pub fn model_idle() -> ModelHttp { ModelHttp {} }
+
+pub fn model_close(mut call: ModelHttp) needs { Sys } {
+    stream_close(mut call.server)
+    call = ModelHttp {}
+}
+
+pub fn model_identity(login: std.json.Value) -> bool {
+    let provider = text(login, "provider")
+    if !header_safe(text(login, "access_token")) { return false }
+    provider == "claude" || (provider == "codex" && header_safe(text(login, "account_id")))
+}
+
+priv fn model_signed_head(login: std.json.Value, canonical: str) -> str {
+    if !model_identity(login) || !canonical.ends_with("\r\n\r\n") { return "" }
+    let token = text(login, "access_token")
+    let head = canonical[0..canonical.len()-2].clone()
+    head.push("Authorization: Bearer $token\r\n")
+    if text(login, "provider") == "codex" {
+        let account = text(login, "account_id")
+        head.push("chatgpt-account-id: $account\r\n")
+    }
+    head.push("Connection: close\r\n\r\n")
+    head
+}
+
+pub fn model_connect(mut call: ModelHttp, login: std.json.Value, canonical: str) -> bool needs { Sys } {
+    let head = model_signed_head(login, canonical)
+    if head.is_empty() { return false }
+    let origin = if text(login, "provider") == "claude" { "https://api.anthropic.com" } else { "https://chatgpt.com" }
+    let .Some(handle) = Sys.upstream(origin, "", "", 0) else { return false }
+    call.server.handle = .Some(handle)
+    call.server.output.push_str(head)
+    call.stage = "connecting"
+    true
+}
+
+priv fn model_answer(head: Head) -> str {
+    let content = header(head, "content-type")
+    let kind = if content.is_empty() { "application/octet-stream" } else { content.clone() }
+    let status = head.status
+    let reason = if status == 200 { "OK" } else if status == 204 { "No Content" } else { status_reason(status) }
+    let output = "HTTP/1.1 $status $reason\r\nContent-Type: $kind\r\n"
+    let keep: Vec<str> = ["retry-after", "x-should-retry", "request-id", "x-request-id", "openai-request-id", "x-openai-request-id"]
+    for h in head.headers {
+        if keep.contains(h.name) || h.name.starts_with("anthropic-ratelimit-unified-") || h.name.starts_with("x-codex-") {
+            output.push("${h.name}: ${h.value}\r\n")
+        }
+    }
+    if status != 204 { output.push("Transfer-Encoding: chunked\r\n") }
+    output.push("Connection: close\r\n\r\n")
+    output
+}
+
+priv fn model_received(mut c: ModelHttp) -> str {
+    let unavailable = "model_exit_unavailable"
+    if c.server.failed { return unavailable }
+    if c.stage == "head" {
+        let end = head_end(c.server.input.view_of()) ?? 0
+        if end > HEAD_LIMIT || (end == 0 && (c.server.ended || c.server.input.len() >= HEAD_LIMIT)) { return unavailable }
+        if end == 0 { return "" }
+        let .Some(head) = parse_answer(c.server.input.view_of()[0..end]) else { return unavailable }
+        c.server.input.consume(end)
+        if head.status == 101 { return unavailable }
+        if head.status < 200 { return "" }
+        if head.status >= 300 && head.status < 400 { return "model_exit_redirect" }
+        let .Some(content) = answer_content(head, "POST") else { return unavailable }
+        c.answer = content
+        c.packet.push_str(model_answer(head))
+        if c.packet.len() > 65536 { return unavailable }
+        c.stage = "body"
+        c.finished = head.status == 204
+        return ""
+    }
+    let part = std.bytes.Bytes.new()
+    let _ = content_feed(mut c.answer, mut c.server.input, mut part)
+    if c.answer.bad { return unavailable }
+    if c.server.ended && !c.answer.done {
+        if !(c.answer.framing is .UntilClose) { return unavailable }
+        c.answer.done = true
+    }
+    if part.len() > 0 {
+        c.packet.push_str("${hex_text(part.len())}\r\n")
+        c.packet.push_bytes(part.view_of())
+        c.packet.push_str("\r\n")
+    } else if c.answer.done {
+        c.packet.push_str("0\r\n\r\n")
+        c.finished = true
+    }
+    ""
+}
+
+// The caller sends one packet first, so the provider cannot outrun the hub.
+pub fn model_http_step(mut c: ModelHttp, mut payload: std.bytes.Bytes) -> str needs { Sys } {
+    let unavailable = "model_exit_unavailable"
+    let .Some(handle) = c.server.handle else { return unavailable }
+    if c.stage == "connecting" {
+        let ready = Sys.ready(handle)
+        if ready < 0 { return unavailable }
+        if ready == 0 { return "" }
+        c.stage = "sending"
+    }
+    if c.stage == "sending" {
+        let _ = stream_push(mut c.server)
+        if c.server.failed { return unavailable }
+        if c.server.output.len() == 0 && payload.len() > 0 {
+            c.server.output = std.mem.replace(mut payload, std.bytes.Bytes.new())
+        }
+        // A provider can reject a request before reading the entire upload.
+        let _ = stream_pull(mut c.server, READ_SIZE)
+        if c.server.failed { return unavailable }
+        if c.server.input.len() == 0 && !c.server.ended && c.server.output.len() > 0 { return "" }
+        c.stage = "head"
+        return model_received(mut c)
+    }
+    if c.stage == "head" {
+        if c.server.output.len() > 0 { let _ = stream_push(mut c.server) }
+        if head_end(c.server.input.view_of()).is_none() { let _ = stream_pull(mut c.server, HEAD_LIMIT + 1) }
+    } else if !c.answer.done {
+        // A chunk size or trailer can be split across multiple TLS reads.
+        let _ = stream_pull(mut c.server, LINE_LIMIT + 1)
+    }
+    model_received(mut c)
+}
+
+test "an owner forwards selected headers and only a complete answer gets an end marker" {
+    let c = ModelHttp { stage: "head" }
+    c.server.input.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: PRIVATE\r\nX-Request-Id: demo\r\n\r\nhello")
+    assert model_received(mut c).is_empty()
+    let reply = c.packet.to_str() ?? ""
+    assert reply.contains("x-request-id: demo") && !reply.contains("PRIVATE")
+    c.packet.clear()
+    assert model_received(mut c).is_empty() && (c.packet.to_str() ?? "") == "5\r\nhello\r\n" && !c.finished
+    c.packet.clear()
+    assert model_received(mut c).is_empty() && (c.packet.to_str() ?? "") == "0\r\n\r\n" && c.finished
+    let short = ModelHttp { stage: "head" }
+    short.server.input.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello")
+    short.server.ended = true
+    assert model_received(mut short).is_empty()
+    assert model_received(mut short) == "model_exit_unavailable" && !short.finished
+    let moved = ModelHttp { stage: "head" }
+    moved.server.input.push_str("HTTP/1.1 302 Moved\r\nLocation: https://other.invalid/\r\n\r\n")
+    assert model_received(mut moved) == "model_exit_redirect" && moved.packet.len() == 0
+}
+
+test "a plan owner adds its own authentication only to the rebuilt upstream request" {
+    let wire = "POST /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 0\r\n\r\n"
+    let codex = std.json.Value.parse(r#"{"provider":"codex","access_token":"fixture","account_id":"demo"}"#) ?? .Null
+    let head = model_signed_head(codex, wire)
+    assert head.ends_with("\r\nAuthorization: Bearer fixture\r\nchatgpt-account-id: demo\r\nConnection: close\r\n\r\n")
+    let incomplete = std.json.Value.parse(r#"{"provider":"codex","access_token":"fixture"}"#) ?? .Null
+    assert !model_identity(incomplete)
+    let unsafe_header = std.json.Value.parse(r#"{"provider":"claude","access_token":"fixture\r\nUnexpected: value"}"#) ?? .Null
+    assert !model_identity(unsafe_header)
+}

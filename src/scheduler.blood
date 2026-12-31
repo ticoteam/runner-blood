@@ -642,7 +642,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         jobs.work.confined = jobs.work.apart && Local.limits_memory() > 0
         pool.left_out = left_saved()
     }
-    let desk = CredentialDesk {}
+    let desk = CredentialDesk { root: std.sys.Fs.resolve(".") ?? "" }
     let chores = chores_for(config, live)
     // Marked processes are swept once every child has been stopped.
     defer chores_finish(mut chores, mut pool)
@@ -652,6 +652,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer close_shell(pool.tools)
     defer screen_stop(mut pool.desktop)
     defer exit_stop(mut pool.exits)
+    let model_share = ModelOwner {}
+    defer model_owner_shutdown(mut model_share)
     defer close_pool(mut pool)
     defer abandon(mut pool.care.call)
     defer abandon(mut pool.care.setup_call)
@@ -823,7 +825,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             if agy_usage_busy(accounts.agy) && agy_usage_take(mut accounts.agy, mut windows,
                 (std.time.wall_ns() / 1000000000).to_u64()) { beat_at = 0 }
-            if live { proxy_tick(mut pool.exits, mut browsers.live, active, port, at / 1000, mut scratch) }
+            if live {
+                proxy_tick(mut pool.exits, mut browsers.live, active, port, at / 1000, mut scratch)
+                model_owner_tick(mut model_share, port, at / 1000, mut scratch)
+            }
             if browser_tick(mut browsers, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
@@ -976,6 +981,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 pressing = false
                 negotiation.heartbeat_posts = 0
                 round = BeatRound { busy: true, began: at, periodic, size: capacity }
+                docker_round(mut releases)
                 // Whatever wakes the heartbeat before this round ends lowers it.
                 beat_at = std.u64.MAX
             }
@@ -1011,7 +1017,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             // The programs on this computer are asked about themselves while
             // the assignments are on their way. The report needs both.
-            if round.listed && !round.readied && checkup_settled(checkup, at / 1000) && facts_settled(checkup.facts, at / 1000) {
+            if round.listed && !round.readied && checkup_settled(checkup, at / 1000) && facts_settled(checkup.facts, at / 1000) && docker_settled(releases) {
                 let list = burst_join(burst_work, negotiation.clock.snapshot)
                 let report = negotiation.clock.report.clone()
                 if sessions.sizes.is_object() { report = command_row(json(report), "session_worktrees", sessions.sizes.clone()).encode() }
@@ -1042,8 +1048,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
                 if live {
-                    let kind = if releases.docker.on { "docker" } else { string(field(config, "synthetic"), "kind") }
-                    reports.push(release_fields(reporting, kind, empty_or(host_env("TICO_FIXTURE_RELEASE"), releases.docker.release)))
+                    let named = host_env("TICO_FIXTURE_RELEASE")
+                    if releases.docker.on { reports.push(docker_fields(reporting, releases.docker, named)) }
+                    else { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"), named)) }
                     // The release desk tells the same by its own field.
                     if !releases.enabled { reports.push(undone_fields(reporting, std.sys.Fs.read_text("update-status.json") ?? "", std.time.wall_ns().to_u64() / 1000000000)) }
                 }
@@ -1091,6 +1098,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         exit_keep(mut pool.exits, field(reply.body, "browser_exit_bots"), round.began / 1000)
                         if flag(reply.body, "browser_exit") { pool.exits.sharing.enabled = true }
                         else if pool.exits.sharing.enabled { exit_shutdown(mut pool.exits.sharing) }
+                        if flag(reply.body, "model_exit") { model_share.enabled = true }
+                        else if model_share.enabled { model_owner_shutdown(mut model_share) }
                     }
                     if !bridge.drain.burst && field(reply.body, "burst_lease").is_object() { soon = true }
                     bridge_reply(mut bridge, reply.body, round.began / 1000)
@@ -1317,6 +1326,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             watch_turns(active)
             watch_run(perf.run)
             watch_run(burst_work.run)
+            for job in desk.mirrors { watch_run(job.run) }
             if burst_work.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             for k in jobs.work.keepers { watch_run(k.run) }
             for k in jobs.side.children { watch_run(k.run) }

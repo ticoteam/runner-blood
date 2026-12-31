@@ -979,14 +979,50 @@ static void take_over(int projects) {
     closedir(dir);
 }
 
+/* Older registrations left files readable to the group. Protect each
+ * ordinary file even if the directory is later moved. Never follow links,
+ * change another name for the same file, cross mounts or open a device. */
+static int close_old_files(int parent, dev_t device, unsigned depth) {
+    if (depth > 64) return 0;
+    int copy = openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dir = copy < 0 ? NULL : fdopendir(copy);
+    if (!dir) { if (copy >= 0) close(copy); return 0; }
+    int ok = 1;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { if (errno) ok = 0; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        struct stat pre, seen;
+        if (fstatat(parent, name, &pre, AT_SYMLINK_NOFOLLOW)) {
+            if (errno != ENOENT) ok = 0;
+            continue;
+        }
+        int folder = S_ISDIR(pre.st_mode);
+        if (pre.st_dev != device || (!folder && (!S_ISREG(pre.st_mode) || pre.st_nlink != 1))) continue;
+        int fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (folder ? O_DIRECTORY : 0));
+        if (fd < 0) { if (errno != ENOENT) ok = 0; continue; }
+        if (fstat(fd, &seen) || pre.st_dev != seen.st_dev || pre.st_ino != seen.st_ino ||
+            (!folder && (!S_ISREG(seen.st_mode) || seen.st_nlink != 1))) ok = 0;
+        else if (((seen.st_uid != users.me || seen.st_gid != getegid()) && fchown(fd, users.me, getegid())) ||
+                 fchmod(fd, folder ? 0700 : 0600)) ok = 0;
+        else if (folder && !close_old_files(fd, device, depth + 1)) ok = 0;
+        close(fd);
+    }
+    closedir(dir);
+    return ok;
+}
+
 /* Keys for every bot lie here, and only the runner may look. In the image a
  * bot can make a folder beside it, so it is there before any bot is. */
 static int close_secrets(int projects) {
     struct stat info;
     if (mkdirat(projects, "secrets", 0700) && errno != EEXIST) return 0;
-    int dir = openat(projects, "secrets", O_RDONLY | O_DIRECTORY | O_CLOEXEC | (users.shared ? O_NOFOLLOW : 0));
+    int dir = openat(projects, "secrets", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dir < 0) return 0;
-    int ok = !fstat(dir, &info) && (!users.shared || info.st_uid == users.me) && !fchmod(dir, 0700);
+    int ok = !fstat(dir, &info) && info.st_uid == users.me && !fchmod(dir, 0700);
+    if (ok && !users.guest) ok = close_old_files(dir, info.st_dev, 0);
     close(dir);
     return ok;
 }

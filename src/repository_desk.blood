@@ -203,12 +203,6 @@ priv fn half_clone(path: str, w: TaskCheckout, now: u64) -> bool needs { Local, 
     refs.ok && refs.out.trim().is_empty() && newest / 1000 + HALF_CLONE_AGE < now
 }
 
-priv fn no_commits(path: str, w: TaskCheckout) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
-    if !base_marker(path).is_object() { return false }
-    let refs = work_git(path, w.env, ["for-each-ref"])
-    refs.ok && refs.out.trim().is_empty()
-}
-
 // Why an unused clone has to stay, or nothing when all of it is elsewhere.
 priv fn base_kept(path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if !is_folder("$path/.git") || (is_present("$path/.git/worktrees") && !is_folder("$path/.git/worktrees")) { fail kept("its worktrees are registered somewhere else") }
@@ -304,17 +298,17 @@ priv fn bring_base(mut row: std.json.Value, repo: std.json.Value, workspace: str
         put(mut row, "error", .Str("Not enough disk to ${if here { "fetch" } else { "clone" }} $full: ${gb_words(free)} GB free, needs ${gb_words(need)} GB. Free space on $workspace"))
         return
     }
-    w.net = lent_environment(base_token(full)?)
     w.default_branch = string(repo, "default_branch")
     w.seconds = std.num.max<u64>(900, std.num.min<u64>(kb / 1024, 7200))
-    let _ = work_base(mut w) catch { Kept { reply } => {
-        // Nobody has pushed anything yet, which is no failure.
-        if !no_commits(path, w) { fail Kept { reply: reply.clone() } }
-        put(mut row, "managed", .Bool(true))
-        row = without_field(without_field(row, "error"), "partial")
+    work_folder(workspace, "repos", false)?
+    let mirror = mirror_for_base(w)?
+    if mirror.empty {
+        put(mut row, "state", .Str("cloning"))
+        for key in ["error", "partial", "failures", "retry_delay"] { row = without_field(row, key) }
         return
-    } }
-    if !w.warning.is_empty() { fail kept("Git fetch of $full failed; its last copy is still used") }
+    }
+    defer { if !mirror.bundle.is_empty() { let _ = try std.sys.Fs.remove(mirror.bundle) } }
+    mirror_apply(mut w, mirror, path, flag(row, "adopted") || flag(base_marker(path), "adopted"))?
     let (size, _) = weigh(path)
     let tenths = size * 10 / 1048576
     put(mut row, "size_mb", json("${tenths / 10}.${tenths % 10}"))

@@ -37,12 +37,19 @@ priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Clock, std.sys
     // Ask the same commands, as the same user, as the live heartbeat.
     // The runner may already own the registration lock and be generating
     // its own protocol files. Give this one-off check its own workspace.
-    let refused = users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), own_program())
-    if !refused.is_empty() { return give_up(refused) }
+    let config = command_row(screen_measured(measured_config(r)), "repos", registration_repos(r.data))
+    if !users_range().is_empty() {
+        // Use the runner's saved assignments, never take over its lock or
+        // treat the caller's working directory as private runner state.
+        if Local.doctor_state(state_folder(r)) != 1 {
+            return give_up("Start the runner once to prepare its bot users before running doctor")
+        }
+        let refused = users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), "")
+        if !refused.is_empty() { return give_up(refused) }
+    }
     let folder = std.path.join(r.folder, ".doctor-${random_name()}")
     std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return give_up("cannot prepare a private folder for doctor") }
     defer { let _ = try std.sys.Fs.remove_tree(folder) }
-    let config = command_row(screen_measured(measured_config(r)), "repos", registration_repos(r.data))
     let checks = open_checkup(config, true)
     checks.base.root = folder.clone()
     defer checkup_stop(mut checks)

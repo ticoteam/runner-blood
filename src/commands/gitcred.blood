@@ -573,3 +573,20 @@ pub fn git_bearer() -> Vec<str> needs { runner.isolation.Probe } {
     }
     rows
 }
+
+// A turn asks its supervisor to refresh the mirror with this repository's
+// existing Git grant. The supervisor replies with no token.
+pub fn refresh_mirror(name: str) -> std.json.Value needs { runner.isolation.Probe } {
+    let socket = setting("TICO_CRED_SOCKET")
+    if socket.is_empty() { return .Null }
+    let token = bearer(setting("HUB_TOKEN"))
+    if token.is_empty() { return .Null }
+    let ask = std.json.object()
+    ask.push("token", .Str(token))
+    ask.push("repository", .Str(name.clone()))
+    ask.push("refresh", .Bool(true))
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = runner.isolation.Probe.ask(socket, ask.finish().encode(), 60000, mut buf.slice_mut(0, 4096))
+    if n == std.u64.MAX { return .Null }
+    json(std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
+}

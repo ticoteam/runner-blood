@@ -4,8 +4,9 @@
 namespace runner
 
 priv const DOCKER_HOLD: str = "docker-update-hold.json"
-priv const UPDATER_EVERY: u64 = 30000
 priv const UPDATER_SECONDS: u64 = 10
+priv const UPDATE_LOG: str = "update.log"
+priv const UPDATE_LOG_SIZE: u64 = 1000000
 priv const DOCKER_NO_SPACE: str = "Not enough disk space to update. Free space on this computer (Docker: `docker image prune -a`); the update retries when space frees."
 
 priv struct DockerUpdater {
@@ -14,35 +15,51 @@ priv struct DockerUpdater {
     token_file: str = ""
     compose: bool = false
     pinned: bool = false
-    // The release of the image that this process runs in.
+    // The release of the image that this process runs in, and its commit.
     release: str = ""
+    commit: str = ""
     // An update was seen changing containers and nobody said how it ended.
     holding: bool = false
     held: str = ""
     unsaved: bool = false
     looked: bool = false
-    next: u64 = 0
+    // A heartbeat waits for the updater's status.
+    wanted: bool = false
     // The release that the request under way asks for, or "" for a status read.
     asked: str = ""
 }
 
-// The image says which release it is. One that does not has the number that
-// this program was built with.
-priv fn docker_release(named: str, built: str) -> str {
+// The image says which release it is. One that does not has none, whatever this
+// program was built as: the updater moves images, not programs.
+priv fn docker_release(named: str) -> str {
     let text = named.trim().clone()
     while text.starts_with("v") { text = text[1..text.len()].clone() }
-    if release_version(text) && runner.lifecycle.behind("", text) { return text }
-    let own = built_release(built)
-    if own == "dev" { "" } else { own }
+    if release_version(text) && runner.lifecycle.behind("", text) { text } else { "" }
 }
 
-priv fn open_docker_updater(config: std.json.Value) -> DockerUpdater needs { Local } {
+// The commit that the image was built from, by the file its build leaves in
+// the installation, or "".
+priv fn docker_commit(root: str) -> str needs { std.sys.Fs } {
+    let path = "$root/release-manifest.json"
+    if root.is_empty() || !plain_file(path) { return "" }
+    let commit = string(json(std.sys.Fs.read_text(path) ?? ""), "commit")
+    if commit_id(commit) { commit } else { "" }
+}
+
+// What a heartbeat says of the image. A hub takes the commit once it said so.
+priv fn docker_fields(r: Reporting, u: DockerUpdater, named: str) -> str {
+    let fields = release_fields(r, "docker", empty_or(named, empty_or(u.release, "dev")))
+    if fields.is_empty() || u.commit.is_empty() || !flag(r.features, "runner_commit") { return fields }
+    "$fields,\"commit\":${std.json.encode(u.commit)}"
+}
+
+priv fn open_docker_updater(config: std.json.Value) -> DockerUpdater needs { Local, std.sys.Fs } {
     let url = host_env("TICO_UPDATER_URL")
     while url.ends_with("/") { url = url[0..url.len()-1].clone() }
     DockerUpdater { on: true, url, token_file: empty_or(host_env("TICO_UPDATER_TOKEN_FILE"), "/control/updater-token"),
         compose: host_env("TICO_RUNNER_COMPOSE") == "1",
         pinned: flag(config, "pinned") || host_env("TICO_RUNNER_PINNED") == "1",
-        release: docker_release(host_env("TICO_VERSION"), BUILT_AS) }
+        release: docker_release(host_env("TICO_VERSION")), commit: docker_commit(install_path()) }
 }
 
 priv struct DockerSaved {
@@ -186,9 +203,21 @@ priv fn docker_launched(mut d: ReleaseDesk, code: u64) needs { Local, std.sys.Fs
         return
     }
     let error = "could not start the update: ${docker_problem(code)}"
-    std.sys.Stdio.eprintln("Tico runner: $error")
     release_give_up(mut d, "failed", error)
     record_update(".", "failed", d.target, error)
+    docker_log(error)
+}
+
+// The next check may fail the same way, so a full log makes room for a new one.
+priv fn docker_log(message: str) needs { Local, std.sys.Fs } {
+    let there = is_present(UPDATE_LOG)
+    if there && !plain_file(UPDATE_LOG) { return }
+    let kept = if there { std.sys.Fs.read_text(UPDATE_LOG) ?? "" } else { "" }
+    if kept.len() > UPDATE_LOG_SIZE {
+        let _ = try std.sys.Fs.rename(UPDATE_LOG, "$UPDATE_LOG.1")
+        kept = ""
+    }
+    let _ = replace_private("./$UPDATE_LOG", "${kept}Tico update: $message\n")
 }
 
 // Ends the status read that may be under way: its answer would be older.
@@ -204,48 +233,100 @@ priv fn docker_ask(mut d: ReleaseDesk, version: str, now: u64) -> bool needs { L
 
 priv fn docker_answered(mut d: ReleaseDesk, code: u64, body: str, now: u64)
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if d.docker.asked.is_empty() { docker_decide(mut d, code, json(body), runner.isolation.Probe.space("/", 1), now) }
-    else { docker_launched(mut d, code) }
+    if d.docker.asked.is_empty() {
+        d.docker.wanted = false
+        docker_decide(mut d, code, json(body), runner.isolation.Probe.space("/", 1), now)
+    } else { docker_launched(mut d, code) }
     d.docker.asked = ""
-    d.docker.next = now + UPDATER_EVERY
 }
 
-// True when the hub should hear of a change at once. While this runner stops
-// (`open` is false) it still notes a hold, for the start that follows.
+// A heartbeat asks the updater first and carries its answer, or its silence.
+// There is no other check, so an update is seen, started and settled in step
+// with the heartbeats, as in the Rust runner.
+priv fn docker_round(mut d: ReleaseDesk) { d.docker.wanted = d.docker.on }
+
+priv fn docker_settled(d: ReleaseDesk) -> bool { !d.docker.wanted && d.docker.asked.is_empty() }
+
+// One step of a wait that is due. True when nothing runs and the updater must
+// start. A wait here has no limit: only a checkout gives its claims back.
+priv fn docker_due(mut d: ReleaseDesk, idle: bool, features: std.json.Value, now: u64) -> bool {
+    if d.phase != "waiting" || d.target != d.want { return false }
+    let next = release_wait(d, idle, features, now)
+    if next == "close" { d.closed = true }
+    next == "go"
+}
+
+// True when the hub names another release, which a heartbeat now answers. While
+// this runner stops (`open` is false) it still notes a hold, for its next start.
 priv fn docker_tick(mut d: ReleaseDesk, version: str, features: std.json.Value, idle: bool, open: bool, now: u64) -> bool
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let before = "${d.state} ${d.want} ${d.error}"
     if !d.docker.looked {
         // No work is taken before the updater has said how that update ended.
         d.docker.looked = true
         if docker_saved().found { docker_under_way(mut d, "holding work: waiting for the updater to say how its last update ended") }
     }
-    if version != d.want {
-        d.want = version.clone()
-        d.docker.next = now
-    }
+    let news = version != d.want
+    if news { d.want = version.clone() }
     if d.run.child.is_some() {
         if fetch_step(mut d.run, now) is .Some(reply) { docker_answered(mut d, reply.status, reply.body, now) }
-    } else if now >= d.docker.next {
+    } else if d.docker.wanted {
         if d.docker.url.is_empty() || !docker_ask(mut d, "", now) { docker_answered(mut d, 0, "", now) }
     }
-    // A wait here has no limit: only a checkout gives its claims back.
-    if open && d.phase == "waiting" && d.target == d.want {
-        let next = release_wait(d, idle, features, now)
-        if next == "close" { d.closed = true }
-        else if next == "go" {
-            let target = d.target.clone()
-            docker_under_way(mut d, "")
-            if !docker_ask(mut d, target, now) { docker_answered(mut d, 0, "", now) }
-        }
+    if open && docker_due(mut d, idle, features, now) {
+        let target = d.target.clone()
+        docker_under_way(mut d, "")
+        if !docker_ask(mut d, target, now) { docker_answered(mut d, 0, "", now) }
     }
-    before != "${d.state} ${d.want} ${d.error}"
+    news
 }
 
-test "an image names its release and a build without one has none" {
-    assert docker_release("v0.7.2", "tico-runner 0.7.1") == "0.7.2" && docker_release(" 0.7.2 ", "tico-runner 0.7.1 (Blood development)") == "0.7.2"
-    for named in ["", "latest", "main", "0.7"] {
-        assert docker_release(named, "tico-runner 0.7.1") == "0.7.1" && docker_release(named, "tico-runner 0.7.1 (Blood development)").is_empty()
+test "an image names its release and one without has none" {
+    assert docker_release("v0.7.2") == "0.7.2" && docker_release(" 0.7.2 ") == "0.7.2"
+    for named in ["", "dev", "latest", "main", "0.7"] { assert docker_release(named).is_empty() }
+}
+
+test "a hub hears the commit of an image once it takes one" {
+    let r = Reporting {}
+    let u = DockerUpdater { on: true, commit: "0123456789abcdef0123456789abcdef01234567" }
+    accept_features(mut r, Reply { status: 200, body: json("{}") })
+    assert docker_fields(r, u, "") == ",\"release\":\"dev\",\"kind\":\"docker\""
+    u.release = "0.7.2"
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"version":"0.7.2","features":{"runner_commit":true}}"#) })
+    assert docker_fields(r, u, "") == ",\"release\":\"0.7.2\",\"kind\":\"docker\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\""
+    u.commit = ""
+    assert !docker_fields(r, u, "").contains("commit")
+}
+
+// Time is an argument of every step, so hours pass here without a wait and
+// without a setting that could shorten the real one.
+test "a contained runner waits twenty minutes for an older hub and never gives its claims back" {
+    provide { std.sys.SystemFs } {
+        let idle = json(r#"{"state":"idle","to":""}"#)
+        let begin: u64 = 1000
+        let old = ReleaseDesk { want: "0.7.2", docker: DockerUpdater { on: true, url: "http://updater:8080", release: "0.7.1" } }
+        let now = begin
+        // A heartbeat every 15 seconds keeps the start of the wait.
+        while now < begin + 1200000 {
+            docker_decide(mut old, 200, idle, 100, now)
+            assert !docker_due(mut old, false, .Null, now) && !old.closed && old.since == begin
+            now += 15000
+        }
+        assert !docker_due(mut old, false, .Null, begin + 1199999) && !old.closed
+        assert !docker_due(mut old, false, .Null, begin + 1200000) && old.closed && old.state == "waiting"
+        docker_decide(mut old, 200, idle, 100, begin + 86400000)
+        assert !docker_due(mut old, false, .Null, begin + 86400000) && old.closed && old.since == begin
+        // An updater that goes away ends the wait, and the next one starts over.
+        docker_decide(mut old, 0, .Null, 100, begin + 86400000)
+        assert !old.closed && !docker_due(mut old, true, .Null, begin + 86400000)
+        docker_decide(mut old, 200, idle, 100, begin + 86415000)
+        assert !docker_due(mut old, false, .Null, begin + 86415000) && !old.closed
+        assert docker_due(mut old, true, .Null, begin + 86415000)
+        // A newer release waits for its own status.
+        old.want = "0.7.3"
+        assert !docker_due(mut old, true, .Null, begin + 86415000)
+        let new = ReleaseDesk { want: "0.7.2", docker: DockerUpdater { on: true, url: "http://updater:8080", release: "0.7.1" } }
+        docker_decide(mut new, 200, idle, 100, begin)
+        assert !docker_due(mut new, false, json(r#"{"runner_drain":true}"#), begin) && new.closed
     }
 }
 

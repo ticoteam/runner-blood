@@ -566,6 +566,7 @@ priv fn lease_step(mut l: Lease, mut room: u64) -> bool needs { Sys } {
 }
 
 priv struct Relay {
+    roots: str = ""
     leases: Vec<Lease> = []
     room: u64 = BODY_ROOM
     synthetic: bool = false
@@ -629,6 +630,7 @@ priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verd
     let .Some(to) = relay_target(command) else { return faulted("bad_upstream", "The upstream must be an https address") }
     let roots = text(command, "ca")
     if !roots.is_empty() && !r.synthetic { return faulted("bad_request", "Other certificate roots are for fixtures only") }
+    if to.tls && !r.synthetic { roots = r.roots.clone() }
     let uid = number(command, "uid", Sys.uid())
     // Without a way to tell users apart, a promise to do so would be false.
     if Sys.darwin() == 1 && uid != Sys.uid() { return faulted("not_isolated", "This system cannot tell which user connects") }

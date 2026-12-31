@@ -9,6 +9,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <curl/curl.h>
+#include "tls_policy.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -833,7 +834,9 @@ void *dev_exit_seen(uint64_t port, int32_t family) {
     t->auxiliary = 1;
     t->exclusive = 1;
     set_apart(t);
-    if (curl_easy_setopt(t->easy, CURLOPT_IPRESOLVE, family == 4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_V6) ||
+    if (curl_easy_setopt(t->easy, CURLOPT_PROXY, "") ||
+        curl_easy_setopt(t->easy, CURLOPT_NOPROXY, "*") ||
+        curl_easy_setopt(t->easy, CURLOPT_IPRESOLVE, family == 4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_V6) ||
         curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 10000L)) {
         dev_drop(t);
@@ -842,16 +845,18 @@ void *dev_exit_seen(uint64_t port, int32_t family) {
     return t;
 }
 
-/* CONNECT_ONLY uses the same numeric loopback address, TLS verification,
- * no proxy, and the same cancellation path as the other transfers.
- * The Blood caller performs the fixture WebSocket handshake and framing. */
+/* WebSockets connect directly to the registered hub or fixture. TLS
+ * verification and cancellation follow the normal transfer path. The
+ * Blood caller performs the HTTP upgrade and WebSocket framing. */
 void *dev_channel(uint64_t port) {
     static const char route[] = "runners/me/browser-exit/tunnels";
     struct transfer *t = dev_submit(port, route, sizeof route - 1, "", 0, "", 0);
     if (!t) return NULL;
     t->exclusive = 1;
     set_apart(t);
-    if (curl_easy_setopt(t->easy, CURLOPT_CONNECT_ONLY, 1L) ||
+    if (curl_easy_setopt(t->easy, CURLOPT_PROXY, "") ||
+        curl_easy_setopt(t->easy, CURLOPT_NOPROXY, "*") ||
+        curl_easy_setopt(t->easy, CURLOPT_CONNECT_ONLY, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1)) {
         dev_drop(t);
@@ -2163,12 +2168,51 @@ int32_t dev_ca_usable(const char *path, size_t n) {
     struct stat st;
     FILE *file = !fstat(fd, &st) && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
     if (!file) { close(fd); return 0; }
-    int found = 0;
-    while (!found && fgets(line, sizeof line, file))
-        found = !strncmp(line, "-----BEGIN CERTIFICATE-----", 27) ||
-                !strncmp(line, "-----BEGIN TRUSTED CERTIFICATE-----", 35);
+    /* This is a file availability check. The TLS backend is solely
+     * responsible for parsing and validating the certificates. */
+    int found = 0, body = 0;
+    const char *end = NULL;
+    while (fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, "-----BEGIN CERTIFICATE-----")) {
+            end = "-----END CERTIFICATE-----"; body = 0;
+        } else if (!strcmp(line, "-----BEGIN TRUSTED CERTIFICATE-----")) {
+            end = "-----END TRUSTED CERTIFICATE-----"; body = 0;
+        } else if (end && !strcmp(line, end)) {
+            if (body) { found = 1; break; }
+            end = NULL;
+        } else if (end && line[0]) body = 1;
+    }
     fclose(file);
     return found;
+}
+
+/* -1 means the linked TLS backend uses the Apple trust store by
+ * default. Otherwise prefer libcurl's configured CA file, if available,
+ * before probing the distribution-specific Linux locations. */
+int32_t dev_platform_ca(uint8_t *out, size_t cap) {
+    const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+    if (!info || !info->ssl_version) return 0;
+#ifdef __APPLE__
+    if (strstr(info->ssl_version, "SecureTransport") || strstr(info->ssl_version, "SecTrust")) return -1;
+#endif
+#if LIBCURL_VERSION_NUM >= 0x075400
+    if (info->version_num < 0x075400) return 0;
+    CURL *easy = curl_easy_init();
+    if (!easy) return 0;
+    char *file = NULL;
+    size_t n = 0;
+    if (!curl_easy_getinfo(easy, CURLINFO_CAINFO, &file) && file && file[0] == '/' &&
+        strlen(file) <= cap && dev_ca_usable(file, strlen(file))) {
+        n = strlen(file);
+        memcpy(out, file, n);
+    }
+    curl_easy_cleanup(easy);
+    return (int32_t)n;
+#else
+    (void)out; (void)cap;
+    return 0;
+#endif
 }
 
 /* Blood has already validated the origin. An empty token is for enrollment
@@ -2268,10 +2312,7 @@ static int live_headers(struct transfer *t, const char *path, size_t pn, const c
  * environment variable can turn them off. */
 static int live_tls(CURL *easy, const char *ca) {
 #define SET(opt, val) if (curl_easy_setopt(easy, CURLOPT_##opt, val) != CURLE_OK) return 0
-    SET(SSL_VERIFYPEER, 1L);
-    SET(SSL_VERIFYHOST, 2L);
-    SET(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
-    if (ca[0]) SET(CAINFO, ca);
+    if (!runner_tls(easy, ca, 1)) return 0;
     SET(USERAGENT, "Tico-Client/0.2.1");
     SET(CONNECTTIMEOUT_MS, 10000L);
     SET(TCP_KEEPALIVE, 1L);
@@ -2387,6 +2428,19 @@ int32_t dev_trial_wait(int64_t pid, int32_t limit_ms) {
 
 void dev_trial_tell(int64_t pid, int32_t how) {
     if (pid > 1) kill((pid_t)pid, how == 1 ? SIGTERM : how == 2 ? SIGINT : SIGKILL);
+}
+
+/* Doctor joins an existing registration as a helper. No directory
+ * creation, mode changes or lock acquisition on its starting directory. */
+int32_t dev_doctor_state(const char *dir, size_t n) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!n || dir[0] != '/' || !copy_text(name, sizeof name, dir, n)) return 0;
+    int home = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (home < 0) return 0;
+    int ok = !fstat(home, &info) && info.st_uid == geteuid() && !(info.st_mode & 022) && !fchdir(home);
+    close(home);
+    return ok;
 }
 
 /* Enter the private state folder of one registration. 1 means this process

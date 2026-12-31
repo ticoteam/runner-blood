@@ -38,6 +38,8 @@ suite() {
 }
 check unit blood test
 suite full_transport_auth
+check private-registration sudo -n env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
+    /usr/bin/python3 -B tests/full_transport_auth.py "$runner" --private-registration
 suite commands
 suite flight_live --sample
 suite real_screen
@@ -49,6 +51,8 @@ suite real_model_exit
 suite real_browser_exit
 suite real_burst
 suite docker_updater
+git -C "${TICO_SRC:?missing Tico checkout}" show 975f3542995bfadd5a729e461fe0a5568e2b037e:docker/updater.py > "$RUNNER_TEMP/updater.py"
+suite docker_real_updater "$RUNNER_TEMP/updater.py"
 suite full_providers_login
 suite full_e2e_real_mode
 suite bot_folder

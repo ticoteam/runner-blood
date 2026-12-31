@@ -1,0 +1,246 @@
+namespace runner
+
+// The hub opts this computer in independently of claiming new work. A
+// separate connection keeps browser commands and model grants disjoint.
+priv struct ModelOwner {
+    enabled: bool = false
+    link: Channel = Channel {}
+    active: Vec<ModelSite> = []
+    again: u64 = 0
+    delay: u64 = 1000
+}
+
+priv struct ModelSite {
+    id: str
+    ticket: str
+    relay: Channel = Channel { sharing: true, proxy: true }
+    asking: Flight = Flight {}
+    login: std.json.Value = .Null
+    stage: str = "join"
+    deadline: u64 = 0
+    canonical: str = ""
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    length: u64 = 0
+    reserved: u64 = 0
+    waiting: u64 = 0
+    http: runner.live.ModelHttp = runner.live.model_idle()
+}
+
+priv fn model_site_close(mut site: ModelSite) needs { Local, runner.live.Sys } {
+    abandon(mut site.asking)
+    abandon(mut site.relay.transfer)
+    runner.live.model_close(mut site.http)
+}
+
+priv fn model_owner_shutdown(mut s: ModelOwner) needs { Local } {
+    abandon(mut s.link.transfer)
+    provide { runner.live.Sys } {
+        for site in mut s.active { model_site_close(mut site) }
+    }
+    s = ModelOwner {}
+}
+
+// Drain the previous frame first. 0 is pending, 1 idle, 2 text, 3 binary.
+// In particular an empty binary frame ends a request. A pong never does.
+priv fn model_socket(mut ch: Channel, now: u64, mut scratch: std.bytes.Bytes) -> i32 needs { Local } {
+    if ch.stage == "connect" || ch.stage == "upgrade" {
+        if channel_step(mut ch, now) < 0 { return -1 }
+        return 0
+    }
+    let .Some(handle) = ch.transfer.handle else { return -1 }
+    if ch.sent < ch.output.len() {
+        let bytes = ch.output.view_of()
+        let n = Local.channel_write(handle, bytes[ch.sent..bytes.len])
+        if n < 0 { return -1 }
+        ch.sent += n.to_u64()
+        if ch.sent < ch.output.len() { return 0 }
+    }
+    if ch.stage == "close" { return -1 }
+    ch.output.clear()
+    ch.sent = 0
+    ch.message = ""
+    ch.binary = false
+    for _ in 0..10 {
+        let parsed = pump_server(mut ch)
+        if parsed < 0 { return -1 }
+        if parsed > 0 {
+            if ch.binary { return 3 }
+            if !ch.message.is_empty() { return 2 }
+            return 0
+        }
+        let n = Local.channel_read(handle, mut scratch.slice_mut(0, 8192))
+        if n < 0 { return -1 }
+        if n == 0 { return 1 }
+        ch.input.push_bytes(scratch.view_of()[0..n.to_u64()])
+    }
+    0
+}
+
+priv fn model_join(mut s: ModelOwner, row: std.json.Value, port: u64, now: u64) needs { Local } {
+    if string(row, "op") != "open" || string(row, "kind") != "model" || s.active.len() >= 272 { return }
+    let id = string(row, "id")
+    if !runner.services.model_grant_valid(command_row(row, "tunnel_id", .Str(id.clone()))) { return }
+    for old in s.active { if old.id == id { return } }
+    let ticket = string(row, "ticket")
+    let path = "/api/v2/runners/me/browser-exit/tunnels/$id/exit?ticket=$ticket"
+    let site = ModelSite { id: id.clone(), ticket: ticket.clone() }
+    if !open_channel(mut site.relay, port, path, "User-Agent: Tico-Client/0.2.1\r\n", now) { return }
+    if s.active.len() >= 256 { site.stage = "busy" }
+    s.active.push(move site)
+}
+
+priv fn model_owner_link(mut s: ModelOwner, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if s.link.transfer.handle.is_none() {
+        let room = std.bytes.Bytes.zeroed(4300)
+        let size = Local.channel_authorization(mut room.slice_mut(0, 4300))
+        if size <= 0 { return false }
+        let headers = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+        if headers.is_empty() { return false }
+        headers.push("x-tico-exit-kind: model\r\n")
+        s.link = Channel { sharing: true }
+        return open_channel(mut s.link, port, "/api/v2/runners/me/browser-exit/ws", headers, now)
+    }
+    for _ in 0..16 {
+        let state = model_socket(mut s.link, now, mut scratch)
+        if state < 0 || state == 3 { return false }
+        if state != 2 { break }
+        let row = json(s.link.message)
+        model_join(mut s, row, port, now)
+    }
+    true
+}
+
+priv fn model_finish(mut site: ModelSite, reason: str, now: u64) -> bool needs { Local, runner.live.Sys } {
+    site.login = .Null
+    site.body.clear()
+    runner.live.model_close(mut site.http)
+    if !reason.is_empty() {
+        let code = model_reason(reason)
+        if !masked(mut site.relay, 129, "{\"ok\":false,\"error\":\"$code\"}") { return false }
+    }
+    site.relay.stage = "close"
+    site.deadline = now + 5000
+    masked(mut site.relay, 136, "")
+}
+
+// Read a bounded prefix, then acquire a separate owner-side body budget.
+// Never trust the client to have checked or filtered the request.
+priv fn model_site_frame(mut site: ModelSite, data: [u8], now: u64) -> bool {
+    if data.len == 0 {
+        if site.canonical.is_empty() || site.body.len() != site.length { return false }
+        site.stage = "ready"
+        return true
+    }
+    if !site.canonical.is_empty() {
+        if site.body.len() + data.len > site.length { return false }
+        site.body.push_bytes(data)
+        return true
+    }
+    site.body.push_bytes(data)
+    let n = site.body.len()
+    let end = std.bytes.find(site.body.view_of(), 0, n, "\r\n\r\n")
+    if end == n { return n < 16388 }
+    if end > 16384 { return false }
+    let head = std.text.from_utf8_slice(site.body.view_of()[0..end]) ?? ""
+    let provider = string(site.login, "provider")
+    let (status, canonical, length) = runner.services.model_wire(provider, head, n - end - 4)
+    if status != 200 { return false }
+    site.body.consume(end + 4)
+    site.canonical = canonical
+    site.length = length
+    site.waiting = now + 250
+    site.stage = "reserve"
+    true
+}
+
+priv fn model_serve(mut site: ModelSite, port: u64, now: u64, used: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, runner.live.Sys } {
+    let bad = "model_exit_bad_request"
+    let unavailable = "model_exit_unavailable"
+    if site.relay.stage == "close" {
+        return now < site.deadline && model_socket(mut site.relay, now, mut scratch) >= 0
+    }
+    if (site.stage == "wire" || site.stage == "reserve") && now >= site.deadline { return model_finish(mut site, bad, now) }
+    if site.stage == "reserve" {
+        let kib = (site.length + 1023) / 1024
+        if used + kib > 262144 {
+            if now < site.waiting { return true }
+            return model_finish(mut site, "model_exit_busy", now)
+        }
+        site.reserved = kib
+        site.stage = "wire"
+    }
+    let state = model_socket(mut site.relay, now, mut scratch)
+    if state < 0 { return false }
+    if state == 0 { return true }
+    if site.stage == "busy" { return model_finish(mut site, "model_exit_busy", now) }
+    if site.stage == "join" {
+        if state != 1 { return model_finish(mut site, bad, now) }
+        let body = "{\"tunnel_id\":\"${site.id}\",\"ticket\":\"${site.ticket}\"}"
+        let .Some(reply) = browser_http(mut site.asking, port, "runners/me/browser-exit/tunnels/redeem", body, "", now, mut scratch) else { return true }
+        site.ticket = ""
+        if !success(reply) { return model_finish(mut site, model_reason(failure_field(reply, "code")), now) }
+        if !runner.live.model_identity(reply.body) { return model_finish(mut site, unavailable, now) }
+        site.login = reply.body
+        site.stage = "wire"
+        site.deadline = now + 25000
+        return masked(mut site.relay, 129, "{\"ok\":true}")
+    }
+    if site.stage == "wire" {
+        if state == 1 { return true }
+        let data = std.mem.replace(mut site.relay.endpoint.reply, std.bytes.Bytes.new())
+        if state != 3 || !model_site_frame(mut site, data.view_of(), now) { return model_finish(mut site, bad, now) }
+        if site.stage != "ready" { return true }
+        let connected = runner.live.model_connect(mut site.http, site.login, site.canonical)
+        site.login = .Null
+        if !connected { return model_finish(mut site, unavailable, now) }
+        site.stage = "http"
+    } else if state != 1 { return false }
+    let reason = runner.live.model_http_step(mut site.http, mut site.body)
+    if !reason.is_empty() { return model_finish(mut site, reason, now) }
+    if site.http.packet.len() > 0 {
+        if !mask_bytes(mut site.relay, 130, site.http.packet.view_of()) { return false }
+        site.http.packet.clear()
+    }
+    if site.http.finished { return model_finish(mut site, "", now) }
+    true
+}
+
+priv fn model_owner_tick(mut s: ModelOwner, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if !s.enabled || !live_mode() { return }
+    if now >= s.again && !model_owner_link(mut s, port, now, mut scratch) {
+        if now >= s.link.transfer.started + 30000 { s.delay = 1000 }
+        abandon(mut s.link.transfer)
+        s.link = Channel {}
+        s.again = now + s.delay
+        s.delay = std.num.min<u64>(s.delay * 2, 60000)
+    }
+    let used: u64 = 0
+    for site in s.active { used += site.reserved }
+    provide { runner.live.Sys } {
+        let i: u64 = 0
+        while i < s.active.len() {
+            used -= s.active[i].reserved
+            if model_serve(mut s.active[i], port, now, used, mut scratch) {
+                used += s.active[i].reserved
+                i += 1
+                continue
+            }
+            model_site_close(mut s.active[i])
+            let _ = s.active.try_remove(i)
+        }
+    }
+}
+
+test "a plan owner requires both exact HTTP framing and the terminating frame" {
+    let site = ModelSite { id: "m", ticket: "", stage: "wire", login: json(r#"{"provider":"claude"}"#) }
+    assert model_site_frame(mut site, "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 4\r", 1)
+    assert site.stage == "wire" && site.canonical.is_empty()
+    assert model_site_frame(mut site, "\n\r\nhe", 2)
+    assert site.stage == "reserve" && site.length == 4
+    site.stage = "wire"
+    assert !model_site_frame(mut site, "", 3)
+    assert !model_site_frame(mut site, "llo", 4)
+    assert model_site_frame(mut site, "lo", 5)
+    assert model_site_frame(mut site, "", 6) && site.stage == "ready"
+    assert (site.body.to_str() ?? "") == "helo"
+}

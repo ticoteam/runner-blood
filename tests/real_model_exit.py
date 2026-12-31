@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
@@ -164,6 +165,62 @@ def run():
         assert "granted-claude-token" not in log and "lent-access" not in log
 
 
+
+TICKET = "3" * 64
+
+
+class PlanOwner(Patient):
+    def do_GET(self):
+        root = "/api/v2/runners/me/browser-exit/"
+        if not self.path.startswith(root):
+            return super().do_GET()
+        self.protocol_version = "HTTP/1.1"
+        self.connection.settimeout(20)
+        if self.path == root + "ws":
+            assert self.headers["Authorization"] == "Bearer " + base.RUNNER_TOKEN
+            assert self.headers["x-tico-exit-kind"] == "model"
+            upgrade(self)
+            command = dict(op="open", kind="model", id="m", ticket=TICKET)
+            send(self, 129, json.dumps(command).encode())
+            self.server.done.wait(25)
+            return
+        assert self.path == root + "tunnels/m/exit?ticket=" + TICKET
+        assert not self.headers.get("Authorization")
+        upgrade(self)
+        kind, message = frame(self)
+        assert kind == 129 and json.loads(message) == {"ok": True}
+        # No valid request or terminal frame can reach an external provider.
+        send(self, 130, b"POST /v1/messages HTTP/1.1\r\nHost: wrong.invalid\r\nContent-Length: 1\r\n\r\nXX")
+        kind, message = frame(self)
+        assert kind == 129 and json.loads(message) == {"ok": False, "error": "model_exit_bad_request"}
+        assert frame(self) == (136, b"")
+        self.server.done.set()
+
+
+def owner():
+    with fixture(claim_work=False) as hub:
+        hub.RequestHandlerClass = PlanOwner
+        hub.done = threading.Event()
+        redeemed = []
+        original = hub.answer
+
+        def route(path, body, token, key):
+            if path == "runners/me/browser-exit/tunnels/redeem":
+                assert token == base.RUNNER_TOKEN and body == dict(tunnel_id="m", ticket=TICKET)
+                redeemed.append(body["tunnel_id"])
+                return 200, dict(provider="claude", access_token="fixture-owner-only")
+            status, reply = original(path, body, token, key)
+            if path == "runners/heartbeat":
+                reply["model_exit"] = True
+            return status, reply
+
+        hub.answer = route
+        log = base.runs(hub, hub.done.is_set)
+        assert redeemed == ["m"]
+        base.absent(hub, log, "fixture-owner-only", TICKET)
+
+
 if __name__ == "__main__":
+    owner()
     run()
     print("Claude and Codex reached the selected model exit through separate loopback listeners")

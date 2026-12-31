@@ -62,7 +62,14 @@ priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
     if program.is_empty() { return false }
     // It holds the company's key, so it is the runner's and never a bot's.
     let was = Local.act("")
-    let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
+    let vars = real_inherited()
+    let trust = choose_trust()
+    if !trust.problem.is_empty() && vars.contains("TICO_CA_BUNDLE") {
+        Local.act_back(was)
+        return false
+    }
+    if !trust.path.is_empty() { vars.insert("TICO_CA_BUNDLE", trust.path.clone()) }
+    let opened = spawn_at(program, "live\nrelay", "/", environment_text(vars), "")
     Local.act_back(was)
     let .Some(child) = opened else { return false }
     desk.seats.push(BridgeSeat { profile: "relay", child, used: now })

@@ -14,6 +14,7 @@
 #endif
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include "../tls_policy.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -473,8 +474,7 @@ void *dev_live_upstream(const char *origin, size_t on, const char *ca, size_t cn
     SET(FRESH_CONNECT, 1L);
     SET(HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     SET(SSL_ENABLE_ALPN, 0L);
-    SET(SSL_VERIFYPEER, 1L);
-    SET(SSL_VERIFYHOST, 2L);
+    if (h->tls && !runner_tls(h->easy, cn ? bundle : NULL, 0)) goto fail;
     SET(PROXY, "");
     SET(NOPROXY, "*");
     SET(NOSIGNAL, 1L);
@@ -483,7 +483,6 @@ void *dev_live_upstream(const char *origin, size_t on, const char *ca, size_t cn
     SET(OPENSOCKETFUNCTION, open_checked);
     SET(OPENSOCKETDATA, h);
     SET(TCP_NODELAY, 1L);
-    if (cn) SET(CAINFO, bundle);
 #undef SET
     /* Refused by TLS libraries that have no such context. */
     (void)curl_easy_setopt(h->easy, CURLOPT_SSL_CTX_FUNCTION, strict_end);
