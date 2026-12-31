@@ -686,7 +686,8 @@ def installed(suite):
         npm.chmod(0o755)
         bench.more["TICO_TOOLS_DIR"] = f"{HOME}/tools"
         bench.script("plant", 'echo "registry=http://planted.invalid/" > "$HOME/.npmrc"\n')
-        bench.script("change", CHANGE.replace("TOOLS", f"{HOME}/tools"))
+        for name in ("change", "change-pi"):
+            bench.script(name, CHANGE.replace("TOOLS", f"{HOME}/tools"))
         bench.start()
         assert bench.ended(bench.send("plant"))["outcome"] == "completed"
         assert journal(bench, "plant")["code"] == 0 and bench.there(".npmrc"), journal(bench, "plant")
@@ -700,10 +701,10 @@ def installed(suite):
         assert len(npm_users(bench)) == 1 and FIRST <= min(npm_users(bench)) <= LAST, npm_users(bench)
         read = "".join(path.read_text() for path in (bench.root / "notes").glob("npmrc-*"))
         assert "planted" not in read, read
-        for config in (turn, PI):
-            done = bench.ended(bench.send("change", **config))
+        for name, config in (("change", turn), ("change-pi", PI)):
+            done = bench.ended(bench.send(name, **config))
             assert done["outcome"] == "completed", done
-            row = journal(bench, "change")
+            row = journal(bench, name)
             assert row["code"] == 0 and not row["out"], row
         open_to_others = root_call("find", tools, "!", "-type", "l", "(", "!", "-uid", RUNNER, "-o", "-perm", "/022", ")").stdout.split()
         assert not open_to_others, open_to_others
