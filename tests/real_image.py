@@ -546,8 +546,8 @@ def skilled(bench):
 def chat_hop(suite):
     """Once a person's chat goes on with Pi, no other agent reads its copy, which goes with the turn."""
     with image(suite) as bench:
-        bench.script("chat", f"id -u; pwd; cat AGENTS.md; echo mine > mine.txt\nset -- {HOME}/workspace/bot-demo\n" + REACH +
-                     "pwd > @/notes/copy; chmod 644 @/notes/copy\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
+        bench.script("chat", f"here=$PWD; id -u; pwd; cat AGENTS.md; echo mine > mine.txt\nset -- {HOME}/workspace/bot-demo\n" + REACH +
+                     "echo $here > @/notes/copy; chmod 644 @/notes/copy\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n")
         bench.script("look", 'read -r copy < @/notes/copy; cat "$copy/mine.txt" 2>/dev/null; ls "$copy" 2>/dev/null\ntrue\n')
         bench.start()
         chat = bench.send("chat", extra=dict(personal=True), runtime="codex", harness="codex", model="gpt-test", fallback=OWN_PI)
