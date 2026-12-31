@@ -16,6 +16,7 @@ priv struct RepositoryFact {
 priv struct RepositoryAsk {
     folder: str
     mark: str = ""
+    bot: str = ""
     run: RealRun = RealRun {}
 }
 
@@ -46,24 +47,24 @@ priv fn repository_mark(folder: str) -> str needs { std.sys.Fs } {
 }
 
 // Look again at every bot's folder, or only at one bot's.
-priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.Value, only: str, now: u64) needs { std.sys.Fs } {
+priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.Value, only: str, now: u64) needs { Local, std.sys.Fs } {
     if !projects.starts_with("/") { return }
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         if !identifier(bot) || (!only.is_empty() && bot != only) { continue }
-        let folder = bot_folder(projects, bot, field(entry, "config"))
+        let folder = bot_folder(bot_projects(projects, bot), bot, field(entry, "config"))
         let mark = if bot_present(folder) { repository_mark(folder) } else { "" }
         if mark.is_empty() {
             let _ = f.known.remove(folder)
             continue
         }
-        words_look(mut f.words, folder, now)
+        words_look(mut f.words, folder, bot, now)
         let last = f.known.lookup(folder) ?? RepositoryFact {}
         if last.told && last.mark == mark && mark != FACTS_ALWAYS && now < last.asked + FACTS_AGAIN { continue }
         let asked = false
         for ask in f.queue { if ask.folder == folder { asked = true } }
         for ask in f.runs { if ask.folder == folder && ask.mark == mark { asked = true } }
-        if !asked { f.queue.push(RepositoryAsk { folder, mark }) }
+        if !asked { f.queue.push(RepositoryAsk { folder, mark, bot }) }
     }
     if !f.queue.is_empty() || !words_settled(f.words) { f.until = now + FACTS_WAIT }
 }
@@ -100,13 +101,16 @@ priv fn facts_step(mut f: RepositoryFacts, now: u64) -> bool needs { Local, std.
     }
     while !f.queue.is_empty() && f.runs.len() < FACTS_AT_ONCE {
         let .Some(ask) = f.queue.try_remove(0) else { break }
+        let was = Local.act(ask.bot)
         let vars = real_inherited()
         vars.insert("GIT_OPTIONAL_LOCKS", "0")
         vars.insert("LC_ALL", "C")
         // The commit comes first with or without an upstream, and only an
         // upstream makes the command succeed.
         let args: Vec<str> = ["-c", "core.fsmonitor=false", "rev-parse", "HEAD", "--abbrev-ref", "@{u}"]
-        if real_run_open(mut ask.run, "/usr/bin/git", args, ask.folder, vars, "", now + FACTS_WAIT) { f.runs.push(move ask) }
+        let opened = real_run_open(mut ask.run, "/usr/bin/git", args, ask.folder, vars, "", now + FACTS_WAIT)
+        Local.act_back(was)
+        if opened { f.runs.push(move ask) }
     }
     changed
 }
@@ -138,7 +142,7 @@ test "Git's answer tells the commit and whether a remote knows the branch" {
 }
 
 test "only a changed folder is asked again and an unanswered one is left out" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folder = "${dir.path()}/bot-one"

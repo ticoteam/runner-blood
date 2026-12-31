@@ -34,10 +34,33 @@ priv fn template_ask(care: BotCare, bot: str, entry: std.json.Value) -> std.json
     out.push("entry", row)
     out.push("python", .Str(care.tools.python.clone()))
     out.push("root", .Str(care.tools.root.clone()))
-    out.push("registration", .Str(care.registration.clone()))
+    if Local.users_on() == 0 { out.push("registration", .Str(care.registration.clone())) }
+    else {
+        out.push("names", care.names)
+        out.push("setup", template_setup(care.setup, bot))
+    }
     out.push("release", .Str(host_env("TICO_VERSION")))
     out.push("cards", .Str(host_env("TICO_CATALOG_DIR")))
     out.finish()
+}
+
+// What the person who set this company up said that is about this bot, or
+// about the company.
+priv fn template_setup(record: std.json.Value, bot: str) -> std.json.Value {
+    let selected = std.json.object()
+    let own = field(field(record, "selected"), bot)
+    if own.is_object() { selected.push(bot, own) }
+    let out = std.json.object()
+    out.push("selected", selected.finish())
+    let answers = field(record, "answers")
+    if answers.is_object() && answers.encode().len() < 60000 { out.push("answers", answers) }
+    out.finish()
+}
+
+test "a bot's template hears the company's answers and what was picked for this bot" {
+    let record = json(r#"{"selected":{"ops":{"display_name":"Ops"},"other":{"instructions":"no"}},"answers":{"about":"Acme"},"owner":"no"}"#)
+    assert template_setup(record, "ops").encode() == r#"{"selected":{"ops":{"display_name":"Ops"}},"answers":{"about":"Acme"}}"#
+    assert template_setup(.Null, "ops").encode() == r#"{"selected":{}}"#
 }
 
 test "the catalog hears of a bot only what it reads" {
@@ -50,6 +73,27 @@ test "the catalog hears of a bot only what it reads" {
 // stop reaches Python itself.
 priv const TEMPLATE_SHELL: str = "ask=$$TICO_CATALOG_REQUEST; unset TICO_CATALOG_REQUEST; exec \"$$@\" <<END\n$$ask\nEND\n"
 priv const TEMPLATE_SECONDS: u64 = 300
+
+// Where bots have users of their own, Python runs as the bot's, which must not
+// see this computer's registration. So it gets what it would ask the hub for
+// with its request, and what it would tell the hub comes back in its answer.
+priv const TEMPLATE_APART: str = r#"
+import contextlib, json, sys
+from runner_support import catalog_job
+request = json.loads(sys.stdin.read())
+told = []
+class Hub:
+    def get(self, path):
+        return {"config": request["names"], "setup": request["setup"]}[path]
+    def post(self, path, body):
+        told.append(body)
+catalog_job.BotSetup.history_on_github = lambda self, bot, entry: request["history"]
+with contextlib.redirect_stdout(sys.stderr):
+    answer = catalog_job.handle({"projects_dir": request["projects"]}, Hub(), request)
+for row in answer.values():
+    row["told"] = told
+print(json.dumps(answer), flush=True)
+"#
 
 // Python starts its lines with the time and the product's name, as this
 // runner's own log does.
@@ -66,18 +110,32 @@ test "a line of the catalog job loses its time and name" {
 
 // One question to the catalog, in a child of the run loop. The answer is the
 // bot's own row, or null with the reason in the notes.
-priv fn template_job(ask: std.json.Value, path: str, action: str, mut notes: Vec<str>) -> std.json.Value needs { Local, std.sys.Process } {
+priv fn template_job(ask: std.json.Value, path: str, action: str, history: str, mut notes: Vec<str>) -> std.json.Value needs { Local, std.sys.Process } {
     let bot = string(ask, "bot")
     let item = std.json.object()
     item.push("bot", .Str(bot.clone()))
     item.push("entry", field(ask, "entry"))
     item.push("path", .Str(path.clone()))
     item.push("action", .Str(action.clone()))
-    let request = "{\"release\":${std.json.encode(string(ask, "release"))},\"bots\":[${item.finish().encode()}]}"
+    let whole = std.json.object()
+    whole.push("release", .Str(string(ask, "release")))
+    whole.push("bots", json("[${item.finish().encode()}]"))
+    let words: Vec<str> = ["-c", TEMPLATE_SHELL.clone(), "sh", string(ask, "python")]
+    if string(ask, "registration").is_empty() {
+        whole.push("names", field(ask, "names"))
+        whole.push("setup", field(ask, "setup"))
+        whole.push("history", .Str(history.clone()))
+        whole.push("projects", .Str(std.path.parent(path) ?? "/"))
+        words.push("-c")
+        words.push(TEMPLATE_APART.clone())
+    } else {
+        for word in ["-m", "runner_support", "--config", string(ask, "registration"), "catalog"] { words.push(word.clone()) }
+    }
+    let request = whole.finish().encode()
     let root = string(ask, "root")
     let cmd = std.sys.command("/bin/sh")
     cmd.cwd = root.clone()
-    cmd.args = ["-c", TEMPLATE_SHELL.clone(), "sh", string(ask, "python"), "-m", "runner_support", "--config", string(ask, "registration"), "catalog"]
+    cmd.args = words
     let env: Vec<str> = ["TICO_ROOT=$root", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUTF8=1", "TICO_CATALOG_REQUEST=$request"]
     let cards = string(ask, "cards")
     if !cards.is_empty() { env.push("TICO_CATALOG_DIR=$cards") }
@@ -113,6 +171,22 @@ priv fn template_run(cmd: std.sys.Command, mut failed: bool) -> (str, str) needs
     (done.stdout.clone(), done.stderr.clone())
 }
 
+// Whether the bot's repository holds a history already, as Tico's Python would
+// say it: none, present, empty or unknown.
+priv fn template_history(main: str, url: str, mut notes: Vec<str>) -> str
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    if url.is_empty() { return "none" }
+    let access = folder_access(url)
+    let why = access.problem.clone()
+    if why.is_empty() {
+        let said = work_git_for(std.path.parent(main) ?? "/", access.env, ["ls-remote", "--heads", "--", url.clone()], 30)
+        if said.ok { return if said.out.trim().is_empty() { "empty" } else { "present" } }
+        why = if said.late { "timed out" } else { said.why.clone() }
+    }
+    notes.push("${folder_leaf(main)}: could not tell whether its repository holds its history ($why)")
+    "unknown"
+}
+
 // A bot whose repository is not here. The template comes first: the catalog
 // leaves a bot alone whose history is on GitHub, and that is cloned then.
 priv fn folder_made(ask: std.json.Value) -> std.json.Value
@@ -123,7 +197,8 @@ priv fn folder_made(ask: std.json.Value) -> std.json.Value
     let out = std.json.object()
     let notes: Vec<str> = []
     if catalog.is_object() {
-        let made = template_job(catalog, main, "bootstrap", mut notes)
+        let history = if string(catalog, "registration").is_empty() { template_history(main, url, mut notes) } else { "" }
+        let made = template_job(catalog, main, "bootstrap", history, mut notes)
         out.push("setup", .Str(string(made, "problem")))
     }
     let why = if url.is_empty() || bot_present(main) { "" } else { folder_clone(main, url, 600) }
@@ -136,12 +211,13 @@ priv fn folder_made(ask: std.json.Value) -> std.json.Value
 // it. True while its refreshed files are only here. A task's worktree starts
 // from the remote, so for a task they are pushed at once. Any other turn
 // pushes them with its own work.
-priv fn template_refreshed(ask: std.json.Value, main: str, mut access: FolderAccess, mut notes: Vec<str>) -> bool
+priv fn template_refreshed(ask: std.json.Value, main: str, mut access: FolderAccess, mut notes: Vec<str>, mut told: Vec<std.json.Value>) -> bool
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
     let catalog = field(ask, "catalog")
     let waiting = flag(ask, "unpushed")
     if catalog.is_object() {
-        let done = template_job(catalog, main, "refresh", mut notes)
+        let done = template_job(catalog, main, "refresh", "", mut notes)
+        for row in rows(field(done, "told")) { told.push(row.clone()) }
         if field(done, "changed").len() > 0 { waiting = true }
     }
     if !waiting { return false }

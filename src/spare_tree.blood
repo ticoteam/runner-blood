@@ -10,15 +10,20 @@ namespace runner
 priv const LSOF: str = "/usr/sbin/lsof"
 
 // The folders that programs on this computer work in, or nothing when that
-// cannot be known.
-priv fn folders_in_use() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+// cannot be known. A turn may have run as another user, `first` to `last`,
+// whose programs only root may look at.
+priv fn folders_in_use(first: u64, last: u64) -> Option<Vec<str>> needs { Local, std.sys.Fs, std.sys.Process } {
     let found: Vec<str> = []
     if is_present("/proc/self/cwd") {
         let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return .None }
         for entry in entries {
             if entry.name.is_empty() || entry.name.byte(0) < '0' || entry.name.byte(0) > '9' { continue }
-            // It ended meanwhile, or belongs to another account.
-            let folder = std.sys.Fs.resolve("/proc/${entry.name}/cwd") catch { std.sys.IoError { .. } => continue }
+            let folder = std.sys.Fs.resolve("/proc/${entry.name}/cwd") catch { std.sys.IoError { .. } => {
+                // It ended meanwhile, or belongs to another account.
+                let status = if last == 0 { "" } else { kernel_text("/proc/${entry.name}/status") }
+                if status_user(status) is .Some(user) { if user >= first && user <= last { return .None } }
+                continue
+            } }
             if !found.contains(folder) { found.push(folder) }
         }
         return .Some(found)
@@ -32,6 +37,24 @@ priv fn folders_in_use() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process
         std.sys.IoError { .. } => return .None,
     }
     cwd_lines(done.stdout)
+}
+
+// Whose a process is that has not ended.
+priv fn status_user(status: str) -> Option<u64> {
+    let user: Option<u64> = .None
+    for line in status.split("\n") {
+        if line.starts_with("State:\tZ") || line.starts_with("State:\tX") { return .None }
+        if line.starts_with("Uid:\t") {
+            let (real, _) = cut_at(line[5..line.len()].clone(), "\t")
+            user = .Some(std.num.parse_u64(real) ?? 0)
+        }
+    }
+    user
+}
+
+test "a process that ended works in no folder" {
+    assert status_user("Name:\tpi\nState:\tS (sleeping)\nUid:\t20003\t20003\t20003\t20003\n") == .Some(20003)
+    assert status_user("Name:\tpi\nState:\tZ (zombie)\nUid:\t20003\t20003\t20003\t20003\n") is .None && status_user("") is .None
 }
 
 priv fn cwd_lines(text: str) -> Option<Vec<str>> {
@@ -51,7 +74,7 @@ priv fn used_below(folder: str, used: Vec<str>) -> bool {
 }
 
 // Why this folder is not one that a task of this bot can get back.
-priv fn spare_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn spare_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let shared = asked_git(path, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
     if (std.sys.Fs.resolve(shared) ?? "") != common { return "it belongs to another repository" }
     if asked_git(path, env, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${task_branch(task)}" { return "it is not on its task's branch" }
@@ -65,8 +88,8 @@ priv struct SpareTree {
 
 // When a turn last used it. Each turn leaves its mark in the worktree's own
 // Git folder and takes it away again, which dates the folder.
-priv fn tree_used_at(path: str) -> i64 needs { std.sys.Fs } {
-    let (_, named) = cut_at(std.sys.Fs.read_text("$path/.git") ?? "", "gitdir: ")
+priv fn tree_used_at(path: str) -> i64 needs { Local, std.sys.Fs } {
+    let (_, named) = cut_at(bot_text("$path/.git") ?? "", "gitdir: ")
     let at: i64 = 0
     for place in [path.clone(), below(path, named.trim())] {
         if (try std.sys.Fs.lstat(place)) is .Ok(found) { at = std.num.max<i64>(at, found.modified.ns) }
@@ -75,12 +98,13 @@ priv fn tree_used_at(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 // Take away as many idle worktrees as it needs for one more, the longest unused
-// first. True when there is room now.
-priv fn spare_trees(root: str, main: str, bot: str, common: str, busy: Vec<str>, mut notes: Vec<str>) -> bool
+// first. `other` is the user that some of this bot's turns have instead of the
+// bot's, or 0. True when there is room now.
+priv fn spare_trees(root: str, main: str, bot: str, common: str, busy: Vec<str>, other: u64, mut notes: Vec<str>) -> bool
     needs { Local, std.sys.Fs, std.sys.Process } {
     let left = task_trees(root)
     if left < FOLDER_TREES { return true }
-    let .Some(used) = folders_in_use() else { return false }
+    let .Some(used) = folders_in_use(other, other) else { return false }
     let place = std.sys.Fs.resolve(root) ?? ""
     if place.is_empty() { return false }
     let idle: Vec<SpareTree> = []

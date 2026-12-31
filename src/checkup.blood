@@ -42,6 +42,8 @@ priv struct Checkup {
     facts: RepositoryFacts = RepositoryFacts {}
     // On a cloud machine only: whether the hub takes the report's word for it.
     cloud: bool = false
+    // Every bot here has a user of its own.
+    isolated: bool = false
     trust: bool = false
     trust_due: u64 = 0
     trust_asked: bool = false
@@ -70,8 +72,9 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     let base = RealTurn { active: true }
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
+    let isolated = Local.users_on() != 0
     let facts = RepositoryFacts { words: BotWords { python: words_python() } }
-    Checkup { on: true, base, facts, cloud: flag(field(config, "synthetic"), "cloud_machine") }
+    Checkup { on: true, base, facts, isolated, cloud: !isolated && flag(field(config, "synthetic"), "cloud_machine") }
 }
 
 priv fn checkup_settled(c: Checkup, now: u64) -> bool {
@@ -121,7 +124,7 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
         c.found.insert(id.clone(), r#"{"installed":false}"#)
         return
     }
-    if !own_login(mut vars, c.base.registration, id) {
+    if !bot_login(mut vars, c.base.registration, id) {
         c.found.insert(id.clone(), CHECK_UNKNOWN.clone())
         return
     }
@@ -131,7 +134,7 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
     let r = CheckRun { harness: id.clone(), program, vars, known: c.shapes.clone() }
     let args = runner.catalog.version_arguments(id)
     // One that cannot start is read as one that failed.
-    let _ = real_run_open(mut r.run, r.program, args, c.base.root, r.vars, "", now + 15000)
+    let _ = real_run_open(mut r.run, r.program, args, if Local.users_acting() == 0 { c.base.root.clone() } else { home }, r.vars, "", now + 15000)
     c.runs.push(move r)
 }
 
@@ -306,18 +309,28 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
     if trust_tick(mut c, port, now, mut scratch) { changed = true }
     if c.runs.is_empty() && now >= c.due {
         c.due = now + CHECK_EVERY
+        // Asked as a user that is no bot's, never as the root a runner may be.
+        let was = Local.act(CHECK_USER)
         for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
+        Local.act_back(was)
     }
-    let root = c.base.root.clone()
     let i: u64 = 0
     while i < c.runs.len() {
+        let was = Local.act(CHECK_USER)
+        // The user that is asked cannot write in the state folder.
+        let root = if Local.users_acting() == 0 { c.base.root.clone() } else { c.runs[i].vars.lookup("HOME") ?? "/nonexistent" }
         let ended = check_step(mut c.runs[i], root, now)
+        Local.act_back(was)
         let .Some(probe) = ended else { i += 1; continue }
         let id = c.runs[i].harness.clone()
         if !c.runs[i].shape.is_empty() { c.shapes.insert(c.runs[i].banner.clone(), c.runs[i].shape.clone()) }
         let before = c.found.lookup(id) ?? ""
         let after = own_remembered(id, before, probe, (std.time.wall_ns() / 1000000000).to_u64())
-        if id == "codex" && !signing { limits_begin(mut c.limits, c.runs[i].program, c.runs[i].vars, after, now) }
+        if id == "codex" && !signing {
+            let held = Local.act(CHECK_USER)
+            limits_begin(mut c.limits, c.runs[i].program, c.runs[i].vars, after, now)
+            Local.act_back(held)
+        }
         let _ = c.runs.try_remove(i)
         let status = field(json(probe), "fixture_status")
         if flag(status, "timed_out") || flag(status, "unavailable") { c.due = std.num.min<u64>(c.due, now + CHECK_AGAIN) }
@@ -382,13 +395,13 @@ priv fn bot_present(folder: str) -> bool needs { std.sys.Fs } {
 
 // Each bot's repository on a real computer, or an empty place where it is not
 // here. A fixture has no entry and keeps its own folders.
-priv fn checkup_places(c: Checkup, assignments: std.json.Value) -> Map<str, str> needs { std.sys.Fs } {
+priv fn checkup_places(c: Checkup, assignments: std.json.Value) -> Map<str, str> needs { Local, std.sys.Fs } {
     let places: Map<str, str> = []
     if !c.on { return places }
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         if !identifier(bot) { continue }
-        let folder = if c.base.projects.starts_with("/") { bot_folder(c.base.projects, bot, field(entry, "config")) } else { "" }
+        let folder = if c.base.projects.starts_with("/") { bot_folder(bot_projects(c.base.projects, bot), bot, field(entry, "config")) } else { "" }
         places.insert(bot, if !folder.is_empty() && bot_present(folder) { folder } else { "" })
     }
     places
@@ -429,7 +442,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         for name in ["readiness_listed_models", "readiness_listed_legacy"] { item = command_row(item, name, field(field(item, "probe"), name)) }
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
-            let folder = bot_folder(c.base.projects, bot, cfg)
+            let folder = bot_folder(bot_projects(c.base.projects, bot), bot, cfg)
             present = bot_present(folder)
             if present { item = words_row(c.facts.words, folder, field(c.grants, bot), fact_row(c.facts, folder, item)) }
         }
@@ -451,6 +464,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
     out.push("probes", probes.finish())
     out.push("default_profile", field(config, "default_profile"))
     out.push("measured", .Bool(true))
+    out.push("isolated", .Bool(c.isolated))
     out.push("cloud_machine", .Bool(c.cloud))
     out.push("readiness_trust", .Bool(c.trust))
     out.finish()

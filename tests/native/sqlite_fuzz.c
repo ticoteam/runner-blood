@@ -2,6 +2,9 @@
 #include "../../src/storage/sqlite.c"
 #include "feed.h"
 
+int32_t dev_act_now(void) { return 0; }
+void dev_act_back(int32_t before) { (void)before; }
+
 static struct store *db;
 
 static void run(const char *text) {

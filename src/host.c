@@ -33,12 +33,24 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <sys/proc.h>
 #endif
+
+/* The users of the bots, in isolation/users.c. */
+enum { NO_USER = 65534 };
+int32_t dev_users_on(void);
+uint32_t dev_users_acting(void);
+int dev_users_foreign(uint32_t owner);
+void dev_users_last(void);
+int dev_users_become(uint32_t uid);
+int dev_limits_take(char *out, size_t cap);
+int dev_limits_enter(const char *stem);
+void dev_users_thread(void);
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
 uint64_t dev_elapsed_us(void) {
@@ -87,6 +99,8 @@ static int crash_put(int fd, const char *text, size_t n) {
 
 static void crash_write(const char *why, size_t n) {
     if (!crash_version_size) return;
+    /* It may die while it works for a bot, in that bot's folder. */
+    dev_users_last();
     int fd = open("crash.txt", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return;
     (void)(crash_put(fd, crash_version, crash_version_size) && crash_put(fd, why, n) && crash_put(fd, "\n", 1));
@@ -922,6 +936,7 @@ static void repeat_transfer(struct cadence *c, uint64_t now) {
 
 static void *time_transfers(void *unused) {
     (void)unused;
+    dev_users_thread();
     pthread_mutex_lock(&timer_lock);
     while (timers) {
         uint64_t now = dev_elapsed_us(), wake = UINT64_MAX;
@@ -1537,6 +1552,10 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
     }
     pid_t parent = getpid();
     (void)parent;
+    /* A command started for a bot runs as that bot's user. */
+    uint32_t user = dev_users_acting();
+    char scope[128];
+    int limited = dev_limits_take(scope, sizeof scope);
     pid_t pid = fork();
     if (pid == 0) {
         if (!dev_own_group(0)) not_started(c->errors, "setpgid", 126);
@@ -1553,6 +1572,14 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
             not_started(c->errors, "dup2", 126);
         close(nullfd);
         if (fchdir(work)) not_started(2, "fchdir", 126);
+        if (limited && !dev_limits_enter(scope)) {
+            dprintf(2, "tico-runner: this turn did not start, because systemd gave it no memory limit\n");
+            _exit(126);
+        }
+        if (user && !dev_users_become(user)) {
+            dprintf(2, "tico-runner: this turn did not start, because it could not become its bot's user\n");
+            _exit(126);
+        }
         dev_files_back();
         execve(argv[0], argv, env);
         not_started(2, "execve", 127);
@@ -2016,6 +2043,7 @@ uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_
         NULL
     };
     int fd[2];
+    uint32_t user = dev_users_acting();
     if (pipe(fd) != 0) return UINT64_MAX;
     pid_t pid = fork();
     if (pid < 0) {
@@ -2034,6 +2062,7 @@ uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_
         }
         dup2(fd[1], STDOUT_FILENO);
         if (fd[1] > 2) close(fd[1]);
+        if (user && !dev_users_become(user)) _exit(126);
         execve("/usr/bin/git", argv, git_env);
         _exit(127);
     }
@@ -2335,16 +2364,22 @@ int32_t dev_live_state(const char *dir, size_t n) {
     if (mkdir(name, 0700) && errno != EEXIST) return -1;
     int home = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (home < 0) return -1;
-    int ok = !fstat(home, &st) && st.st_uid == getuid() && !fchmod(home, 0700) && !fchdir(home);
-    close(home);
-    if (!ok) return -1;
+    int ok = !fstat(home, &st) && st.st_uid == getuid() && !fchdir(home);
+    if (!ok) {
+        close(home);
+        return -1;
+    }
     umask(077);
     /* An update can come at any time from here on. */
     uint8_t own[PATH_MAX + 1];
     (void)dev_self_path(own, sizeof own);
     int lock;
     int held = hold("runner.lock", &lock);
-    return held == 1 && !catch_signals() ? -1 : held;
+    /* Only its holder may close it: another runner may have let its bots' users
+     * pass through. */
+    if (held == 1 && (fchmod(home, 0700) || !catch_signals())) held = -1;
+    close(home);
+    return held;
 }
 
 int32_t dev_arm64(void) {
@@ -2782,6 +2817,14 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
         !copy_text(path, sizeof path, exe, xn) || !copy_text(home, sizeof home, cwd, cn)) return NULL;
     struct stat a;
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
+#ifdef __linux__
+    /* access() asks for the runner's own rights, whoever it works for. */
+    if (dev_users_acting() && syscall(SYS_faccessat2, AT_FDCWD, path, X_OK, AT_EACCESS) && errno != ENOSYS) return NULL;
+#endif
+    /* With users for the bots, a command for a turn needs its bot's, and the
+     * runner's own commands stay out of what a bot can change. */
+    if (dev_users_on() && (dev_users_acting() == NO_USER || (!dev_users_acting() &&
+        (mn || stat(home, &a) || dev_users_foreign(a.st_uid))))) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->lease = c->input = c->output = c->tool_fd = c->errors = -1;
@@ -3001,6 +3044,35 @@ int32_t dev_adopted(int64_t pid) {
     if (got < 0) return 1001;
     if (!got) return 1000;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+/* A whole file that somebody else may have put there. Nothing but a plain file
+ * is read: a pipe, or a file that its owner holds a lease on, would keep the
+ * caller waiting for as long as that owner likes. The size of the file, whose
+ * text is in `out` when it fits there. */
+int64_t dev_plain_text(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    int64_t size = -1;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode)) {
+        size = info.st_size;
+        while ((uint64_t)size <= cap && used < cap) {
+            ssize_t got = read(fd, out + used, cap - used);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) { close(fd); return -1; }
+            if (!got) break;
+            used += (size_t)got;
+        }
+        if ((uint64_t)size <= cap) size = (int64_t)used;
+    }
+    close(fd);
+    return size;
 }
 
 /* The end of a file that somebody else writes. */

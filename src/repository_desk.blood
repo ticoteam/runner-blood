@@ -155,16 +155,16 @@ test "a repository that left the list is counted from then and told once when it
 
 // ---- What is on disk ----
 
-priv fn base_marker(path: str) -> std.json.Value needs { std.sys.Fs } {
+priv fn base_marker(path: str) -> std.json.Value needs { Local, std.sys.Fs } {
     let file = "$path/.git/tico-managed"
     let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return .Null }
     if !(stat.kind is .File) || stat.len > 1024 { return .Null }
-    let text = std.sys.Fs.read_text(file) catch { _ => return .Null }
+    let .Some(text) = bot_text(file) else { return .Null }
     if text.is_empty() { json("{}") } else { json(text) }
 }
 
 // Clones that are here and that no row speaks of, by their markers.
-priv fn found_bases(mut list: Vec<BaseRow>, root: str, now: u64) needs { std.sys.Fs } {
+priv fn found_bases(mut list: Vec<BaseRow>, root: str, now: u64) needs { Local, std.sys.Fs } {
     for entry in std.sys.Fs.list(root) ?? [] {
         let marker = base_marker("$root/${entry.name}")
         if !marker.is_object() { continue }
@@ -184,7 +184,7 @@ priv fn base_work(workspace: str, name: str) -> TaskCheckout needs { Local, std.
 }
 
 // Why a clone that somebody else made cannot be used, or nothing.
-priv fn adoption_problem(path: str, w: TaskCheckout) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn adoption_problem(path: str, w: TaskCheckout) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     if !is_folder("$path/.git") { return "it is not a Git checkout" }
     // Git itself refuses one that belongs to another user.
     if !work_git(path, w.env, ["rev-parse", "--git-dir"]).ok { return "it belongs to another user or cannot be read" }
@@ -196,21 +196,21 @@ priv fn adoption_problem(path: str, w: TaskCheckout) -> str needs { std.sys.Fs, 
 }
 
 // A clone of this runner that ended before anything was in it.
-priv fn half_clone(path: str, w: TaskCheckout, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn half_clone(path: str, w: TaskCheckout, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
     if !is_folder("$path/.git") || is_present("$path/.git/index") { return false }
     let refs = work_git(path, w.env, ["for-each-ref"])
     let (_, newest) = weigh(path)
     refs.ok && refs.out.trim().is_empty() && newest / 1000 + HALF_CLONE_AGE < now
 }
 
-priv fn no_commits(path: str, w: TaskCheckout) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn no_commits(path: str, w: TaskCheckout) -> bool needs { Local, std.sys.Fs, std.sys.Process } {
     if !base_marker(path).is_object() { return false }
     let refs = work_git(path, w.env, ["for-each-ref"])
     refs.ok && refs.out.trim().is_empty()
 }
 
 // Why an unused clone has to stay, or nothing when all of it is elsewhere.
-priv fn base_kept(path: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn base_kept(path: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if !is_folder("$path/.git") || (is_present("$path/.git/worktrees") && !is_folder("$path/.git/worktrees")) { fail kept("its worktrees are registered somewhere else") }
     let _ = asked_git(path, env, ["worktree", "prune", "--expire", "now"])?
     let trees: u64 = 0
@@ -220,7 +220,9 @@ priv fn base_kept(path: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.P
     if !kept_ignored(path, env)?.is_empty() { return "kept: ignored files that nothing can make again" }
     let ahead = asked_git(path, env, ["rev-list", "--count", "--ignore-missing", "--branches", "HEAD", "refs/stash", "--not", "--remotes"])?
     if ahead != "0" { return "kept: local branches with unpublished commits (including HEAD or stash)" }
-    let .Some(used) = folders_in_use() else { return "kept: it cannot be known whether a program works in it" }
+    // Turns on Pi or on a Tico model have users of their own.
+    let (first, last) = if Local.users_on() == 2 { own_turn_users() } else { (0u64, 0u64) }
+    let .Some(used) = folders_in_use(first, last) else { return "kept: it cannot be known whether a program works in it" }
     if used_below(std.sys.Fs.resolve(path) ?? path, used) { return "kept: a program works in it" }
     ""
 }
@@ -322,6 +324,9 @@ priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.C
     let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
     if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the repositories could not be looked at: $trouble") }
+    // A program of the runner only learns which users there are.
+    let refused = users_begin(workspace, "")
+    if !refused.is_empty() { return give_up(refused) }
     let listing = registration_request(0, "runners/me/repositories", "", "", false)
     let wanted = rows(field(listing.body, "repositories"))
     let clear = success(listing) && field(listing.body, "repositories").is_array()
@@ -333,7 +338,10 @@ priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.C
     let list = base_rows(std.sys.Fs.read_text(BASES) ?? "{}")
     if flag(ask, "fresh") { retry_bases(mut list) }
     if is_present(root) && !is_folder(root) { return give_up("the repos folder points outside the projects folder; left as it is") }
+    // The clones belong to the agents. What is known of them stays the runner's.
+    let was = Local.act(CHECK_USER)
     found_bases(mut list, root, now)
+    Local.act_back(was)
     list_bases(mut list, wanted, now)
     let due = due_base(list, now)
     if due is .Some(i) {
@@ -345,12 +353,16 @@ priv fn repository_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.C
     for i in 0..list.len() {
         let left = moment(list[i].row, "left_at")
         if left == 0 || now < left + BASE_KEPT_FOR || string(list[i].row, "state") == "removed" { continue }
+        let before = Local.act(CHECK_USER)
         retire_base(mut list[i].row, "$root/${repository_folder(list[i].name)}")
+        Local.act_back(before)
     }
     if due is .Some(i) {
         for repo in wanted {
             if std.text.ascii_lower_str(string(repo, "full_name")) != list[i].name { continue }
+            let before = Local.act(CHECK_USER)
             bring_base(mut list[i].row, repo, workspace, now) catch { Kept { reply } => base_failed(mut list[i].row, kept_text(reply), wall_s()) }
+            Local.act_back(before)
             break
         }
     }
@@ -377,8 +389,9 @@ priv struct RepositoryDesk {
     complained: bool = false
 }
 
-priv fn open_repository_desk(config: std.json.Value, base: RealTurn, live: bool) -> RepositoryDesk {
-    if !live || !base.projects.starts_with("/") { return RepositoryDesk {} }
+priv fn open_repository_desk(config: std.json.Value, base: RealTurn, live: bool) -> RepositoryDesk needs { Local } {
+    // Where every agent has a user of its own it also has clones of its own.
+    if !live || Local.users_on() == 1 || !base.projects.starts_with("/") { return RepositoryDesk {} }
     RepositoryDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(), workspace: base.projects.clone() }
 }
 
@@ -436,7 +449,7 @@ priv fn repository_desk_tick(mut d: RepositoryDesk, open: bool, now: u64) -> boo
     ask.push("workspace", .Str(d.workspace.clone()))
     ask.push("fresh", .Bool(d.fresh))
     d.run = RealRun {}
-    d.busy = real_run_open(mut d.run, own_program(), ["repository-pass"], d.root, real_inherited(), ask.finish().encode(), now + BASE_LIMIT)
+    d.busy = real_run_open(mut d.run, own_program(), ["repository-pass"], d.root, pass_vars(), ask.finish().encode(), now + BASE_LIMIT)
     d.wanted = false
     d.fresh = false
     d.next = now + BASE_LOOK

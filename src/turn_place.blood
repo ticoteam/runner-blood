@@ -19,6 +19,8 @@ priv struct TurnPlace {
     kind: str = ""
     main: str = ""
     folder: str = ""
+    // Of the checkouts it works in, where each has a group: "30001,30002".
+    groups: str = ""
     task: str = ""
     // Where its history stood when the turn began.
     head: str = ""
@@ -28,6 +30,7 @@ priv struct TurnPlace {
     since: u64 = 0
     again: u64 = 0
     scrub: str = ""
+    handed: bool = false
     // What the runner's own commit leaves out, and whether a commit of the
     // turn must stay on this computer.
     skip: Vec<str> = []
@@ -50,6 +53,9 @@ priv const PLACE_FILES_MS: u64 = 300000
 // runner and that child know.
 priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bot: str, ask: std.json.Value, until: u64) -> str
     needs { Local } {
+    // A copy is its turn's, whose user may be another than the bot's.
+    let was = if Local.users_private() == 1 && !string(ask, "copy").is_empty() { -1 } else { Local.act(bot) }
+    defer Local.act_back(was)
     let program = own_program()
     let guest = random_name()
     let vars = real_inherited()
@@ -138,14 +144,15 @@ priv fn place_fail(mut t: Turn, why: str) -> bool {
     false
 }
 
-priv fn place_ready(mut t: Turn, folder: str) -> bool {
+priv fn place_ready(mut t: Turn, folder: str) -> bool needs { Local, std.sys.Fs } {
     t.place.stage = "ready"
     t.place.folder = folder.clone()
+    place_gate(mut t)
     true
 }
 
 // An empty private folder below this runner's own state.
-priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { std.sys.Fs } {
+priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { Local, std.sys.Fs } {
     t.place.kind = "scratch"
     let own = "real-turns/${t.id}"
     if !real_private(mut pool, mut t, own, []) || !skill_dir("$own/work") {
@@ -176,6 +183,8 @@ test "each room has its own copy and keeps it" {
 priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, files: RealPublish, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
+    let refused = users_refusal()
+    if !refused.is_empty() { return place_fail(mut active[at], refused) }
     if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut pool.care, mut fetches, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
@@ -192,16 +201,22 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     if !root.starts_with("/") { return place_fail(mut active[at], "The runner's own folder cannot be used") }
     if turn_lane(attempt).starts_with("entity:") { return place_scratch(mut pool, mut active[at], root) }
     real_bind(mut active[at].real, config)
+    active[at].real.projects = bot_projects(active[at].real.projects, active[at].bot)
     let projects = active[at].real.projects.clone()
     let cfg = field(attempt, "config")
     let bot = active[at].bot.clone()
+    // The turn's own user may not look there yet.
+    let was = Local.act(bot)
     let main = if projects.starts_with("/") { bot_folder(projects, bot, cfg) } else { "" }
-    let here = !main.is_empty() && is_present("$main/.git")
+    let found = !main.is_empty() && is_present(main)
+    let here = found && is_present("$main/.git")
+    let made = is_present("$projects/sessions/bot-$bot/${place_task(attempt)}/.git")
+    Local.act_back(was)
     active[at].place.main = main.clone()
     let ask = std.json.object()
     if flag(attempt, "personal") {
         // Nothing of the bot is here, so there is nothing to copy either.
-        if main.is_empty() || !is_present(main) { return place_scratch(mut pool, mut active[at], root) }
+        if !found { return place_scratch(mut pool, mut active[at], root) }
         let copy = "real-turns/${copy_name(projects, attempt)}"
         for slot in pool.homes { if slot.path == copy && slot.plan != active[at].id { return false } }
         if folder_busy(active, at, main) { return false }
@@ -215,7 +230,6 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         let task = place_task(attempt)
         if task.is_empty() || !here { return place_fallback(mut active[at], if task.is_empty() { "its name cannot name a folder" } else { "" }) }
         if pool.tidying == "$bot/$task" { return false }
-        let made = is_present("$projects/sessions/bot-$bot/$task/.git")
         if folder_busy(active, at, main) || (!made && making_tree(active)) { return false }
         active[at].place.kind = "task"
         active[at].place.task = task.clone()
@@ -225,6 +239,7 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         let trees = "$projects/sessions/bot-$bot"
         if !made && task_trees(trees) >= FOLDER_TREES {
             ask.push("busy", json(std.json.encode(trees_used(active, at, pool.left, publish_roots(files, bot), trees))))
+            if Local.users_on() == 2 { ask.push("other_user", std.json.Value.from_u64(Local.users_number(".tico-$bot").to_u64())) }
         }
     } else {
         active[at].place.kind = "main"
@@ -267,7 +282,10 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         }
     }
     fetch_words(mut fetches, active[at].place.main, attempt, mut ask, now)
+    // The child that copies the bot's folder has to read it. The turn has not.
+    if active[at].place.kind == "copy" && Local.users_on() == 2 { Local.users_enter("${Local.users_gate(main)}") }
     let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), until)
+    Local.users_enter(active[at].place.groups)
     if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
     active[at].place.guest = guest
     active[at].place.asked = now
@@ -335,11 +353,12 @@ priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
     false
 }
 
-priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, mut fetches: FetchDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
+priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, mut fetches: FetchDesk, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
     t.place.making = false
     folder_notes(said)
     fetch_noted(mut fetches, t.place.main, t.bot, said, t.place.asked, number(t.attempt, "generation", 0))
+    report_noted(mut care, t.bot, said)
     t.place.behind = flag(said, "skipped")
     if said.is_object() {
         if flag(said, "unpushed") { care.unpushed.insert(t.bot.clone(), true) } else { let _ = care.unpushed.remove(t.bot) }
@@ -403,6 +422,30 @@ priv fn place_given_up(mut t: Turn, mut desk: CredentialDesk) needs { Local } {
 // True once the turn's changes were looked over. The hub hears of the end only
 // then, because the reply names the files that were left out.
 priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !scrub_look(mut pool, mut t, now) { return false }
+    if t.place.handed { return true }
+    if !t.real.lent {
+        t.place.handed = true
+        place_gate(mut t)
+        return true
+    }
+    let run = std.mem.replace(mut t.place.run, RealRun {})
+    let state = hand_step(mut run, t, now)
+    t.place.run = move run
+    if state == "waiting" { return false }
+    t.place.handed = true
+    place_gate(mut t)
+    if state == "failed" {
+        std.sys.Stdio.eprintln("Tico runner: ${t.bot}: some files of this turn are still its own user's; the runner's next start gives them back")
+        return true
+    }
+    let was = Local.act("")
+    let _ = try std.sys.Fs.remove("hand-over/${t.id}")
+    Local.act_back(was)
+    true
+}
+
+priv fn scrub_look(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     if t.place.scrub == "done" { return true }
     if t.place.scrub.is_empty() {
         t.place.scrub = "done"
@@ -450,7 +493,7 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         t.place.notes.push("left out of the commit: $name (${string(row, "why")})")
         changed = true
     }
-    if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
+    if changed { save_left_out(pool) }
     let held = texts(field(said, "held"))
     let unchecked = texts(field(said, "unchecked"))
     let causes = held.clone()
@@ -465,6 +508,13 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     true
 }
 
+// The runner's own file, also while it works as a bot.
+priv fn save_left_out(pool: Pool) needs { Local, std.sys.Fs } {
+    let was = Local.act("")
+    let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable)
+    Local.act_back(was)
+}
+
 priv fn any_of(some: Vec<str>, list: Vec<str>) -> bool {
     for one in some { if list.contains(one) { return true } }
     false
@@ -476,7 +526,7 @@ priv const UNREAD: str = "unread "
 
 // Which causes no reply has given yet for the commits that stay here. They are
 // kept beside the files that were left out, under the folder alone.
-priv fn hold_news(mut pool: Pool, t: Turn, causes: Vec<str>, whole: bool) -> Vec<str> needs { std.sys.Fs } {
+priv fn hold_news(mut pool: Pool, t: Turn, causes: Vec<str>, whole: bool) -> Vec<str> needs { Local, std.sys.Fs } {
     // The words of a turn that goes on later may reach nobody.
     if t.yielded { return causes.clone() }
     let place = empty_or(t.place.folder, t.bot)
@@ -485,7 +535,7 @@ priv fn hold_news(mut pool: Pool, t: Turn, causes: Vec<str>, whole: bool) -> Vec
     let after = std.text.join(kept, "\n")
     if after == before { return news }
     if after.is_empty() { let _ = pool.left_out.remove(place) } else { pool.left_out.insert(place, after) }
-    let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable)
+    save_left_out(pool)
     news
 }
 
@@ -526,7 +576,7 @@ priv fn granted_ids(real: RealTurn) -> Vec<str> {
 
 // On disk before the provider is asked anything: what this turn commits goes
 // nowhere until it was looked over, even when this runner ends first.
-priv fn mark_turn(t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn mark_turn(t: Turn) needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !t.real.active { return }
     let granted = granted_ids(t.real)
     let marked = true
@@ -538,7 +588,7 @@ priv fn mark_turn(t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
     if !marked { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: could not mark this turn's commits as unchecked") }
 }
 
-priv fn scrub_failed(mut pool: Pool, mut t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn scrub_failed(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs, std.sys.Stdio } {
     t.place.held = true
     // Each such turn leaves a mark of its own, so only the commit tells whether
     // this is a new one. A later look finds the marks and has no news in them.

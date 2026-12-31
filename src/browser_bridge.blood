@@ -74,6 +74,14 @@ priv fn open_browser_bridge(mut h: BrowserHost, config: std.json.Value) needs { 
     let program = own_program()
     if program.is_empty() { return }
     h.live = BrowserBridge { on: true, program: program.clone(), root: "$state/browsers", window: flag(config, "browser_window") }
+    // It shows pages of strangers, so where bots have users it has one too, and
+    // no way to the screen of whoever started the runner.
+    let was = if Local.users_on() != 0 { Local.act(BROWSER_USER) } else { 0 }
+    if Local.users_on() != 0 {
+        h.live.root = "${users_told(0)}/browsers"
+        h.live.window = false
+    }
+    defer Local.act_back(was)
     h.enabled = true
     h.browser = true
     let until = Local.elapsed_us() / 1000 + 30000
@@ -83,8 +91,11 @@ priv fn open_browser_bridge(mut h: BrowserHost, config: std.json.Value) needs { 
 
 priv fn bridge_vars() -> Map<str, str> needs { Local } {
     let vars = real_inherited()
-    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "TICO_BROWSER_PATH",
-        "TICO_SANDBOX_RUNTIME"] {
+    let names: Vec<str> = ["TICO_BROWSER_PATH", "TICO_SANDBOX_RUNTIME"]
+    if Local.users_acting() == 0 {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] { names.push(name.clone()) }
+    }
+    for name in names {
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
     }
@@ -225,11 +236,14 @@ priv fn bridge_file(reply: std.json.Value) -> str {
     if path == "downloads/$name" && identifier(name) { path } else { "" }
 }
 
-priv fn bridge_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+// The browser shows pages of strangers, so its files are read with its rights
+// and never waited for.
+priv fn bridge_bytes(path: str) -> Option<std.bytes.Bytes> needs { Local, std.sys.Fs } {
+    let was = if Local.users_on() != 0 { Local.act(BROWSER_USER) } else { 0 }
+    defer Local.act_back(was)
     let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
     if !(info.kind is .File) || info.nlink != 1 || info.len > BROWSER_DOWNLOAD_LIMIT { return .None }
-    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
-    .Some(data)
+    bot_bytes(path, BROWSER_DOWNLOAD_LIMIT)
 }
 
 // Send a download's bytes. True once that is settled. The file is read again
@@ -244,7 +258,7 @@ priv fn bridge_send(mut task: BridgeWork, port: u64, now: u64, mut scratch: std.
         }
         let id = task.id.clone()
         task.transfer.started = now
-        task.transfer.handle = Local.submit(port, "runner-browser-commands/$id/file?name=${query_quote(task.label)}", bytes, "browser-file-$id")
+        task.transfer.handle = Local.submit(port, "runner-browser-commands/$id/file?name=${query_quote(task.label)}", bytes.view_of(), "browser-file-$id")
     }
     let reply = Reply {}
     if task.transfer.handle is .Some(handle) {
@@ -299,7 +313,9 @@ priv fn bridge_start(mut b: BrowserBridge, profile: str, now: u64) -> bool needs
         if oldest.is_empty() { return false }
         bridge_leave(mut b, oldest, now)
     }
+    let was = if Local.users_on() != 0 { Local.act(BROWSER_USER) } else { 0 }
     let opened = spawn_at(b.program, "live\nbrowser", "/", environment_text(bridge_vars()), "")
+    Local.act_back(was)
     let .Some(child) = opened else { return false }
     b.seats.push(BridgeSeat { profile: profile.clone(), child, used: now })
     true

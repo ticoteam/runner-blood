@@ -63,7 +63,7 @@ priv fn agy_usage_due(mut last: Map<str, u64>, plan: str, now: u64) -> bool {
 
 // Call when a turn is done and its home is still in the pool. Only the
 // revision number is taken from that home. The turn waits for nothing.
-priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs { std.sys.Fs } {
+priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs { Local, std.sys.Fs } {
     if t.real.active { agy_usage_real(mut host, t, now); return }
     if !host.enabled || !t.admitted || t.provider.harness != "antigravity" || t.plan_home.is_empty() { return }
     let plan = string(agy_plan_row(t.attempt), "id")
@@ -78,10 +78,10 @@ priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs
 }
 
 // A real turn's home still holds the sign-in it used. The read gets a copy.
-priv fn agy_usage_real(mut host: AgyUsage, t: Turn, now: u64) needs { std.sys.Fs } {
+priv fn agy_usage_real(mut host: AgyUsage, t: Turn, now: u64) needs { Local, std.sys.Fs } {
     if !t.admitted || t.provider.harness != "antigravity" || t.real.plan.is_empty() || t.real.home.is_empty() { return }
     let base = "${t.real.home}/antigravity-cli/antigravity-oauth-token"
-    let login = std.sys.Fs.read_text(base) ?? (std.sys.Fs.read_text("$base-unified") ?? "")
+    let login = bot_text(base) ?? (bot_text("$base-unified") ?? "")
     if login.is_empty() || !agy_usage_due(mut host.last, t.real.plan, now) { return }
     host.live = true
     host.queue.push(AgyUsageJob { plan: t.real.plan.clone(), attempt: t.id.clone(), revision: t.real.plan_revision, unified: false,
@@ -300,7 +300,7 @@ test "Antigravity usage folders hold one private inert marker in the plan's own 
 }
 
 test "a real plan turn queues one usage read with its own sign-in" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folder = std.path.join(dir.path(), "antigravity-cli")

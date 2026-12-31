@@ -95,11 +95,13 @@ priv fn key_changing(k: ComputerKey) -> bool { !k.phase.is_empty() && k.phase !=
 
 priv fn key_place(k: ComputerKey) -> str { if k.typed { "on this computer" } else { "from Tico" } }
 
-priv fn key_open(mut k: ComputerKey, phase: str, args: Vec<str>, input: str, now: u64) needs { Local } {
+priv fn key_open(mut k: ComputerKey, phase: str, args: Vec<str>, input: str, now: u64) needs { Local, std.sys.Fs } {
     let home = k.vars.lookup("HOME") ?? "/"
     let words = merged_arguments(k.program, args)
     let vars = settings_copy(k.vars)
+    let was = login_act(login_home(vars, "codex"))
     k.phase = if real_run_open(mut k.run, "/bin/sh", words, home, vars, input, now + 30000) { phase.clone() } else { "" }
+    Local.act_back(was)
 }
 
 priv fn key_over(mut k: ComputerKey) needs { Local } {
@@ -160,7 +162,7 @@ priv fn key_looked(mut k: ComputerKey, verdict: str, by_key: bool, now: u64) nee
     if step == "login" && verdict == "in" {
         // Another runner may have signed in with this very key.
         let home = empty_or(k.vars.lookup("CODEX_HOME") ?? "", "${k.vars.lookup("HOME") ?? ""}/.codex")
-        if string(json(std.sys.Fs.read_text("$home/auth.json") ?? ""), "OPENAI_API_KEY") == key { step = "keep" }
+        if string(json(bot_text("$home/auth.json") ?? ""), "OPENAI_API_KEY") == key { step = "keep" }
     }
     if step == "login" && (mark != k.refused || now >= k.again) {
         key_open(mut k, "login", ["login", "--with-api-key"], "$key\n", now)

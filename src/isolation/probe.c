@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,6 +39,10 @@ void dev_files_back(void); /* src/host.c */
 int dev_own_group(pid_t pid); /* src/host.c */
 #define REFUSED UINT64_MAX
 
+/* The users of the bots, in users.c. */
+int32_t dev_users_on(void);
+int dev_users_foreign(uint32_t owner);
+
 /* The first group acts only on a private slot or a child created in the call. */
 
 static int private_dir(int parent, const char *name) {
@@ -45,7 +50,9 @@ static int private_dir(int parent, const char *name) {
     int fd = openat(parent, name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_RDONLY);
     if (fd < 0) return -1;
     struct stat info;
-    if (fstat(fd, &info) || info.st_uid != geteuid() || (info.st_mode & 0777) != 0700) {
+    /* The bots' users pass through one that was opened for them. */
+    if (fstat(fd, &info) || info.st_uid != geteuid() ||
+        ((info.st_mode & 0777) != 0700 && !(dev_users_on() && (info.st_mode & 0777) == 0711))) {
         close(fd);
         return -1;
     }
@@ -169,6 +176,16 @@ static int text_of(char *out, size_t cap, const char *text, size_t n) {
     return 1;
 }
 
+/* A folder on the way. One that a bot's user may only pass through, as the one
+ * that holds every bot's repositories, is opened for that alone. */
+static int step_into(int dir, const char *name) {
+    int next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#ifdef O_PATH
+    if (next < 0 && errno == EACCES) next = openat(dir, name, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+#endif
+    return next;
+}
+
 /* Opens the folder holding the last part of a path, following no symbolic
  * link on the way. The caller resolves a trusted root first. */
 static int pinned_parent(const char *path, char *leaf, size_t cap) {
@@ -183,7 +200,7 @@ static int pinned_parent(const char *path, char *leaf, size_t cap) {
         memcpy(leaf, at, len);
         leaf[len] = 0;
         if (!end) return dir;
-        int next = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int next = step_into(dir, leaf);
         close(dir);
         if (next < 0) return -1;
         dir = next;
@@ -530,17 +547,18 @@ static int drop_capabilities(void) {
 #endif
 
 /* Leaves root for good. Fails unless the old identity is unreachable. */
-static int become(uid_t uid, gid_t gid) {
-    if (!uid || !gid || setgroups(0, NULL) || setgid(gid) || setuid(uid)) return 0;
+static int become(uid_t uid, gid_t gid, const gid_t *more, size_t count) {
+    if (!uid || !gid || setgroups(count, more) || setgid(gid) || setuid(uid)) return 0;
     if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) return 0;
 #ifdef __linux__
     uid_t real, effective, saved;
     gid_t group, effective_group, saved_group;
     if (getresuid(&real, &effective, &saved) || getresgid(&group, &effective_group, &saved_group) ||
-        saved != uid || saved_group != gid || getgroups(0, NULL) != 0 || !drop_capabilities()) return 0;
+        saved != uid || saved_group != gid || getgroups(0, NULL) != (int)count || !drop_capabilities()) return 0;
 #endif
     return setuid(0) != 0 && setgid(0) != 0;
 }
+int dev_leave_root(uint32_t uid, uint32_t gid, const gid_t *more, size_t count) { return become(uid, gid, more, count); }
 
 struct handover { uint64_t changed, kept; };
 #define MOST_ADOPTED 1000000u
@@ -661,7 +679,7 @@ uint64_t dev_isolated_run(const char *cwd, size_t cn, const char *args, size_t a
         /* The bot user's folder can lie below ones it may not enter. It is
          * opened before the change and entered as the bot user after it. */
         int place = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (uid && !become((uid_t)uid, (gid_t)gid)) _exit(125);
+        if (uid && !become((uid_t)uid, (gid_t)gid, NULL, 0)) _exit(125);
 #ifdef __linux__
         if (uid && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(125);
 #endif
@@ -941,7 +959,7 @@ uint64_t dev_process_table(const char *mark, size_t mn, const char *cgroup, size
     if (pid == 0) {
         close(pipes[0]);
         alarm(10);
-        if (uid != geteuid() && !become((uid_t)uid, (gid_t)gid)) _exit(1);
+        if (uid != geteuid() && !become((uid_t)uid, (gid_t)gid, NULL, 0)) _exit(1);
         FILE *file = fdopen(pipes[1], "w");
         _exit(file && write_table(file, wanted, group, uid, whole != 0) ? 0 : 1);
     }
@@ -987,7 +1005,13 @@ int32_t dev_process_signal(uint64_t pid, uint64_t start, uint64_t uid, int32_t s
 
 /* ---- Turn limits ---- */
 
+int dev_limits_enter(const char *stem);
+int dev_limits_take(char *out, size_t cap);
+void dev_users_thread(void);
+
 #ifdef __linux__
+#define BUSCTL "/usr/bin/busctl"
+
 static int in_unit(const char *unit) {
     char line[PATH_MAX];
     size_t size = strlen(unit);
@@ -1016,24 +1040,29 @@ static int run_quietly(const char *const *argv) {
 
 /* Asks the user's systemd for a scope that holds this process, with a memory
  * ceiling and, unless it is "0", a CPU quota. The scope ends with the runner's
- * unit. systemd moves the process shortly after it answers, so this waits:
- * anything started before the move would stay outside. */
+ * unit. With `own` that end is at once: else what ignores a polite one would
+ * outlive a killed runner by 90 seconds. A scope in a slice is a job's or a
+ * turn's of a runner without users, and has 5 seconds. systemd moves the process shortly
+ * after it answers, so this waits: anything started before the move would stay
+ * outside. */
 static int enter_scope(const char *busctl, const char *memory, const char *cpu, const char *runner,
-                       const char *bus, const char *slice, const char *unit) {
+                       const char *bus, const char *slice, const char *unit, int own) {
     char address[512], pid[24];
     int size = snprintf(address, sizeof address, "--address=%s", bus);
     if (size <= 0 || (size_t)size >= sizeof address) return 0;
     snprintf(pid, sizeof pid, "%d", (int)getpid());
     int quota = strcmp(cpu, "0") != 0;
+    char count[2] = {(char)('6' + quota + 2 * (slice != NULL) + own), 0};
     const char *argv[48] = {busctl, address, "--timeout=5", "call", "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
-        "ssa(sv)a(sa(sv))", unit, "fail", quota && slice ? "8" : quota || slice ? "7" : "6",
+        "ssa(sv)a(sa(sv))", unit, "fail", count,
         "PIDs", "au", "1", pid, "MemoryMax", "t", memory, "MemorySwapMax", "t", "0", "OOMPolicy", "s", "stop",
         "BindsTo", "as", "1", runner, "Description", "s", "Tico turn"};
     int n = 0;
     while (argv[n]) ++n;
     if (quota) { argv[n++] = "CPUQuotaPerSecUSec"; argv[n++] = "t"; argv[n++] = cpu; }
-    if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; }
+    if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; argv[n++] = "TimeoutStopUSec"; argv[n++] = "t"; argv[n++] = "5000000"; }
+    if (own) { argv[n++] = "KillSignal"; argv[n++] = "i"; argv[n++] = "9"; }
     argv[n] = "0";
     if (!run_quietly(argv)) return 0;
     for (int i = 0; i < 200; ++i) {
@@ -1044,10 +1073,165 @@ static int enter_scope(const char *busctl, const char *memory, const char *cpu, 
 }
 
 static int scope_stem(const char *stem) {
-    if (strncmp(stem, "tico-turn", 9) || strlen(stem) > 120) return 0;
+    if ((strncmp(stem, "tico-turn", 9) && strncmp(stem, "tico-job-", 9)) || strlen(stem) > 120) return 0;
     for (; *stem; ++stem) if (!isalnum((unsigned char)*stem) && *stem != '-') return 0;
     return 1;
 }
+
+/* What a turn may use at most, set once at the start of the runner. */
+static struct { uint64_t memory; char limit[24], cpu[24], unit[256], bus[400], next[128]; } most;
+
+static int raise_oom_score(void) {
+    int score = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    int ok = score >= 0 && write(score, "500", 3) == 3;
+    if (score >= 0) close(score);
+    return ok;
+}
+
+/* In the child of a runner whose bots have users, still as root: into a scope
+ * of its own. The caller becomes the bot next, or ends. */
+int dev_limits_enter(const char *stem) {
+    char unit[160];
+    snprintf(unit, sizeof unit, "%s-%d.scope", stem, (int)getpid());
+    dev_users_thread();
+    return scope_stem(stem) && enter_scope(BUSCTL, most.limit, most.cpu, most.unit, most.bus, NULL, unit, 1) && raise_oom_score();
+}
+
+/* The stem of the scope that the next command enters, once. */
+int dev_limits_take(char *out, size_t cap) {
+    if (!*most.next || strlen(most.next) >= cap) return 0;
+    strcpy(out, most.next);
+    *most.next = 0;
+    return 1;
+}
+
+int32_t dev_limits_next(const char *stem, size_t n) {
+    *most.next = 0;
+    return most.memory && text_of(most.next, sizeof most.next, stem, n) && scope_stem(most.next);
+}
+
+uint64_t dev_limits_memory(void) { return most.memory; }
+
+/* The ceiling that holds for this process. The kernel rounds it down to a page. */
+static int limited_here(void) {
+    char line[PATH_MAX], path[PATH_MAX + 64];
+    unsigned long long given = 0;
+    FILE *file = fopen("/proc/self/cgroup", "re");
+    *path = 0;
+    while (file && fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!strncmp(line, "0::", 3)) snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", line + 3);
+    }
+    if (file) fclose(file);
+    if (!*path || !(file = fopen(path, "re"))) return 0;
+    int ok = fscanf(file, "%llu", &given) == 1 && given && given <= most.memory;
+    fclose(file);
+    return ok;
+}
+
+/* Remembers the limits. With `own`, turns enter their scope as root before
+ * they become their bot, and one real child tries that here. 1 is ready. */
+int32_t dev_limits_open(uint64_t memory, uint64_t cpu, const char *unit, size_t un, const char *bus, size_t bn, int32_t own) {
+    int status;
+    memset(&most, 0, sizeof most);
+    if (!memory || !text_of(most.unit, sizeof most.unit, unit, un) || !text_of(most.bus, sizeof most.bus, bus, bn)) return 0;
+    snprintf(most.limit, sizeof most.limit, "%llu", (unsigned long long)memory);
+    snprintf(most.cpu, sizeof most.cpu, "%llu", (unsigned long long)cpu);
+    most.memory = memory;
+    if (!own) return 1;
+    pid_t pid = fork();
+    if (pid == 0) _exit(dev_limits_enter("tico-turn-probe") && limited_here() ? 0 : 1);
+    if (pid > 0 && wait_for(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status)) return 1;
+    most.memory = 0;
+    return 0;
+}
+
+/* What systemd says to one call, at most cap - 1 bytes of it. */
+static int ask_systemd(char *out, size_t cap, const char *path, const char *interface, const char *method,
+                       const char *shape, const char *first, const char *second, const char *third) {
+    char address[512];
+    int pipes[2], status;
+    snprintf(address, sizeof address, "--address=%s", most.bus);
+    const char *argv[] = {BUSCTL, address, "--timeout=2", "call", "org.freedesktop.systemd1", path, interface, method,
+        shape, first, second, third, NULL};
+    if (pipe2(pipes, O_CLOEXEC)) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(pipes[1], 1) < 0 || dup2(null, 2) < 0) _exit(126);
+        alarm(3);
+        execve(argv[0], (char *const *)argv, environ);
+        _exit(127);
+    }
+    close(pipes[1]);
+    size_t used = 0;
+    ssize_t got;
+    while (pid > 0 && used + 1 < cap && ((got = read(pipes[0], out + used, cap - 1 - used)) > 0 || (got < 0 && errno == EINTR)))
+        if (got > 0) used += (size_t)got;
+    out[used] = 0;
+    close(pipes[0]);
+    return pid > 0 && wait_for(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+/* A number of one file of a cgroup, such as "oom_kill" of memory.events. */
+static uint64_t group_count(const char *group, const char *name, const char *key) {
+    char path[PATH_MAX], line[128];
+    unsigned long long count = 0;
+    size_t size = strlen(key);
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/%s", group, name);
+    FILE *file = fopen(path, "re");
+    while (file && fgets(line, sizeof line, file))
+        if (!strncmp(line, key, size) && line[size] == ' ') count = strtoull(line + size, NULL, 10);
+    if (file) fclose(file);
+    return count;
+}
+
+static int quoted(const char *text, const char *after, char *out, size_t cap) {
+    const char *from = strstr(text, after), *to = from ? strchr(from + strlen(after), '"') : NULL;
+    if (!to) return 0;
+    from += strlen(after);
+    if ((size_t)(to - from) >= cap) return 0;
+    memcpy(out, from, (size_t)(to - from));
+    out[to - from] = 0;
+    return 1;
+}
+
+/* 1 when the kernel ended something in the scope of this stem because the
+ * scope was full. systemd hears of that a moment after the turn's end. */
+int32_t dev_limits_ended(const char *stem, size_t n) {
+    char wanted[160], said[8192], unit[200], path[700] = "/org/freedesktop/systemd1/unit/", result[64], group[600];
+    if (!most.memory || !text_of(wanted, sizeof wanted - 8, stem, n) || !scope_stem(wanted)) return 0;
+    strcat(wanted, "-*.scope");
+    if (!ask_systemd(said, sizeof said, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListUnitsByPatterns",
+                     "asas", "0", "1", wanted) || !quoted(said, " \"", unit, sizeof unit)) return 0;
+    size_t used = strlen(path);
+    for (const char *at = unit; *at; ++at)
+        used += (size_t)snprintf(path + used, sizeof path - used, isalnum((unsigned char)*at) ? "%c" : "_%02x", (unsigned char)*at);
+    for (int i = 0; i < 25; ++i) {
+        if (!ask_systemd(said, sizeof said, path, "org.freedesktop.DBus.Properties", "GetAll", "s",
+                         "org.freedesktop.systemd1.Scope", NULL, NULL) ||
+            !quoted(said, "\"Result\" s \"", result, sizeof result)) return 0;
+        if (!strcmp(result, "oom-kill")) {
+            ask_systemd(said, sizeof said, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ResetFailedUnit", "s", unit, NULL, NULL);
+            return 1;
+        }
+        if (strcmp(result, "success") || !quoted(said, "\"ControlGroup\" s \"", group, sizeof group) || !*group) return 0;
+        if (group_count(group, "memory.events", "oom_kill")) return 1;
+        if (group_count(group, "cgroup.events", "populated")) return 0;
+        pause_ms(20);
+    }
+    return 0;
+}
+#else
+int dev_limits_enter(const char *stem) { (void)stem; return 0; }
+int dev_limits_take(char *out, size_t cap) { (void)out; (void)cap; return 0; }
+int32_t dev_limits_next(const char *stem, size_t n) { (void)stem; (void)n; return 0; }
+uint64_t dev_limits_memory(void) { return 0; }
+int32_t dev_limits_open(uint64_t memory, uint64_t cpu, const char *unit, size_t un, const char *bus, size_t bn, int32_t own) {
+    (void)memory; (void)cpu; (void)unit; (void)un; (void)bus; (void)bn; (void)own;
+    return 0;
+}
+int32_t dev_limits_ended(const char *stem, size_t n) { (void)stem; (void)n; return 0; }
 #endif
 
 /* The first process of a turn: enters the turn's scope, then becomes the
@@ -1069,14 +1253,10 @@ int32_t dev_turn_scope(const char *args, size_t n) {
     char unit[160];
     snprintf(unit, sizeof unit, "%s-%d.scope", given && scope_stem(given) ? given : "tico-turn", (int)getpid());
     unsetenv("TICO_TURN_SCOPE");
-    if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit))
+    if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit, 0))
         dprintf(2, "tico-runner: this turn runs without its limits (%s)\n", unit);
     /* The kernel ends a turn before the runner when memory runs out. */
-    int score = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
-    if (score >= 0) {
-        if (write(score, "500", 3) != 3) dprintf(2, "tico-runner: the turn's memory priority was not set\n");
-        close(score);
-    }
+    if (!raise_oom_score()) dprintf(2, "tico-runner: the turn's memory priority was not set\n");
     execve(words[dashes + 1], words + dashes + 1, environ);
     dprintf(2, "tico-runner: cannot start %s\n", words[dashes + 1]);
     return 127;
@@ -1084,6 +1264,100 @@ int32_t dev_turn_scope(const char *args, size_t n) {
     (void)args; (void)n;
     return 2;
 #endif
+}
+
+#ifdef __linux__
+/* The first line of a small file of the kernel, without its end. */
+static int first_line(const char *folder, const char *name, char *out, size_t cap) {
+    char path[PATH_MAX + 64];
+    snprintf(path, sizeof path, "%s/%s", folder, name);
+    FILE *file = fopen(path, "re");
+    int ok = file && fgets(out, (int)cap, file);
+    if (file) fclose(file);
+    if (ok) out[strcspn(out, "\n")] = 0;
+    return ok;
+}
+
+/* 1 when this process is in that scope right under that slice, and the slice
+ * still has a ceiling for memory and processes. Whoever runs as this user can
+ * change a slice while the runner goes on. */
+static int in_slice(const char *slice, const char *unit) {
+    char line[PATH_MAX], folder[PATH_MAX + 32] = "", end[400], said[64];
+    FILE *file = fopen("/proc/self/cgroup", "re");
+    snprintf(end, sizeof end, "/%s/%s", slice, unit);
+    while (file && fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\n")] = 0;
+        size_t size = strlen(line), tail = strlen(end);
+        if (strncmp(line, "0::/", 4) || size < tail + 3 || strcmp(line + size - tail, end)) continue;
+        line[size - strlen(unit) - 1] = 0;
+        snprintf(folder, sizeof folder, "/sys/fs/cgroup%s", line + 3);
+    }
+    if (file) fclose(file);
+    return *folder && first_line(folder, "memory.max", said, sizeof said) && isdigit((unsigned char)*said) &&
+        first_line(folder, "pids.max", said, sizeof said) && isdigit((unsigned char)*said) &&
+        first_line(folder, "memory.swap.max", said, sizeof said) && !strcmp(said, "0");
+}
+#endif
+
+/* The first process of a job where the bots have no users. The words are
+ * "must" or "may", busctl, memory, the runner's unit, the bus address, the
+ * slice, the start of the scope's name, "--" and the command. A job that must
+ * have its limits does not start without them: 125, and why on its output. */
+int32_t dev_job_scope(const char *args, size_t n) {
+#ifdef __linux__
+    char *text = n ? copy_bytes(args, n) : NULL;
+    char **words = text ? split_nul(text, n, 1024) : NULL;
+    int count = 0;
+    char unit[160];
+    while (words && words[count]) ++count;
+    if (count < 9 || strcmp(words[7], "--") || !scope_stem(words[6]) || words[1][0] != '/') return 2;
+    snprintf(unit, sizeof unit, "%s-%d.scope", words[6], (int)getpid());
+    int kept = enter_scope(words[1], words[2], "0", words[3], words[4], words[5], unit, 0) && in_slice(words[5], unit);
+    if (!kept && !strcmp(words[0], "must")) {
+        dprintf(1, "tico-runner: this job was not kept to its limits\n");
+        return 125;
+    }
+    execve(words[8], words + 8, environ);
+    dprintf(2, "tico-runner: cannot start %s\n", words[8]);
+    return 127;
+#else
+    (void)args; (void)n;
+    return 2;
+#endif
+}
+
+/* 1 when something takes a connection at this socket, or at this port of the
+ * computer itself. One that is too busy to take it is there too. */
+int32_t dev_answers(const char *place, size_t n) {
+    char text[sizeof((struct sockaddr_un *)0)->sun_path];
+    struct sockaddr_un local = {.sun_family = AF_UNIX};
+    struct sockaddr_in near = {.sin_family = AF_INET};
+    if (!text_of(text, sizeof text, place, n)) return 0;
+    int port = *text == '/' ? 0 : atoi(text);
+    int fd = socket(port ? AF_INET : AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    memcpy(local.sun_path, text, strlen(text) + 1);
+    near.sin_port = htons((uint16_t)port);
+    near.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int found = !connect(fd, port ? (struct sockaddr *)&near : (struct sockaddr *)&local, port ? sizeof near : sizeof local);
+    if (!found && errno == EAGAIN) found = 1;
+    if (!found && errno == EINPROGRESS) {
+        struct pollfd wait = {.fd = fd, .events = POLLOUT};
+        int problem = 1;
+        socklen_t size = sizeof problem;
+        found = poll(&wait, 1, 2000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &problem, &size) && !problem;
+    }
+    close(fd);
+    return found;
+}
+
+/* Whose this folder is, or -1 when it is none. A link is none. */
+int64_t dev_folder_owner(const char *path, size_t n) {
+    char text[PATH_MAX];
+    struct stat s;
+    return text_of(text, sizeof text, path, n) && !lstat(text, &s) && S_ISDIR(s.st_mode) ? (int64_t)s.st_uid : -1;
 }
 
 void dev_isolation_pause(uint64_t ms) { pause_ms(ms > 5000 ? 5000 : ms); }
@@ -1218,8 +1492,7 @@ int32_t dev_credential_listen(const char *path, size_t n, uint64_t uid, uint64_t
     return -1;
 }
 
-/* This user, root or the bot user. */
-static int own_peer(int fd, uint64_t uid) {
+static uid_t peer_of(int fd) {
     uid_t peer = (uid_t)-1;
 #ifdef __linux__
     struct ucred who;
@@ -1229,6 +1502,12 @@ static int own_peer(int fd, uint64_t uid) {
     gid_t group;
     if (getpeereid(fd, &peer, &group)) peer = (uid_t)-1;
 #endif
+    return peer;
+}
+
+/* This user, root or the bot user. */
+static int own_peer(int fd, uint64_t uid) {
+    uid_t peer = peer_of(fd);
     return peer == geteuid() || peer == 0 || (uid && (uint64_t)peer == uid);
 }
 
@@ -1282,8 +1561,8 @@ uint64_t dev_credential_lease(const char *path, size_t n, char *out, size_t cap)
  * dev_credential_next, for many clients at once and without ever waiting: a
  * question may stay open while its token is fetched. Its folder has a short
  * fixed name, because a socket path has little room. */
-enum { DESK_SEATS = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
-static struct { int fd, asked; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
+enum { DESK_SEATS = 64, DESK_GUEST = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
+static struct { int fd, asked; uid_t peer; uint64_t id, until; size_t used, whole; char line[DESK_LINE]; } seats[DESK_SEATS];
 static struct { int server; char socket[100], tools[100], gh[110]; } desk = {.server = -1};
 static uint64_t desk_serial;
 
@@ -1306,13 +1585,16 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
     char folder[80], self[PATH_MAX], name[33];
     if (!kn || kn > 32 || !text_of(name, sizeof name, key, kn) || strspn(name, "0123456789abcdef") != kn ||
         !text_of(self, sizeof self, program, pn) || *self != '/') return 0;
-    int size = snprintf(folder, sizeof folder, "/tmp/tico-cred-%lu-%s", (unsigned long)geteuid(), name);
+    /* In /tmp a bot could take the name first, while no runner has it, and no
+     * bot would get a token any more. */
+    const char *place = dev_users_on() ? "/run" : "/tmp";
+    int size = snprintf(folder, sizeof folder, "%s/tico-cred-%lu-%s", place, (unsigned long)geteuid(), name);
     if (size <= 0 || (size_t)size >= sizeof folder || (size_t)size > cap) return 0;
     snprintf(desk.socket, sizeof desk.socket, "%s/git.sock", folder);
     snprintf(desk.tools, sizeof desk.tools, "%s/bin", folder);
     snprintf(desk.gh, sizeof desk.gh, "%s/gh", desk.tools);
     if (!desk_whole(self)) {
-        int root = open("/tmp", O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+        int root = open(place, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
         int home = root < 0 ? -1 : private_dir(root, folder + 5);
         int tools = home < 0 ? -1 : private_dir(home, "bin");
         struct stat old;
@@ -1324,6 +1606,8 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
             if (desk.server >= 0) close(desk.server);
             desk.server = dev_credential_listen(desk.socket, strlen(desk.socket), 0, 0);
             ok = desk.server >= 0;
+            /* Any bot may knock. Who it is decides what it can ask for. */
+            if (ok && dev_users_on()) ok = !fchmod(home, 0711) && !fchmod(tools, 0711) && !fchmodat(home, "git.sock", 0666, 0);
         }
         if (tools >= 0) close(tools);
         if (home >= 0) close(home);
@@ -1332,6 +1616,31 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
     }
     memcpy(out, folder, (size_t)size);
     return (uint64_t)size;
+}
+
+/* Takes in what the client sent so far. */
+static void hear_seat(int i) {
+    size_t used = seats[i].used;
+    ssize_t got = recv(seats[i].fd, seats[i].line + used, DESK_LINE - used, 0);
+    if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (got <= 0) { leave_seat(i); return; }
+    char *end = memchr(seats[i].line + used, '\n', (size_t)got);
+    seats[i].used = used + (size_t)got;
+    if (end) seats[i].whole = (size_t)(end - seats[i].line);
+    if (end ? !seats[i].whole : seats[i].used == DESK_LINE) leave_seat(i);
+}
+
+/* Agents can share a user, so a user with too many clients that asked nothing
+ * yet loses the one that waited longest, and never the newest. A client that
+ * asks at once is heard at once, whatever another agent of that user does. */
+static void thin_seats(uid_t peer) {
+    int same = 0, oldest = -1;
+    for (int j = 0; j < DESK_SEATS; ++j) {
+        if (!seats[j].id || seats[j].peer != peer || seats[j].asked || seats[j].whole) continue;
+        ++same;
+        if (oldest < 0 || seats[j].id < seats[oldest].id) oldest = j;
+    }
+    if (same > DESK_GUEST) leave_seat(oldest);
 }
 
 /* The next whole question as id << 16 | length, or 0 when none is ready. */
@@ -1343,25 +1652,21 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         if (seats[i].id) continue;
         int fd = quiet_socket(accept(desk.server, NULL, NULL));
         if (fd < 0) break;
-        if (!own_peer(fd, 0)) { close(fd); continue; }
+        uid_t peer = peer_of(fd);
+        if (peer != geteuid() && peer && !dev_users_foreign(peer)) { close(fd); continue; }
+        seats[i].peer = peer;
         seats[i].fd = fd;
         seats[i].id = ++desk_serial * DESK_SEATS + (uint64_t)i;
         seats[i].until = now + 2000;
+        hear_seat(i);
+        if (peer != geteuid() && peer) thin_seats(peer);
     }
     for (int i = 0; i < DESK_SEATS; ++i) {
         if (!seats[i].id || seats[i].asked) continue;
-        size_t used = seats[i].used;
-        ssize_t got = recv(seats[i].fd, seats[i].line + used, DESK_LINE - used, 0);
-        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (got <= 0) { leave_seat(i); continue; }
-        char *end = memchr(seats[i].line + used, '\n', (size_t)got);
-        seats[i].used = used + (size_t)got;
-        if (!end) {
-            if (seats[i].used == DESK_LINE) leave_seat(i);
-            continue;
-        }
-        size_t length = (size_t)(end - seats[i].line);
-        if (!length || length > cap) { leave_seat(i); continue; }
+        if (!seats[i].whole) hear_seat(i);
+        size_t length = seats[i].whole;
+        if (!seats[i].id || !length) continue;
+        if (length > cap) { leave_seat(i); continue; }
         memcpy(out, seats[i].line, length);
         memset(seats[i].line, 0, DESK_LINE);
         seats[i].asked = 1;
@@ -1369,6 +1674,12 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         return seats[i].id << 16 | length;
     }
     return 0;
+}
+
+/* Who asked it. */
+uint64_t dev_desk_peer(uint64_t id) {
+    int i = (int)(id % DESK_SEATS);
+    return id && seats[i].id == id ? seats[i].peer : REFUSED;
 }
 
 /* Answers and hangs up. An id whose client already left is not an error to

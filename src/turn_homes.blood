@@ -29,7 +29,7 @@ priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
     if raw == "$n" { n } else { 0 }
 }
 
-priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
+priv fn retire_home(slot: TurnHome) needs { Local, std.sys.Fs } {
     if slot.owner == "real" {
         // One attempt's own credential files. The next start sweeps the rest.
         let _ = try std.sys.Fs.remove_tree(slot.path)
@@ -97,7 +97,7 @@ test "a removed home leaves the conversations it linked to" {
     }
 }
 
-priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
+priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { Local, std.sys.Fs } {
     let i = pool.homes.len()
     while i > 0 {
         i -= 1
@@ -108,7 +108,11 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         for t in turns { if t.plan_home == path || t.shell_home == path || (pool.homes[i].owner == "real" && pool.homes[i].plan == t.id) { busy = true } }
         if pool.homes[i].owner == "plan" && plan_home_used(pool, turns, path) { busy = true }
         if !busy {
-            if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
+            if pool.homes.try_remove(i) is .Some(slot) {
+                let was = Local.act(slot.bot)
+                retire_home(slot)
+                Local.act_back(was)
+            }
         }
     }
 }
@@ -167,7 +171,7 @@ priv fn codex_for_shell(attempt: std.json.Value) -> bool {
 // switch_host has stopped the old child. Release its process-only home
 // before launching the replacement. A Codex login shared with the shell
 // instead moves with the turn in either direction, including local edits.
-priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { std.sys.Fs } {
+priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { Local, std.sys.Fs } {
     if t.plan_home.is_empty() { return true }
     for i in 0..pool.homes.len() {
         let slot = pool.homes[i]
@@ -188,7 +192,7 @@ priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { s
     false
 }
 
-priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { std.sys.Fs } {
+priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { Local, std.sys.Fs } {
     if !pool.turn_homes || !t.channel.endpoint.model.attempt.is_empty() { return true }
     let runtime = usage_runtime(host)
     if !home_offers(t.attempt) || !switch_home(mut pool, mut t, runtime) { return false }
@@ -283,7 +287,7 @@ priv struct Rotation {
 
 // Track a changed synthetic revision through transport failure. The server
 // can move its version without changing the provider's local observation.
-priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
+priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     if t.real.active { real_rotation(mut t); return }
     if (t.plan_home.is_empty() && t.shell_home.is_empty()) || !t.rotation.subscription.is_empty() || t.lease.lost { return }
     let plan = turn_plan(t.attempt, "codex")
@@ -386,9 +390,9 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
 
 // The hub keeps the only copy other computers can use, so a login its command
 // refreshed is returned while this attempt can still be settled.
-priv fn real_rotation(mut t: Turn) needs { std.sys.Fs } {
+priv fn real_rotation(mut t: Turn) needs { Local, std.sys.Fs } {
     if t.real.plan_file.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
-    let now = std.sys.Fs.read_text(t.real.plan_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let .Some(now) = bot_text(t.real.plan_file) else { return }
     if now == t.real.plan_written || !complete_login(now) { return }
     t.real.plan_written = now.clone()
     t.rotation = Rotation { subscription: t.real.plan.clone(), version: t.real.plan_revision, value: 0, attempt_only: true, login: now }
@@ -401,7 +405,7 @@ priv fn complete_login(text: str) -> bool {
 }
 
 test "only a complete refreshed login returns to the hub" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "auth.json")

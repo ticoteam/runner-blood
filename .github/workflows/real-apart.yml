@@ -1,0 +1,65 @@
+name: Real suites with a user for each agent
+# The ordinary real suites against a root runner with TICO_RUNNER_BOT_UIDS. See tests/real_apart.py. They run only when
+# the newest commit says [apart].
+on:
+  push:
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  apart:
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-apart-${{ matrix.suite }}-${{ github.ref }}
+      cancel-in-progress: true
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && contains(github.event.head_commit.message, '[apart]')
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [os, real_jobs, real_hub]
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - if: matrix.suite != 'os'
+        uses: ./.github/actions/rust-runner
+      - if: matrix.suite != 'os'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - if: matrix.suite != 'os'
+        name: Install what the hub needs
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hub-venv"
+          python3 -m pip install --disable-pip-version-check -q uv==0.13.9
+          python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$TICO_SOURCE/backend/requirements.txt"
+          {
+            echo "TICO_PYTHON=$RUNNER_TEMP/hub-venv/bin/python"
+            echo "TICO_SCREEN_RELAY_BIN=$RUNNER_TEMP/relay/release/tico-screen-relay"
+            echo "RELAY_KEY=$(cat "$TICO_SOURCE"/relay-rs/Cargo.* "$TICO_SOURCE"/relay-rs/build.rs "$TICO_SOURCE"/relay-rs/src/* | sha256sum | cut -c1-24)"
+          } >> "$GITHUB_ENV"
+      # The hub's public listener is a small Rust program from the same source.
+      - if: matrix.suite != 'os'
+        id: relay
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TICO_SCREEN_RELAY_BIN }}
+          key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
+      - if: matrix.suite != 'os' && steps.relay.outputs.cache-hit != 'true'
+        run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
+      - name: The suites, one after the other
+        run: |
+          failed=0
+          suites=${{ matrix.suite }}
+          if [ $suites = os ]; then suites='real_os_turns real_os_service real_os_git real_os_disk real_os_files'; fi
+          for name in $suites; do
+            echo "::group::$name"
+            sudo -E env PATH="$PATH" python3 -B tests/real_apart.py $name "$BLOOD_RUNNER" || { failed=1; echo "::error::$name failed"; }
+            echo "::endgroup::"
+          done
+          exit $failed

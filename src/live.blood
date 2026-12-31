@@ -47,11 +47,6 @@ priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Fs, std.sys.Pr
 // Everything from here on runs inside the private state folder.
 priv fn live_run(r: Registration) -> u8
     needs { Local, Notes, JobProcess, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
-    if flag(r.data, "claim_work") && other_bot_user(host_env("TICO_RUNNER_BOT_UID"), runner.isolation.Probe.identity(0)) {
-        // Without this the turns would run as the runner's own user, who can
-        // read its token. The operator asked for the opposite.
-        return give_up("TICO_RUNNER_BOT_UID asks for turns as another user, which this runner cannot do; unset it or set \"claim_work\": false")
-    }
     if trial_run(r) is .Some(code) { return code }
     let state = state_folder(r)
     let held = Local.live_state(state)
@@ -59,7 +54,10 @@ priv fn live_run(r: Registration) -> u8
     if held < 0 { return give_up("cannot open the private state folder $state") }
     let current = read_registration(r.path)
     if !current.problem.is_empty() { return give_up(current.problem) }
-    let _ = mail_retire_once(string(current.data, "projects_dir"), r.folder, state, operator_files())
+    let refused = users_begin(expand_home(string(current.data, "projects_dir"), host_env("HOME")), own_program())
+    if !refused.is_empty() { return give_up(refused) }
+    // What it looks for is older than users for the bots.
+    if Local.users_on() == 0 { let _ = mail_retire_once(string(current.data, "projects_dir"), r.folder, state, operator_files()) }
     let (data, retired) = retire_capacity(current.data)
     if retired && !replace_private(r.path, pretty(data)) {
         std.sys.Stdio.eprintln("Tico runner: could not save ${r.path}; the old capacity setting is retired for this run only")
@@ -76,6 +74,8 @@ priv fn live_run(r: Registration) -> u8
     provide { KeptLines } {
         run_loop(r.port, measured_config(current)) catch {
             e => {
+                // It may have stopped in the middle of its work for one bot.
+                let _ = Local.act("")
                 if Local.store_starved() == 0 && Local.store_room() != 0 {
                     std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
                     return 1

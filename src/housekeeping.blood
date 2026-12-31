@@ -20,6 +20,9 @@ priv struct Chores {
     space_at: u64 = 0
     clean_at: u64 = 0
     complaint: str = ""
+    // The place in the list of users whose caches come next, counted from 1.
+    next_user: u64 = 0
+    freed: u64 = 0
     // "low" when the last look at the disk found little room.
     level: str = ""
 }
@@ -60,7 +63,7 @@ priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
         if left_holds(pool.left, mark) { pool.marks.push(mark.clone()) } else { sweep.push(mark.clone()) }
     }
     if !sweep.is_empty() {
-        let reply = runner.isolation.run(sweep_request(sweep)).trim()
+        let reply = sweep_marks(sweep)
         chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
         // The next chores try once more. A mark no sweep accepts is dropped.
         let row = json(reply)
@@ -75,10 +78,12 @@ priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
 // new one, because a mark in that comparison would never let one be kept.
 priv fn mark_child(mut pool: Pool, mut t: Turn, settings: str) -> str needs { Local, std.sys.Fs } {
     if !t.real.active { return settings.clone() }
-    t.mark = random_name()
+    t.mark = new_mark()
     t.real.vars.insert("TICO_TURN_MARK", t.mark.clone())
     pool.marks.push(t.mark.clone())
+    let was = Local.act("")
     save_marks(pool)
+    Local.act_back(was)
     t.real.limits = pool.limits.clone()
     launch_settings(t)
 }
@@ -114,6 +119,11 @@ priv fn sweep_request(marks: Vec<str>) -> str {
     ask.push("turn_mark", .Str(std.text.join(names, " ")))
     // Where turns have limits this also finds a process that cleared its mark.
     ask.push("cgroup", .Str(std.text.join(scopes, " ")))
+    let user = if names.is_empty() { 0 } else { mark_user(names[0]) }
+    if user != 0 {
+        ask.push("uid", std.json.Value.from_u64(user))
+        ask.push("gid", std.json.Value.from_u64(user))
+    }
     ask.finish().encode()
 }
 
@@ -136,6 +146,21 @@ priv fn chore_start(mut chores: Chores, name: str, args: Vec<str>, folder: str, 
     if program.is_empty() { return }
     if real_run_open(mut chores.run, program, words, folder, real_inherited(), "", now + 300000) { chores.busy = name.clone() }
 }
+
+// The caches of the bots that have users of their own, one after the other. The
+// child is that user, so what a bot put there leads nowhere else.
+priv fn clean_next_user(mut chores: Chores, now: u64) needs { Local } {
+    while chores.next_user != 0 && chores.busy.is_empty() {
+        let there = Local.act_next(chores.next_user - 1)
+        chores.next_user = if there == 0 { 0 } else { chores.next_user + 1 }
+        let home = if there == 1 { users_told(0) } else { "" }
+        if keeps_caches(home) { chore_start(mut chores, "disk", ["disk"], home, now) }
+    }
+    let _ = Local.act("")
+}
+
+// The users of the runner's own work have none worth a look.
+priv fn keeps_caches(home: str) -> bool { home.starts_with("/") && !home.contains("/users/.") }
 
 priv fn chores_say(mut chores: Chores, note: str) needs { std.sys.Stdio } {
     if note.is_empty() || note == chores.complaint { return }
@@ -165,8 +190,11 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, insta
         let reply = if step == "done" { real_run_text(chores.run).trim() } else { "" }
         real_run_stop(mut chores.run)
         if chores.busy == "disk" {
+            let row = json(reply)
+            chores.freed += number(row, "freed", 0)
+            if row.is_object() { reply = command_row(row, "freed", std.json.Value.from_u64(chores.freed)).encode() }
             let _ = try std.sys.Fs.write_durable("disk-cleanup.json", empty_or(reply, "{}"), .Stable)
-            let freed = number(json(reply), "freed", 0) / 1048576
+            let freed = number(row, "freed", 0) / 1048576
             if freed > 0 { chores_say(mut chores, "the disk was low; removed $freed MB of old package caches") }
         } else {
             chores_say(mut chores, sweep_note(reply))
@@ -186,7 +214,8 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, insta
         }
         return
     }
-    if now < chores.space_at { return }
+    clean_next_user(mut chores, now)
+    if !chores.busy.is_empty() || now < chores.space_at { return }
     chores.space_at = now + SPACE_EVERY
     let home = host_env("HOME")
     if !home.starts_with("/") { return }
@@ -199,6 +228,8 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, insta
     if installing { chores.space_at = now + SPACE_SOON }
     if caches_due(chores, installing, now) {
         chores.clean_at = now + CLEAN_EVERY
+        chores.freed = 0
+        if Local.users_on() != 0 { chores.next_user = 1 }
         chore_start(mut chores, "disk", ["disk"], home, now)
     }
 }
@@ -210,9 +241,27 @@ priv fn make_room(config: std.json.Value) needs { Local, std.sys.Process, std.sy
     if !chores_for(config, true).caches || !home.starts_with("/") { return }
     let (level, _, free) = runner.worktrees.disk_state(home)
     if level != "low" || free >= NO_ROOM { return }
-    let clean = std.sys.command(own_program())
-    clean.args = ["housekeeping", "disk"]
-    clean.cwd = home
+    make_room_in(home)
+    let i: u64 = 0
+    while runner.isolation.Probe.space(home, 1) < NO_ROOM {
+        let there = Local.act_next(i)
+        if there == 0 { break }
+        i += 1
+        let own = if there == 1 { users_told(0) } else { "" }
+        if keeps_caches(own) { make_room_in(own) }
+    }
+    if Local.users_on() != 0 { let _ = Local.act("") }
+}
+
+priv fn make_room_in(home: str) needs { Local, std.sys.Process, std.sys.Stdio } {
+    let clean = bot_command(own_program(), ["housekeeping", "disk"])
+    if Local.users_acting() != 0 {
+        let env: Vec<str> = []
+        let vars = real_inherited()
+        for name in vars.keys_view() { env.push("$name=${vars.lookup(name) ?? ""}") }
+        clean.env = .Some(env)
+    }
+    clean.cwd = home.clone()
     clean.timeout_ns = 300000000000
     let done = std.sys.Process.run(clean) catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
@@ -237,7 +286,7 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
         // The next runner watches these commands on, and sweeps after them.
         if left_holds(pool.left, mark) { held.push(mark.clone()) } else { sweep.push(mark.clone()) }
     }
-    if !sweep.is_empty() { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(sweep)).trim())) }
+    if !sweep.is_empty() { chores_say(mut chores, sweep_note(sweep_marks(sweep))) }
     pool.marks = held
     pool.sweeping = ""
     if swept { save_marks(pool) }

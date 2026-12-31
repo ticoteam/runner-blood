@@ -3,6 +3,7 @@
     python3 tests/real_os_turns.py RUNNER [TICO_SOURCE]"""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -184,27 +185,28 @@ true
 
 
 def bot_user(suite):
-    """A root runner told to use a bot user runs its turns as that user, or refuses to run any."""
+    """A root runner told to use a bot user runs its turns as that user, and Blood each agent's Pi as one of its own."""
     with suite.bench() as bench:
         root_call("chown", "-R", "0:0", bench.config.parent)
+        if not suite.rust:
+            # The other users have to reach the program and own the checkouts.
+            shutil.copy(bench.runner, bench.root / "bin/runner")
+            bench.runner = bench.root / "bin/runner"
+            root_call("chown", "-R", "0:0", bench.work)
         (bench.root / "journal").chmod(0o777)
         (bench.root / "pids").chmod(0o777)
         extra = dict(TICO_RUNNER_BOT_UID="10100", TICO_RUNNER_BOT_GID="10100")
         bench.start(prefix=["/usr/bin/sudo", "-n"], **extra)
-        if not suite.rust:
-            code = bench.process.wait(30)
-            bench.process = None
-            assert code == 1 and "TICO_RUNNER_BOT_UID asks for turns as another user" in bench.said(), (code, bench.said())
-            assert not bench.beats, "a refused runner still spoke to the hub"
-            return
         bench.beat()
         pid = int(call("pgrep", "-o", "-f", f"^{bench.runner} --config {bench.config}").stdout.split()[0])
         bench.script("look", LOOK.format(config=bench.config, folder=bench.config.parent, pid=pid))
         rows = bench.ran("look")["out"].splitlines()
         print("      ", rows, flush=True)
-        assert rows[:3] == ["10100", "10100", "10100"], rows
+        user = rows[0]
+        assert user == "10100" if suite.rust else 20000 <= int(user) <= 20999, rows
+        assert rows[1:3] == ["10100", "10100"], rows
         status = dict(row.split(":", 1) for row in rows if ":" in row)
-        assert status["Uid"].split() == status["Gid"].split() == ["10100"] * 4 and not status["Groups"].split(), rows
+        assert status["Uid"].split() == [user] * 4 and status["Gid"].split() == ["10100"] * 4 and not status["Groups"].split(), rows
         assert all(int(status[key], 16) == 0 for key in ("CapInh", "CapPrm", "CapEff", "CapAmb")), rows
         assert not [row for row in rows if row.startswith("OPEN")], rows
         suite.expect(status["NoNewPrivs"].strip() == "1", "a bot user's turn may still gain rights from a setuid program")

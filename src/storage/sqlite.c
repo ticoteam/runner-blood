@@ -51,6 +51,17 @@ static int fixture_snapshot(const char *name, size_t n) {
     return 1;
 }
 
+/* SQLite opens its journal and shared memory again in the middle of a
+ * statement, so each call on a store has the rights the store was opened with,
+ * whichever bot the runner works for meanwhile (src/isolation/users.c). */
+int32_t dev_act_now(void);
+void dev_act_back(int32_t before);
+static int32_t as_opener(int32_t who) {
+    int32_t before = dev_act_now();
+    if (who != before) dev_act_back(who);
+    return before;
+}
+
 /* Room that is kept for the turns that already run. New work begins only while
  * it is there. When the disk is full it is given up, so that what those turns
  * say and how they end can still be saved. */
@@ -180,12 +191,14 @@ struct statement {
     size_t n;
     uint64_t used;
     int busy;
+    int32_t who;
 };
 
 enum { KEPT = 32 };
 struct store {
     sqlite3 *db;
     uint64_t clock, compiled;
+    int32_t who;
     struct statement kept[KEPT];
 };
 
@@ -235,7 +248,7 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
     }
 #endif
     if (db && !(s = calloc(1, sizeof *s))) sqlite3_close(db);
-    if (s) s->db = db;
+    if (s) { s->db = db; s->who = dev_act_now(); }
 done:
     free(name);
     return s;
@@ -244,12 +257,14 @@ done:
 /* A statement left open would keep the connection and its locks alive. */
 void blood_store_close(void *handle) {
     struct store *s = handle;
+    int32_t before = as_opener(s->who);
     for (size_t i = 0; i < KEPT; i++) {
         sqlite3_finalize(s->kept[i].stmt);
         free(s->kept[i].text);
     }
     sqlite3_close_v2(s->db);
     free(s);
+    dev_act_back(before);
 }
 
 void blood_store_timeout(void *handle, int32_t ms) {
@@ -296,7 +311,10 @@ void *blood_store_prepare(void *handle, const uint8_t *text, size_t n) {
     char *copy = keep && slot ? malloc(n) : NULL;
     sqlite3_stmt *stmt = NULL;
     unsigned int flags = copy ? SQLITE_PREPARE_PERSISTENT : 0;
-    if (sqlite3_prepare_v3(s->db, (const char *)text, (int)n, flags, &stmt, NULL) != SQLITE_OK || !stmt) {
+    int32_t before = as_opener(s->who);
+    int code = sqlite3_prepare_v3(s->db, (const char *)text, (int)n, flags, &stmt, NULL);
+    dev_act_back(before);
+    if (code != SQLITE_OK || !stmt) {
         free(copy);
         return NULL;
     }
@@ -305,12 +323,13 @@ void *blood_store_prepare(void *handle, const uint8_t *text, size_t n) {
         memcpy(copy, text, n);
         sqlite3_finalize(slot->stmt);
         free(slot->text);
-        *slot = (struct statement){.stmt = stmt, .text = copy, .n = n, .used = ++s->clock, .busy = 1};
+        *slot = (struct statement){.stmt = stmt, .text = copy, .n = n, .used = ++s->clock, .busy = 1, .who = s->who};
         return slot;
     }
     struct statement *once = calloc(1, sizeof *once);
     if (!once) { sqlite3_finalize(stmt); return NULL; }
     once->stmt = stmt;
+    once->who = s->who;
     return once;
 }
 
@@ -320,21 +339,29 @@ int32_t blood_store_bind(void *handle, int32_t slot, const uint8_t *p, size_t n)
                              (int)n, SQLITE_TRANSIENT);
 }
 
-int32_t blood_store_step(void *handle) { return sqlite3_step(((struct statement *)handle)->stmt); }
+int32_t blood_store_step(void *handle) {
+    struct statement *k = handle;
+    int32_t before = as_opener(k->who);
+    int code = sqlite3_step(k->stmt);
+    dev_act_back(before);
+    return code;
+}
 
 /* Reset ends the read snapshot and releases locks, exactly as finalize does.
  * Clearing the bindings frees the copied text and leaves nothing for the next
  * use to inherit. */
 void blood_store_finalize(void *handle) {
     struct statement *k = handle;
+    int32_t before = as_opener(k->who);
     if (!k->text) {
         sqlite3_finalize(k->stmt);
         free(k);
-        return;
+    } else {
+        sqlite3_reset(k->stmt);
+        sqlite3_clear_bindings(k->stmt);
+        k->busy = 0;
     }
-    sqlite3_reset(k->stmt);
-    sqlite3_clear_bindings(k->stmt);
-    k->busy = 0;
+    dev_act_back(before);
 }
 
 int32_t blood_store_columns(void *handle) {

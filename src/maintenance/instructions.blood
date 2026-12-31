@@ -41,20 +41,20 @@ priv fn instruction_file(bot: str) -> Option<Notice> needs { std.sys.Fs } {
 // The same for a real bot, from the repository it works in. The hub shows
 // these as the bot's instructions, so a file that cannot be read now sends
 // nothing instead of an empty text.
-priv fn repository_instructions(bot: str, folder: str) -> Option<Notice> needs { std.sys.Fs } {
+priv fn repository_instructions(bot: str, folder: str) -> Option<Notice> needs { Local, std.sys.Fs } {
     let path = care_path(folder, "AGENTS.md")
     if path.is_empty() { path = care_path(folder, "AGENT.md") }
     if path.is_empty() { return .None }
     let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
     if !(info.kind is .File) || info.len > 100000 { return .None }
-    let content = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let .Some(content) = bot_text(path) else { return .None }
     if content.len() != info.len { return .None }
     let body = std.json.encode(content)
     .Some(Notice { bot: bot.clone(), version: "${info.modified.ns}:${info.len}", encoded: "\"$bot\":$body" })
 }
 
 test "the hub is told the instructions and commands in a bot's own repository" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folder = "${dir.path()}/bot-one"
@@ -80,7 +80,7 @@ test "the hub is told the instructions and commands in a bot's own repository" {
 }
 
 priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, assignments: std.json.Value, places: Map<str, str>)
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     book.changes.clear()
     book.sent.clear()
     book.mail.clear()
@@ -99,7 +99,11 @@ priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, ass
         let bot = string(row, "bot")
         if !session_slug(bot) || !seen.insert(bot.clone()) { continue }
         if refresh { let _ = refresh_standing(bot, app, flag(row, "stateless")) }
-        let read = if places.lookup(bot) is .Some(place) { repository_instructions(bot, place) } else { instruction_file(bot) }
+        let place = places.lookup(bot) ?? bot.clone()
+        // A real bot's repository is read with that bot's rights.
+        let was = Local.act(if place.starts_with("/") { bot.clone() } else { "" })
+        let read = if places.lookup(bot) is .Some(folder) { repository_instructions(bot, folder) } else { instruction_file(bot) }
+        Local.act_back(was)
         let .Some(file) = read else { continue }
         if flag(row, "mail_agent") && book.mail.len() < 20 && file.encoded.len() < left {
             left -= file.encoded.len() + 1

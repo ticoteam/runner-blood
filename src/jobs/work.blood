@@ -12,7 +12,12 @@ priv const WORK_MEASURED: u64 = 150000
 
 priv struct Keeper {
     id: str
+    // The user its command runs as, where each has one, else nothing.
+    user: str = ""
     run: RealRun = RealRun {}
+    // It has Docker for itself, or waits to hear whether it may.
+    docker: bool = false
+    asks: bool = false
     // Removes what an earlier job left, and runs nothing.
     clears: bool = false
     assigned: str = ""
@@ -26,8 +31,18 @@ priv struct Keeper {
 
 priv struct Work {
     enabled: bool = false
+    // Every job has a user of its own, and also a scope with its memory limit.
+    apart: bool = false
+    confined: bool = false
     registration: str = ""
     folder: str = ""
+    // Where the bots have no users: the folder of the slice that turns and jobs
+    // share, and what the last look at this computer found (look.blood).
+    slice: str = ""
+    look: RealRun = RealRun {}
+    looked_at: u64 = 0
+    recount: bool = false
+    seen: std.json.Value = .Null
     keepers: Vec<Keeper> = []
     // The one job that ends to free the disk, until its keeper is gone.
     victim: str = ""
@@ -40,12 +55,88 @@ priv fn open_work(config: std.json.Value) -> Work needs { Local } {
     let registration = string(field(config, "synthetic"), "registration")
     let folder = absolute(".")
     if folder.ends_with("/.") { folder = folder[0..folder.len()-2].clone() }
-    Work { enabled: registration.starts_with("/") && folder.starts_with("/"), registration, folder }
+    let apart = Local.users_on() != 0
+    Work { enabled: registration.starts_with("/") && folder.starts_with("/"), apart, registration, folder }
 }
 
-priv fn work_readiness(closed: bool) -> str {
-    let why = "jobs run as this runner's own user"
-    "{\"plain\":false,\"why\":\"$why\",\"docker\":false,\"residue\":0,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
+// Whether a job without Docker is kept apart from this computer's Docker.
+priv fn work_plain(w: Work) -> bool { if w.apart { w.confined } else { flag(w.seen, "plain") } }
+
+priv fn work_ready(closed: bool, w: Work) -> str {
+    if w.apart { return work_readiness(closed, w.confined) }
+    let plain = flag(w.seen, "plain")
+    let docker = flag(w.seen, "docker") && number(w.seen, "residue", 0) == 0
+    let unseen = if w.slice.is_empty() { "its turns and jobs have no memory limit together" } else { "not checked yet" }
+    let why = std.json.encode(if w.seen.is_object() { string(w.seen, "why") } else { unseen.clone() })
+    let residue = number(w.seen, "residue", 0)
+    let work = field(w.seen, "work_bytes").encode()
+    let most = field(w.seen, "docker_bytes").encode()
+    "{\"plain\":$plain,\"why\":$why,\"docker\":$docker,\"residue\":$residue,\"closing\":$closed,\"work_bytes\":$work,\"docker_bytes\":$most}"
+}
+
+priv const LOOK_EVERY: u64 = 300000
+priv const LOOK_AGAIN: u64 = 30000
+priv const LOOK_LONGEST: u64 = 180000
+
+priv fn docker_held(w: Work) -> bool {
+    for k in w.keepers { if k.docker { return true } }
+    false
+}
+
+priv fn look_vars(w: Work) -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    for name in ["TICO_SYSTEMD_UNIT", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DOCKER_HOST", "TICO_RUNNER_PROBE_IMAGE"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    if !w.slice.is_empty() { vars.insert("TICO_WORK_SLICE", w.slice.clone()) }
+    vars
+}
+
+// Looks again now and then, and soon while something of a Docker job is left.
+// A look counts what is left only while no job has Docker, and none gets it
+// while a look runs.
+priv fn look_tick(mut w: Work, now: u64) needs { Local, std.sys.Stdio } {
+    if w.apart || w.slice.is_empty() { return }
+    if w.look.child is .Some(_) {
+        let step = real_run_step(mut w.look, now)
+        if step == "waiting" { return }
+        let seen = json(real_run_text(w.look).trim())
+        real_run_stop(mut w.look)
+        let (was, had) = (work_plain(w), flag(w.seen, "docker"))
+        let first = !w.seen.is_object()
+        w.seen = if step == "done" && seen.is_object() { seen } else { json(r#"{"plain":false,"why":"this computer could not be checked"}"#) }
+        let (plain, docker) = (work_plain(w), flag(w.seen, "docker"))
+        if first || was != plain || had != docker {
+            let one = if plain { "apart" } else { "not apart: ${string(w.seen, "why")}" }
+            let two = if docker { "taken" } else { "not taken: ${string(w.seen, "closed")}" }
+            std.sys.Stdio.eprintln("Tico runner: jobs without Docker are $one; Docker jobs are $two")
+        }
+        return
+    }
+    let since = if w.recount || number(w.seen, "residue", 0) > 0 { LOOK_AGAIN } else { LOOK_EVERY }
+    if w.seen.is_object() && now < w.looked_at + since { return }
+    let how = if docker_held(w) { "busy" } else { "all" }
+    let words: Vec<str> = ["--config", w.registration.clone(), "compute-job", "look", how.clone()]
+    w.looked_at = now
+    if how == "all" { w.recount = false }
+    if !real_run_open(mut w.look, own_program(), words, w.folder, look_vars(w), "", now + LOOK_LONGEST) {
+        w.seen = json(r#"{"plain":false,"why":"this computer could not be checked"}"#)
+    }
+}
+
+// One job at a time has Docker.
+priv fn docker_answer(w: Work, i: u64) -> str {
+    if w.look.child is .Some(_) { return "" }
+    for n in 0..w.keepers.len() { if n != i && w.keepers[n].docker { return "no" } }
+    if flag(w.seen, "docker") && number(w.seen, "residue", 0) == 0 && !w.recount { "go" } else { "no" }
+}
+
+// Where each bot has a user, Docker is never offered: whoever may use it is as
+// good as root, and could read what every bot has.
+priv fn work_readiness(closed: bool, confined: bool) -> str {
+    let why = if confined { "" } else { "jobs have no user and memory limit of their own" }
+    "{\"plain\":$confined,\"why\":\"$why\",\"docker\":false,\"residue\":0,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
 }
 
 priv fn work_say(k: Keeper, word: str) needs { Local } {
@@ -108,11 +199,65 @@ priv fn work_left(names: Vec<str>, listed: Vec<std.json.Value>) -> Vec<str> {
     left
 }
 
-priv fn keeper_start(mut w: Work, id: str, clears: bool) -> bool needs { Local } {
+// The jobs that have files in the folder of a job user, and which one.
+priv fn work_users(w: Work) -> Map<str, str> needs { std.sys.Fs } {
+    let found: Map<str, str> = []
+    if !w.apart { return found }
+    let users = std.sys.Fs.list("users") catch { std.sys.IoError { .. } => return found }
+    for user in users {
+        if !user.name.starts_with(".job-") { continue }
+        let items = std.sys.Fs.list("users/${user.name}") catch { std.sys.IoError { .. } => continue }
+        for item in items {
+            let name = item.name.clone()
+            if name.len() < 36 || !name.is_char_boundary(36) || !job_id(name[0..36]) { continue }
+            found.insert(name[0..36].clone(), user.name.clone())
+        }
+    }
+    found
+}
+
+priv fn work_busy(w: Work, user: str) -> bool {
+    for k in w.keepers { if !user.is_empty() && k.user == user { return true } }
+    false
+}
+
+// The first job user that no job has and that has no job's files. Nothing
+// means that this job has to wait. A user that could not be cleaned rests.
+priv fn work_user(w: Work, found: Map<str, str>, id: str, now: u64) -> str {
+    if found.lookup(id) is .Some(user) {
+        return if work_busy(w, user) || now < (w.stuck.lookup(user) ?? 0) { "" } else { user.clone() }
+    }
+    let busy: Set<str> = []
+    for k in w.keepers { let _ = busy.insert(k.user.clone()) }
+    for other in found.keys_view() { let _ = busy.insert(found.lookup(other) ?? "") }
+    for n in 1..=WORK_MOST { if !busy.contains(".job-$n") && now >= (w.stuck.lookup(".job-$n") ?? 0) { return ".job-$n" } }
+    ""
+}
+
+// The runner alone gives out user numbers, so a job's exists before its keeper.
+priv fn work_user_made(user: str) -> bool needs { Local } {
+    let was = Local.act(user)
+    let acting = Local.users_acting()
+    Local.act_back(was)
+    acting != 0 && acting != 65534
+}
+
+priv fn keeper_start(mut w: Work, id: str, clears: bool, user: str) -> bool needs { Local } {
     let verb = if clears { "clear" } else { "keep" }
     let words: Vec<str> = ["--config", w.registration.clone(), "compute-job", verb, id.clone()]
-    let k = Keeper { id: id.clone(), clears }
-    if !real_run_begin(mut k.run, own_program(), words, w.folder, real_inherited(), std.u64.MAX) { return false }
+    let vars = look_vars(w)
+    if w.apart { vars.insert(BOT_USERS.clone(), users_range()) }
+    if !user.is_empty() {
+        if !work_user_made(user) { return false }
+        words.push(user.clone())
+    } else if !w.slice.is_empty() {
+        words.push(if clears || !work_plain(w) { "may" } else if flag(w.seen, "user") { "lent" } else { "must" })
+    }
+    if w.confined {
+        for name in ["TICO_TURN_LIMITS", "TICO_SYSTEMD_UNIT", "DBUS_SYSTEM_BUS_ADDRESS"] { vars.insert(name.clone(), host_env(name)) }
+    }
+    let k = Keeper { id: id.clone(), user: user.clone(), clears }
+    if !real_run_begin(mut k.run, own_program(), words, w.folder, vars, std.u64.MAX) { return false }
     w.keepers.push(k)
     true
 }
@@ -139,16 +284,26 @@ priv fn work_take(mut w: Work, listed: Vec<std.json.Value>, now: u64) needs { Lo
         let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
         for item in items { names.push(item.name.clone()) }
     }
+    if !w.slice.is_empty() {
+        let lent = std.sys.Fs.list(JOB_ROOT) catch { std.sys.IoError { .. } => [] }
+        for item in lent { names.push(item.name.clone()) }
+    }
+    let users = work_users(w)
+    for id in users.keys_view() { names.push(id.clone()) }
     for id in work_left(names, listed) {
         if clearing >= WORK_CLEARS { break }
         if held.contains(id) || now < (w.stuck.lookup(id) ?? 0) { continue }
-        if keeper_start(mut w, id, true) { clearing += 1 }
+        let user = users.lookup(id) ?? ""
+        if work_busy(w, user) { continue }
+        if keeper_start(mut w, id, true, user) { clearing += 1 }
     }
     for row in listed {
         let id = string(row, "id")
         if w.keepers.len() >= WORK_MOST { break }
         if !job_id(id) || !held.insert(id.clone()) { continue }
-        if !keeper_start(mut w, id, false) { continue }
+        let user = if w.apart { work_user(w, users, id, now) } else { "" }
+        if w.apart && user.is_empty() { continue }
+        if !keeper_start(mut w, id, false, user) { continue }
         if flag(row, "stop") {
             let last = w.keepers.len() - 1
             w.keepers[last].stopped = true
@@ -161,6 +316,7 @@ priv fn work_take(mut w: Work, listed: Vec<std.json.Value>, now: u64) needs { Lo
 // every other pass. A missing list says nothing about what should run.
 priv fn work_tick(mut w: Work, jobs: std.json.Value, now: u64, closing: bool) needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !w.enabled { return }
+    look_tick(mut w, now)
     let i: u64 = 0
     while i < w.keepers.len() {
         let step = real_run_step(mut w.keepers[i].run, now)
@@ -170,14 +326,29 @@ priv fn work_tick(mut w: Work, jobs: std.json.Value, now: u64, closing: bool) ne
             let note = string(line, "note")
             if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: job $id: $note") }
             let answer = keeper_heard(mut w.keepers[i], line, now, closing)
-            if !answer.is_empty() { work_say(w.keepers[i], answer) }
+            if answer == "go" && flag(line, "docker") { w.keepers[i].asks = true }
+            else if !answer.is_empty() { work_say(w.keepers[i], answer) }
+        }
+        if w.keepers[i].asks && step == "waiting" {
+            let answer = docker_answer(w, i)
+            if !answer.is_empty() {
+                w.keepers[i].asks = false
+                w.keepers[i].docker = answer == "go"
+                if answer == "no" { w.keepers[i].holds = false }
+                work_say(w.keepers[i], answer)
+            }
         }
         if step == "waiting" { i += 1; continue }
         if w.keepers[i].clears && w.keepers[i].run.code != 0 {
             std.sys.Stdio.eprintln("Tico runner: job $id: what it left could not be deleted")
             w.stuck.insert(id.clone(), now + WORK_CLEAR_AGAIN)
         }
+        if !w.keepers[i].clears && w.keepers[i].run.code == KEEP_DIRTY.to_i64() && !w.keepers[i].user.is_empty() {
+            w.stuck.insert(w.keepers[i].user.clone(), now + WORK_CLEAR_AGAIN)
+        }
         real_run_stop(mut w.keepers[i].run)
+        // What it left in Docker is counted before the next one gets it.
+        if w.keepers[i].docker { w.recount = true; w.looked_at = 0 }
         if w.victim == id { w.victim = ""; w.short_since = 0 }
         let _ = w.keepers.try_remove(i)
     }
@@ -204,6 +375,7 @@ priv fn work_holds(w: Work) -> bool {
 // The runner is leaving. A keeper that hears nothing more ends its command and
 // leaves the record as it is, and the next start tells the hub about the cut.
 priv fn work_stop(mut w: Work) needs { Local } {
+    real_run_stop(mut w.look)
     for k in w.keepers { if k.run.child is .Some(c) { Local.signal_child(c, 0) } }
     let until = Local.elapsed_us() + 8000000
     loop {
@@ -248,6 +420,40 @@ test "a keeper's words are taken line by line" {
     let lines = whole_lines(mut k.run)
     assert lines.len() == 2 && lines[1] == "{\"b\":2}" && real_run_text(k.run) == "{\"c\""
     assert whole_lines(mut k.run).is_empty()
+}
+
+test "no two jobs share a user, and one that began keeps its own" {
+    let w = Work { apart: true, keepers: [Keeper { id: "a", user: ".job-1" }] }
+    let found: Map<str, str> = []
+    found.insert("b", ".job-2")
+    assert work_user(w, found, "b", 9) == ".job-2" && work_user(w, found, "c", 9) == ".job-3"
+    // A user that could not be cleaned gets no job for a while.
+    w.stuck.insert(".job-3", 10)
+    assert work_user(w, found, "c", 9) == ".job-4" && work_user(w, found, "c", 10) == ".job-3"
+    // Nor does a name that the running job left in its folder.
+    found.insert("d", ".job-1")
+    assert work_user(w, found, "d", 10).is_empty()
+    let _ = found.remove("d")
+    for n in 3..=WORK_MOST { w.keepers.push(Keeper { id: "k$n", user: ".job-$n" }) }
+    assert work_user(w, found, "c", 10).is_empty()
+    assert string(json(work_readiness(false, true)), "why").is_empty() && flag(json(work_readiness(false, true)), "plain")
+    assert !flag(json(work_readiness(false, false)), "plain") && !flag(json(work_readiness(false, true)), "docker")
+}
+
+test "one job at a time has Docker, once nothing of the last one is left" {
+    let w = Work { slice: "/x", keepers: [Keeper { id: "a", asks: true }, Keeper { id: "b" }] }
+    assert !work_plain(w) && string(json(work_ready(false, w)), "why") == "not checked yet" && docker_answer(w, 0) == "no"
+    w.seen = json(r#"{"plain":true,"why":"","docker":true,"residue":0,"work_bytes":5,"docker_bytes":null}"#)
+    let said = json(work_ready(true, w))
+    assert flag(said, "plain") && flag(said, "docker") && flag(said, "closing") && number(said, "work_bytes", 0) == 5 && field(said, "docker_bytes").is_null()
+    assert docker_answer(w, 0) == "go"
+    w.keepers[1].docker = true
+    assert docker_answer(w, 0) == "no" && docker_held(w)
+    w.keepers[1].docker = false
+    w.seen = json(r#"{"plain":true,"docker":true,"residue":2}"#)
+    assert docker_answer(w, 0) == "no" && !flag(json(work_ready(false, w)), "docker") && number(json(work_ready(false, w)), "residue", 0) == 2
+    let bare = json(work_ready(false, Work {}))
+    assert !flag(bare, "plain") && !flag(bare, "docker") && string(bare, "why").contains("no memory limit")
 }
 
 test "only what a job left behind is cleared" {

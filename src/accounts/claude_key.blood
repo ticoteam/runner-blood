@@ -39,7 +39,9 @@ priv fn secrets_save(projects: str, name: str, body: str) -> bool needs { Local,
     let path = secrets_file(projects, name)
     if path.is_empty() { return false }
     // The group may be a bot's own user, which reads its secrets file here.
-    if !is_present("$projects/secrets") && (try std.sys.Fs.create_dir_mode("$projects/secrets", 504)) is .Err(_) { return false }
+    // Where the runner keeps its bots apart it reads that file for them.
+    if !is_present("$projects/secrets") &&
+        (try std.sys.Fs.create_dir_mode("$projects/secrets", if Local.users_on() == 0 { 504 } else { 448 })) is .Err(_) { return false }
     replace_private(path, body)
 }
 
@@ -237,11 +239,20 @@ priv fn key_probe(probe: std.json.Value, found: Option<FoundKey>) -> std.json.Va
     command_row(probe, "own_key", label.finish())
 }
 
+// For a turn. The files are closed to the bot it works for, and what that one
+// puts at the same place in its own folder is no key.
+priv fn claude_key_lent(projects: str) -> Option<FoundKey> needs { Local, std.sys.Fs } {
+    let was = Local.act("")
+    let found = claude_key(shared_projects(projects))
+    Local.act_back(was)
+    found
+}
+
 // Whether a turn has to wait for the first check, which says if a person's
 // login goes before the key. It takes seconds, right after the start.
 priv fn claude_key_waits(probe: str, real: RealTurn) -> bool needs { Local, std.sys.Fs } {
     if !probe.is_empty() || !real.active || usage_runtime(real.harness) != "claude" { return false }
-    let .Some(key) = claude_key(real.projects) else { return false }
+    let .Some(key) = claude_key_lent(real.projects) else { return false }
     key.source != "computer"
 }
 
@@ -249,7 +260,7 @@ priv fn claude_key_waits(probe: str, real: RealTurn) -> bool needs { Local, std.
 // itself and never comes here. `probe` is the last check of the login.
 priv fn claude_turn_key(mut t: Turn, mut vars: Map<str, str>, probe: str) needs { Local, std.sys.Fs } {
     if usage_runtime(t.real.harness) != "claude" || flag(t.attempt, "attempt_credential_required") { return }
-    let .Some(key) = claude_key(t.real.projects) else { return }
+    let .Some(key) = claude_key_lent(t.real.projects) else { return }
     if key.source == "shared" && flag(t.attempt, "local_model_keys_only") { return }
     if !key_signs_in(key, json(probe)) { return }
     for name in claude_names() { if t.real.names.contains(name) { return } }

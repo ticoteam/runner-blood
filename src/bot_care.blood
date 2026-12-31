@@ -13,6 +13,15 @@ priv struct BotCare {
     wanted: bool = false
     again: u64 = 0
     call: Flight = Flight {}
+    // What the company answered while it was set up, and when the hub said it.
+    // Asked for again each time, because a bot may be placed before that.
+    setup: std.json.Value = .Null
+    setup_at: u64 = 0
+    setup_wanted: bool = false
+    setup_call: Flight = Flight {}
+    // What the hub has to hear of bots whose files were compared.
+    reports: Vec<TemplateReport> = []
+    report_call: Flight = Flight {}
     // Where Tico's own Python and this computer's registration are.
     tools: TicoTools = TicoTools {}
     registration: str = ""
@@ -20,6 +29,11 @@ priv struct BotCare {
     refreshed: Map<str, bool> = []
     // Bots whose refreshed files no push has taken yet.
     unpushed: Map<str, bool> = []
+}
+
+priv struct TemplateReport {
+    bot: str
+    body: str
 }
 
 priv fn open_care(config: std.json.Value) -> BotCare needs { Local, std.sys.Fs } {
@@ -30,6 +44,8 @@ priv fn open_care(config: std.json.Value) -> BotCare needs { Local, std.sys.Fs }
 // A turn waits this long for the names and then goes without them.
 priv const CARE_NAMES_MS: u64 = 10000
 priv const CARE_AGAIN: u64 = 15000
+priv const CARE_SETUP_MS: u64 = 60000
+priv const CARE_REPORT: u64 = 400000
 
 // Each name that the hub leaves blank is the product's own.
 priv fn known_names(said: std.json.Value) -> std.json.Value {
@@ -57,4 +73,52 @@ priv fn names_tick(mut care: BotCare, port: u64, now: u64, mut scratch: std.byte
     care.wanted = false
     care.again = now + CARE_AGAIN
     if success(reply) && reply.body.is_object() { care.names = known_names(reply.body) }
+}
+
+// Whether the runner knows what the template of a new bot needs. The bot's own
+// user cannot ask the hub for it.
+priv fn care_ready(mut care: BotCare, now: u64) -> bool {
+    if !care.asked { return false }
+    if care.setup_at != 0 && now < care.setup_at + CARE_SETUP_MS { return true }
+    care.setup_wanted = true
+    false
+}
+
+priv fn setup_tick(mut care: BotCare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if !care.on || (care.setup_call.handle.is_none() && !care.setup_wanted) { return }
+    let .Some(reply) = hub_ask(mut care.setup_call, false, port, "setup", "", "", mut scratch) else { return }
+    care.setup_wanted = false
+    care.setup_at = now
+    // Without an answer a bot is set up all the same, only with less in it.
+    care.setup = if success(reply) && reply.body.is_object() { reply.body } else { std.json.Value.Null }
+}
+
+// The bot's own user wrote this, so it can only be about that bot.
+priv fn report_noted(mut care: BotCare, bot: str, said: std.json.Value) {
+    let told = field(said, "template")
+    if !told.is_object() || care.reports.len() >= 100 { return }
+    let body = told.encode()
+    if body.len() <= CARE_REPORT { care.reports.push(TemplateReport { bot: bot.clone(), body }) }
+}
+
+priv fn report_tick(mut care: BotCare, port: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Stdio } {
+    if care.reports.is_empty() { return }
+    let path = "bots/${query_quote(care.reports[0].bot)}/template/refresh"
+    let body = care.reports[0].body.clone()
+    let .Some(reply) = hub_ask(mut care.report_call, false, port, path, body, "", mut scratch) else { return }
+    // The files are refreshed either way, and the next start reports again.
+    if !success(reply) { std.sys.Stdio.eprintln("Tico runner: could not report ${care.reports[0].bot}'s template refresh") }
+    let _ = care.reports.try_remove(0)
+}
+
+test "a new bot's template waits for the hub, and a report names its own bot" {
+    let care = BotCare { on: true }
+    assert !care_ready(mut care, 5) && !care.setup_wanted
+    care.asked = true
+    assert !care_ready(mut care, 5) && care.setup_wanted
+    care.setup_at = 5
+    assert care_ready(mut care, 6) && !care_ready(mut care, 5 + CARE_SETUP_MS)
+    report_noted(mut care, "ops", json(r#"{"template":{"template":"agent-ops"}}"#))
+    report_noted(mut care, "ops", json(r#"{"template":"no"}"#))
+    assert care.reports.len() == 1 && care.reports[0].bot == "ops" && care.reports[0].body == r#"{"template":"agent-ops"}"#
 }

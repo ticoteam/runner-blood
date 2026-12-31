@@ -1,7 +1,9 @@
 // One run of one watcher, in a process of its own: a program in a bot's
 // repository that looks at something on a schedule, without a model. It gets
 // the bot's granted credentials and no Tico token. The lines it marks as
-// events go to the hub with the end of its log.
+// events go to the hub with the end of its log. Where bots have users, the
+// program and every look into the bot's folder have that user's rights. This
+// process keeps the runner's own for the hub, 1Password and its notes.
 namespace runner
 
 priv const WATCH_FOLDER: str = "watchers"
@@ -27,7 +29,7 @@ priv struct StateNote {
     files: Vec<StateFile> = []
 }
 
-priv fn state_read(folder: str) -> StateNote needs { std.sys.Fs } {
+priv fn state_read(folder: str) -> StateNote needs { Local, std.sys.Fs } {
     let note = StateNote {}
     let size: u64 = 0
     for item in std.sys.Fs.list(folder) ?? [] {
@@ -36,8 +38,8 @@ priv fn state_read(folder: str) -> StateNote needs { std.sys.Fs } {
         if !(stat.kind is .File) { continue }
         size += stat.len
         if size > WATCH_STATE { return StateNote { kept: false } }
-        let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return StateNote { kept: false } }
-        note.files.push(StateFile { name: item.name.clone(), data: std.enc.base64_str(data, .Standard) })
+        let .Some(data) = bot_bytes(path, WATCH_STATE) else { return StateNote { kept: false } }
+        note.files.push(StateFile { name: item.name.clone(), data: std.enc.base64_str(data.view_of(), .Standard) })
     }
     note
 }
@@ -58,7 +60,7 @@ priv fn state_back(folder: str, note: StateNote) needs { std.sys.Fs } {
 }
 
 test "a report that did not arrive takes the program's state back" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()
@@ -78,7 +80,7 @@ test "a report that did not arrive takes the program's state back" {
 
 // The words to run: a Python file with Tico's own Python whatever its mode,
 // anything else as itself. Nothing outside the repository is run.
-priv fn watch_words(folder: str, words: Vec<str>, python: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn watch_words(folder: str, words: Vec<str>, python: str) -> Vec<str> needs { Local, std.sys.Fs } {
     if words.is_empty() { return [] }
     let target = std.sys.Fs.resolve("$folder/${words[0]}") ?? ""
     if !target.starts_with("$folder/") { return [] }
@@ -87,7 +89,8 @@ priv fn watch_words(folder: str, words: Vec<str>, python: str) -> Vec<str> needs
     let scripted = target.ends_with(".py")
     // No script is this long, and a program can be far longer.
     if !scripted && stat.len <= WATCH_STATE {
-        let text = std.text.from_utf8_lossy(std.sys.Fs.read(target) ?? [])
+        let .Some(data) = bot_bytes(target, WATCH_STATE) else { return [] }
+        let text = std.text.from_utf8_lossy(data.view_of())
         let first = text.split("\n")
         scripted = !first.is_empty() && first[0].starts_with("#!") && first[0].contains("python")
     }
@@ -102,7 +105,7 @@ priv fn watch_words(folder: str, words: Vec<str>, python: str) -> Vec<str> needs
 }
 
 test "only a program inside the repository runs" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -199,11 +202,14 @@ priv struct Watched {
     output: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn watch_program(words: Vec<str>, folder: str, vars: Map<str, str>, limit: u64) -> Option<Watched> needs { Local } {
+priv fn watch_program(bot: str, words: Vec<str>, folder: str, vars: Map<str, str>, limit: u64) -> Option<Watched> needs { Local } {
     let args = words.clone()
     let .Some(program) = args.try_remove(0) else { return .None }
     let run = RealRun {}
-    if !real_run_begin(mut run, "/bin/sh", merged_arguments(program, args), folder, vars, 0) { return .None }
+    let was = Local.act(bot)
+    let begun = real_run_begin(mut run, "/bin/sh", merged_arguments(program, args), folder, vars, 0)
+    Local.act_back(was)
+    if !begun { return .None }
     let .Some(c) = run.child else { return .None }
     Local.signal_child(c, 0)
     let seen = Watched {}
@@ -276,60 +282,63 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
     let name = string(ask, "name")
     let python = string(ask, "python")
     let projects = string(ask, "projects")
-    let folder = std.sys.Fs.resolve(string(ask, "folder")) ?? ""
     let own = "$WATCH_FOLDER/$bot.$name"
-    if folder.is_empty() || !identifier(bot) || !identifier(name) || !skill_dir(WATCH_FOLDER) || !skill_dir(own) {
+    if !identifier(bot) || !identifier(name) || !skill_dir(WATCH_FOLDER) || !skill_dir(own) {
         return "failed to run (its folder could not be used)"
     }
     // A run that outlived its runner still has the state in its hands.
     if Local.hold("$own/lock") != 1 { return "" }
-    let state = "$folder/.state/$name"
-    if !skill_dir("$folder/.state") || !skill_dir(state) { return "failed to run (its state folder could not be made)" }
     let page = "$own/before.json"
-    if (try std.json.decode<StateNote>(std.sys.Fs.read_text(page) ?? "")) is .Ok(unfinished) { state_back(state, unfinished) }
-    let _ = try std.sys.Fs.remove(page)
-    let files = "$own/files"
+    let unfinished = std.json.decode<StateNote>(std.sys.Fs.read_text(page) ?? "") catch { std.json.Bad { .. } => StateNote { kept: false } }
+    // From here to act_back every path is looked up as the bot itself.
+    let was = Local.act(bot)
+    let folder = std.sys.Fs.resolve(string(ask, "folder")) ?? ""
+    let state = "$folder/.state/$name"
+    let stated = !folder.is_empty() && skill_dir("$folder/.state") && skill_dir(state)
+    if stated { state_back(state, unfinished) }
+    let files = if Local.users_on() == 0 { "$own/files" } else { "watch.$name" }
     let _ = try std.sys.Fs.remove_tree(files)
-    let words = watch_words(folder, listed_words(field(ask, "argv")), python)
+    let words = if stated { watch_words(folder, listed_words(field(ask, "argv")), python) } else { [] }
+    let root = std.sys.Fs.resolve(".") ?? "/"
+    let vars = real_inherited()
+    Local.act_back(was)
+    if folder.is_empty() { return "failed to run (its folder could not be used)" }
+    if !stated { return "failed to run (its state folder could not be made)" }
+    let _ = try std.sys.Fs.remove(page)
     if words.is_empty() { return WATCH_NO_FILE.clone() }
     for word in words { if word.contains("\n") || word.contains("\0") { return "failed to run (an argument has more than one line)" } }
 
     let granted = registration_request(0, "runner-watcher-credentials?bot=${query_quote(bot)}", "", "", false)
     if Local.stopping() != 0 { return "" }
     if !success(granted) { return "failed to run (${reply_problem(granted)})" }
-    let vars = real_inherited()
-    let root = std.sys.Fs.resolve(".") ?? "/"
     let grants = grant_variables(mut vars, watch_vault(rows(field(granted.body, "credentials")), projects), "$root/$files", string(ask, "url"))
     if !grants.problem.is_empty() { return "failed to run (${grants.problem})" }
-    defer watch_forget(files)
-    if !grants.files.is_empty() && !skill_dir(files) { return "failed to run (a credential file could not be written)" }
-    for file in grants.files {
-        std.sys.Fs.write_durable("$files/${file.path}", file.content, .Stable) catch {
-            std.sys.IoError { .. } => return "failed to run (a credential file could not be written)"
-        }
-    }
+    defer watch_forget(bot, files)
+    if !watch_grants(bot, files, grants.files) { return "failed to run (a credential file could not be written)" }
     drop_operator_secrets(mut vars, grants.names)
     vars.insert("TICO_WATCHER", name.clone())
     vars.insert("TICO_WATCHER_STATE", state.clone())
     vars.insert("HUB_BOT", bot.clone())
     vars.insert("HUB_EMPLOYEE", bot.clone())
     vars.insert("HUB_API_URL", string(ask, "url"))
-    vars.insert("HUB_WORKSPACE", projects)
+    vars.insert("HUB_WORKSPACE", bot_projects(projects, bot))
     let path = vars.lookup("PATH") ?? "/usr/bin:/bin"
     let near = std.path.parent(python) ?? ""
     if !near.is_empty() { vars.insert("PATH", "$near:$path") }
 
+    was = Local.act(bot)
     let before = state_read(state)
+    Local.act_back(was)
     std.sys.Fs.write_durable(page, std.json.encode(before), .Stable) catch {
         std.sys.IoError { .. } => return "failed to run (its state could not be kept)"
     }
     let started = watch_stamp()
-    let .Some(seen) = watch_program(words, folder, vars, number(ask, "limit", 60)) else {
+    let .Some(seen) = watch_program(bot, words, folder, vars, number(ask, "limit", 60)) else {
         let _ = try std.sys.Fs.remove(page)
         return "failed to run (it could not be started)"
     }
-    watch_forget(files)
-    if seen.stopped { return watch_undo(state, page, before, "") }
+    watch_forget(bot, files)
+    if seen.stopped { return watch_undo(bot, state, page, before, "") }
     let (events, log) = watch_heard(seen.output.view_of(), watch_forms(grants.masks), seen.cut)
     let code = std.num.clamp<i64>(seen.code, -255, 255)
     let body = std.json.object()
@@ -348,7 +357,7 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
         let why = if Local.stopping() != 0 { "" } else {
             "ran but the hub did not take its report (${reply_problem(answer)}); it will run again"
         }
-        return watch_undo(state, page, before, why)
+        return watch_undo(bot, state, page, before, why)
     }
     let _ = try std.sys.Fs.remove(page)
     if seen.late { return "timed out" }
@@ -356,19 +365,38 @@ priv fn watch_once(ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sy
     ""
 }
 
-priv fn watch_undo(state: str, page: str, before: StateNote, why: str) -> str needs { std.sys.Fs } {
+priv fn watch_undo(bot: str, state: str, page: str, before: StateNote, why: str) -> str needs { Local, std.sys.Fs } {
+    let was = Local.act(bot)
     state_back(state, before)
+    Local.act_back(was)
     let _ = try std.sys.Fs.remove(page)
     why.clone()
 }
 
-priv fn watch_forget(files: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(files) }
+// Files with secrets, for this one run and for the bot's user alone.
+priv fn watch_grants(bot: str, folder: str, files: Vec<SkillFile>) -> bool needs { Local, std.sys.Fs } {
+    if files.is_empty() { return true }
+    let was = Local.act(bot)
+    let good = skill_dir(folder)
+    for file in files {
+        if good && !((try std.sys.Fs.write_durable("$folder/${file.path}", file.content, .Stable)) is .Ok(_)) { good = false }
+    }
+    Local.act_back(was)
+    good
+}
+
+priv fn watch_forget(bot: str, files: str) needs { Local, std.sys.Fs } {
+    let was = Local.act(bot)
+    let _ = try std.sys.Fs.remove_tree(files)
+    Local.act_back(was)
+}
 
 // Started by the run loop alone, with what to run on its input.
 priv fn watcher_command() -> u8 needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let ask = json(input())
     if Local.catch_stop() != 1 { return 1 }
-    let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
+    let trouble = users_begin(string(ask, "projects"), "")
+    if trouble.is_empty() { trouble = connect_hub(string(ask, "url"), string(ask, "token"), false) }
     let why = if trouble.is_empty() { watch_once(ask) } else { "failed to run ($trouble)" }
     if output("{\"problem\":${std.json.encode(why)}}") { 0 } else { 1 }
 }

@@ -59,7 +59,12 @@ priv fn prompts_watch(mut p: RealPrompts, mut hint: bool, tools: str, now: u64, 
     p.again = false
     p.told = false
     let words: Vec<str> = ["--config", p.registration.clone(), "pool-prompts", empty_or(tools, "-")]
-    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, real_inherited(), std.u64.MAX)
+    let vars = real_inherited()
+    if Local.users_on() != 0 {
+        if !work_user_made(PROMPTS_USER) { return }
+        vars.insert(BOT_USERS.clone(), users_range())
+    }
+    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, vars, std.u64.MAX)
 }
 
 priv fn prompts_finish(mut p: RealPrompts) needs { Local } {
@@ -105,6 +110,7 @@ priv fn prompt_vars(folder: str) -> Map<str, str> needs { Local } {
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
     }
+    if Local.users_acting() != 0 { for name in ["USER", "LOGNAME"] { let _ = vars.remove(name) } }
     vars.insert("HOME", "$folder/home")
     vars.insert("USERPROFILE", "$folder/home")
     vars.insert("TMPDIR", "$folder/tmp")
@@ -385,10 +391,12 @@ priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs } {
         let id = string(job, "id")
         if !success(found) || id.is_empty() || id.len() > 256 { return }
         let answer = prompt_answer(mut k, job, managed)
+        // Nothing of one person's prompt may be there for the next.
+        let alone = Local.users_on() == 0 || Local.users_end() == 1
         let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
         let result = if answer.is_empty() { "null" } else { std.json.encode(answer) }
         let named = std.json.encode(id)
-        if !success(exchange(k.port, "POST", "$route/complete", "{\"id\":$named,\"result\":$result}", "", 2000000)) { return }
+        if !success(exchange(k.port, "POST", "$route/complete", "{\"id\":$named,\"result\":$result}", "", 2000000)) || !alone { return }
     }
 }
 
@@ -402,6 +410,16 @@ priv fn pool_prompts(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.Fs
     let r = read_registration(named)
     if !r.problem.is_empty() { return 1 }
     if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    let refused = users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), "")
+    if !refused.is_empty() { return give_up(refused) }
+    if Local.users_on() != 0 {
+        // What a prompt says comes from outside, so it gets no more than a user
+        // of its own can reach.
+        let _ = Local.act(PROMPTS_USER)
+        if Local.users_acting() == 0 || Local.users_acting() == 65534 { return give_up(users_refusal()) }
+        if Local.users_end() != 1 { return give_up("an earlier prompt could not be ended") }
+        home = users_told(0)
+    }
     let k = Keep { id: "prompts", port: r.port, home }
     let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
     prompts_drain(mut k, if args[1].starts_with("/") { args[1].clone() } else { "" })

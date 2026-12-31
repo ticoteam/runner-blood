@@ -1,0 +1,37 @@
+name: Real attacks
+# Each protection between the users of one computer, and proof that its test fails without it.
+on:
+  push:
+    branches: [mchusma/prod-next-isolation, mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  attacks:
+    concurrency:
+      group: real-attacks-${{ github.ref }}
+      cancel-in-progress: true
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - run: python3 tests/real_os_attacks.py "$BLOOD_RUNNER"
+      - name: The same without the protections
+        if: "!cancelled() && env.BLOOD_RUNNER != ''"
+        run: |
+          python3 ci/unprotected.py
+          blood build --release runner.main -o "$RUNNER_TEMP/unprotected"
+          python3 tests/real_os_attacks.py "$RUNNER_TEMP/unprotected" --unprotected
+      - name: Docker for an agent with a user of its own
+        if: "!cancelled() && env.BLOOD_RUNNER != ''"
+        run: |
+          sudo install -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" |
+            sudo tee /etc/apt/sources.list.d/docker.list
+          sudo apt-get -qq update && sudo apt-get -qq install -y docker-ce-rootless-extras uidmap slirp4netns busybox-static
+          python3 tests/real_os_bot_docker.py "$BLOOD_RUNNER"

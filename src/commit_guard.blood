@@ -22,7 +22,7 @@ priv struct Running {
 // The one way out for a commit. It is looked up once and sent by its name, so
 // a turn that commits after the look adds nothing to the push.
 priv fn push_commit(folder: str, env: Vec<str>, words: Vec<str>, remote: str, rev: str, place: str, now: Running, seconds: u64) -> GitSaid
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process } {
     let commit = work_git_for(folder, env, ["rev-parse", "--verify", "--quiet", "${rev}^{commit}"], 15).out.trim().clone()
     if !commit_id(commit) { return GitSaid { why: "there is no commit to push" } }
     let held = folder_held(folder, env, commit, now)
@@ -49,7 +49,7 @@ test "a copy that was held back is told from one that a remote refused" {
 // ---- Marks ----
 
 // False only when the mark had to be written and could not be.
-priv fn write_mark(folder: str, run: str, since: str, granted: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn write_mark(folder: str, run: str, since: str, granted: Vec<str>) -> bool needs { Local, std.sys.Fs } {
     let place = shared_git(folder)
     if place.is_empty() { return !maybe_there("$folder/.git") }
     let file = "$place/${mark_name(folder)}$run"
@@ -64,21 +64,21 @@ priv fn write_mark(folder: str, run: str, since: str, granted: Vec<str>) -> bool
 
 // The commit a checkout is on, read without Git because the run loop asks.
 // Empty when that is not plain to see, and then every unpushed commit counts.
-priv fn written_head(folder: str) -> str needs { std.sys.Fs } {
+priv fn written_head(folder: str) -> str needs { Local, std.sys.Fs } {
     let own = "$folder/.git"
     if !is_folder(own) {
-        let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+        let (_, named) = cut_at(bot_text(own) ?? "", "gitdir: ")
         if named.is_empty() { return "" }
         own = below(folder, named.trim())
     }
-    let said = (std.sys.Fs.read_text("$own/HEAD") ?? "").trim().clone()
+    let said = (bot_text("$own/HEAD") ?? "").trim().clone()
     if commit_id(said) { return said }
     let branch = std.text.strip_prefix(said, "ref: ") ?? ""
     let shared = shared_git(folder)
     if branch.is_empty() || branch.contains("..") || shared.is_empty() { return "" }
-    let loose = (std.sys.Fs.read_text("$shared/$branch") ?? "").trim().clone()
+    let loose = (bot_text("$shared/$branch") ?? "").trim().clone()
     if commit_id(loose) { return loose }
-    for line in (std.sys.Fs.read_text("$shared/packed-refs") ?? "").split("\n") {
+    for line in (bot_text("$shared/packed-refs") ?? "").split("\n") {
         let (commit, name) = cut_at(line, " ")
         if name.trim() == branch && commit_id(commit) { return commit }
     }
@@ -86,7 +86,7 @@ priv fn written_head(folder: str) -> str needs { std.sys.Fs } {
 }
 
 test "a checkout's commit is read from its branch, loose or packed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()
@@ -128,7 +128,7 @@ priv fn turn_note(t: Turn, granted: Vec<str>) -> bool needs { std.sys.Fs } {
     let note = std.json.object()
     note.push("bot", .Str(t.bot.clone()))
     note.push("granted", json(std.json.encode(granted)))
-    (try std.sys.write_text("$TURN_NOTES/turn-${t.id}", note.finish().encode())) is .Ok(_)
+    (try std.sys.Fs.write_durable("$TURN_NOTES/turn-${t.id}", note.finish().encode(), .Stable)) is .Ok(_)
 }
 
 priv fn drop_turn_note(t: Turn) needs { std.sys.Fs } {
@@ -165,20 +165,30 @@ priv fn mark_checkout(full: str) needs { Local, std.sys.Fs } fails { Kept } {
 
 // Every checkout a turn may have written in, besides its own folder: those the
 // hub gave it, and those it made.
-priv fn turn_checkouts(t: Turn) -> Vec<str> needs { std.sys.Fs } {
+// The turn's own user may not look into a checkout of its bot yet.
+priv fn tree_there(bot: str, full: str) -> bool needs { Local, std.sys.Fs } {
+    if is_present("$full/.git") { return true }
+    if Local.users_on() != 2 { return false }
+    let was = Local.act(bot)
+    let there = is_present("$full/.git")
+    Local.act_back(was)
+    there
+}
+
+priv fn turn_checkouts(t: Turn) -> Vec<str> needs { Local, std.sys.Fs } {
     let found: Vec<str> = []
     let projects = empty_or(t.real.projects, t.real.root)
     for row in rows(field(t.attempt, "worktrees")) {
         let path = string(row, "path")
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { continue }
         let full = "$projects/$path"
-        if !found.contains(full) && is_present("$full/.git") { found.push(full) }
+        if !found.contains(full) && tree_there(t.bot, full) { found.push(full) }
     }
     let entries = std.sys.Fs.list(TURN_NOTES) catch { std.sys.IoError { .. } => return found }
     for entry in entries {
         if !entry.name.starts_with("made-${t.id}-") { continue }
-        let full = (std.sys.Fs.read_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
-        if full.starts_with("/") && !found.contains(full) && is_present("$full/.git") { found.push(full) }
+        let full = (bot_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
+        if full.starts_with("/") && !found.contains(full) && tree_there(t.bot, full) { found.push(full) }
     }
     found
 }

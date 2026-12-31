@@ -20,13 +20,13 @@ priv fn heal_forward(main: str, env: Vec<str>) -> str needs { Local, std.sys.Fs,
 
 // The worktrees that this folder still has. Each one is cut off from its
 // history when the folder moves.
-priv fn heal_trees(main: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn heal_trees(main: str) -> Vec<str> needs { Local, std.sys.Fs } {
     let found: Vec<str> = []
     let place = "$main/.git/worktrees"
     if !is_present(place) { return found }
     let entries = std.sys.Fs.list(place) catch { std.sys.IoError { .. } => return ["that cannot be read"] }
     for entry in entries {
-        let named = (std.sys.Fs.read_text("$place/${entry.name}/gitdir") ?? "").trim().clone()
+        let named = (bot_text("$place/${entry.name}/gitdir") ?? "").trim().clone()
         if named.is_empty() { continue }
         let own = below("$place/${entry.name}", named)
         if is_present(own) { found.push(std.path.parent(own) ?? own) }

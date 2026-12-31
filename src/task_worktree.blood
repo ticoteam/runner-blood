@@ -203,6 +203,17 @@ priv fn origin_matches(origin: str, w: TaskCheckout) -> bool {
 
 // ---- Git ----
 
+// This computer's own setting. For a bot with its own user the folders are the
+// bot's, and what leads to the runner's own sign-in is left out.
+priv fn work_setting(name: str) -> str needs { Local } {
+    if Local.users_acting() == 0 || !users_apart() { return host_env(name) }
+    if name == "HOME" { return empty_or(users_told(0), "/nonexistent") }
+    if name == "TMPDIR" { return empty_or(users_told(1), "/nonexistent") }
+    for own in ["USER", "LOGNAME", "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "VIRTUAL_ENV", "CONDA_PREFIX",
+        "PYENV_ROOT", "CARGO_HOME", "RUSTUP_HOME", "GOPATH"] { if name == own { return "" } }
+    host_env(name)
+}
+
 // What Git sees without any credential, except that a repository the hub
 // does not know uses the Git sign-in this computer already has.
 priv fn work_basis(machine: bool) -> Vec<str> needs { Local, std.sys.Fs } {
@@ -214,7 +225,7 @@ priv fn work_basis(machine: bool) -> Vec<str> needs { Local, std.sys.Fs } {
         names.push("GIT_CONFIG_SYSTEM")
     }
     for name in names {
-        let value = host_env(name)
+        let value = work_setting(name)
         if !value.is_empty() { env.push("$name=$value") }
     }
     let own = std.sys.Fs.resolve(team_program()) ?? ""
@@ -260,17 +271,19 @@ priv struct GitSaid {
 
 // No repository hook or monitor program runs for these, and only the listed
 // transports are used, whatever the repository's own settings say.
-priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } {
+priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { Local, std.sys.Process } {
     work_git_for(folder, env, args, 300)
 }
 
-priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/git")
-    cmd.cwd = folder.clone()
-    cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
+priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { Local, std.sys.Process } {
+    let words: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
-    for arg in args { cmd.args.push(arg.clone()) }
+    // Tico's image shares the checkouts between two users of one group.
+    if !host_env(SHARED_USER).is_empty() { words.push("-c"); words.push("safe.directory=*") }
+    for arg in args { words.push(arg.clone()) }
+    let cmd = bot_command("/usr/bin/git", words)
+    cmd.cwd = folder.clone()
     cmd.env = .Some(env.clone())
     cmd.timeout_ns = seconds * 1000000000
     let done = std.sys.Process.run(cmd) catch {
@@ -300,7 +313,7 @@ test "Git's reason is its first failure line, not the advice after it" {
     assert git_reason("one\ntwo\n") == "two" && git_reason("").is_empty()
 }
 
-priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { Kept } {
+priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { Local, std.sys.Process } fails { Kept } {
     let said = work_git(folder, env, args)
     if !said.ok {
         let verb = args[0].clone()
@@ -310,6 +323,22 @@ priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { std
 }
 
 // ---- Folders and the local proof ----
+
+// Git makes a checkout, in a folder that nobody else may enter yet.
+priv fn new_tree(base: str, full: str, env: Vec<str>, args: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let made = root_made(full)
+    let _ = asked_git(base, env, args) catch {
+        Kept { reply } => {
+            if made && root_empty(full) { let _ = try std.sys.Fs.remove_tree(full) }
+            fail Kept { reply: reply.clone() }
+        }
+    }
+}
+
+// What a stopped `new_tree` can have left.
+priv fn root_empty(full: str) -> bool needs { Local, std.sys.Fs } {
+    !host_env(SHARED_USER).is_empty() && is_present(full) && free_place(full)
+}
 
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
@@ -353,12 +382,12 @@ priv fn proof_file(w: TaskCheckout) -> str {
     "${w.workspace}/tasks/.checkout-state/$digest.json"
 }
 
-priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { std.sys.Fs } fails { Kept } {
+priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { Local, std.sys.Fs } fails { Kept } {
     let file = proof_file(w)
     if !is_present(file) { return .Null }
     let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept("Worktree proof cannot be read; left as it is") }
     if !(stat.kind is .File) || stat.len > 1048576 { fail kept("Worktree proof is not a regular file; left as it is") }
-    let proof = json(std.sys.Fs.read_text(file) ?? "")
+    let proof = json(bot_text(file) ?? "")
     if number(proof, "schema", 0) != 1 { fail kept("Worktree proof is invalid; left as it is") }
     proof
 }
@@ -428,19 +457,19 @@ priv fn task_repository(value: str) -> TaskCheckout needs { Local, std.sys.Clock
     w
 }
 
-priv fn branch_name(branch: str) -> bool needs { std.sys.Process } {
+priv fn branch_name(branch: str) -> bool needs { Local, std.sys.Process } {
     if branch.is_empty() || branch.len() > 200 || branch.starts_with("-") { return false }
     work_git("/", ["PATH=/usr/bin:/bin", "HOME=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], ["check-ref-format", "--branch", branch.clone()]).ok
 }
 
-priv fn common_folder(folder: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn common_folder(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let said = asked_git(folder, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
     std.sys.Fs.resolve(said) catch { std.sys.IoError { .. } => fail kept("The worktree's base clone cannot be read") }
 }
 
 // The workspace's one clone of this repository, brought up to date where the
 // remote answers. An unreachable remote is a warning once a copy exists.
-priv fn fetch_branch(base: str, w: TaskCheckout) -> GitSaid needs { std.sys.Process } {
+priv fn fetch_branch(base: str, w: TaskCheckout) -> GitSaid needs { Local, std.sys.Process } {
     let branch = w.default_branch.clone()
     work_git_for(base, net_env(w), ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"], w.seconds)
 }
@@ -459,7 +488,7 @@ test "the remote names its own default branch" {
     assert remote_default("ref: refs/heads/main\tHEAD\n0123\tHEAD\n") == "main" && remote_default("0123\tHEAD\n").is_empty()
 }
 
-priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     work_folder(w.workspace, "repos", false)?
     let path = "${w.workspace}/repos/${repository_folder(w.name)}"
     let url = repository_address(w.name)
@@ -518,7 +547,7 @@ priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.F
 
 // ---- The checkout ----
 
-priv fn work_verify(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_verify(w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Tracked path is not a Git worktree; left as it is") }
     if !(link.kind is .File) { fail kept("Tracked path is not a Git worktree; left as it is") }
     if !origin_matches(asked_git(full, w.env, ["config", "--get", "remote.origin.url"])?, w) {
@@ -534,7 +563,7 @@ priv fn work_verify(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys
     }
 }
 
-priv fn work_registered(base: str, full: str, env: Vec<str>) -> bool needs { std.sys.Process } fails { Kept } {
+priv fn work_registered(base: str, full: str, env: Vec<str>) -> bool needs { Local, std.sys.Process } fails { Kept } {
     for line in asked_git(base, env, ["worktree", "list", "--porcelain"])?.lines() { if line == "worktree $full" { return true } }
     false
 }
@@ -552,7 +581,7 @@ priv fn work_report(w: TaskCheckout, state: str) needs { Local, std.sys.Clock } 
 
 // Confirm that a checkout is exactly what was planned before anything builds
 // on it. A stopped attempt may have left some of its files out.
-priv fn work_complete(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_complete(w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     work_verify(w, full)?
     if asked_git(full, w.env, ["rev-parse", "HEAD"])? != w.head {
         fail kept("Interrupted checkout moved from its recorded commit; left as it is")
@@ -592,7 +621,7 @@ priv fn work_create(mut w: TaskCheckout, full: str, base: str)
             fail kept("Task branch changed since checkout initialization; left as it is")
         }
     }
-    if !is_present(full) {
+    if !is_present(full) || root_empty(full) {
         let proof = read_proof(w)?
         if work_registered(base, full, w.env)? { fail kept("Git still registers the missing worktree; preserved for recovery") }
         // A new registration may reuse a removed one of the same task. Its
@@ -608,7 +637,7 @@ priv fn work_create(mut w: TaskCheckout, full: str, base: str)
         write_proof(w, "materializing")?
         let args: Vec<str> = if w.target == mine { ["worktree", "add", full.clone(), w.branch.clone()] }
             else { ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), w.target.clone()] }
-        let _ = asked_git(base, w.env, args)?
+        new_tree(base, full, w.env, args)?
     }
     work_complete(w, full)?
     work_report(w, "checkout_ready")?
@@ -645,13 +674,12 @@ priv fn work_setup(mut w: TaskCheckout, full: str) needs { Local, std.sys.Clock,
 }
 
 priv fn setup_problem(command: str, full: str) -> str needs { Local, std.sys.Process } {
-    let child = std.sys.command("/bin/sh")
-    child.args = ["-c", "exec >/dev/null 2>&1; eval \"$$1\"", "sh", command.clone()]
+    let child = bot_command("/bin/sh", ["-c", "exec >/dev/null 2>&1; eval \"$$1\"", "sh", command.clone()])
     child.cwd = full.clone()
     let env: Vec<str> = []
     for name in ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "CARGO_HOME",
         "RUSTUP_HOME", "GOPATH", "JAVA_HOME"] {
-        let value = host_env(name)
+        let value = work_setting(name)
         if !value.is_empty() { env.push("$name=$value") }
     }
     child.env = .Some(env)
@@ -831,7 +859,7 @@ priv fn work_attach(workspace: str, task: str, value: str) -> str
 // A checkout made by hand is recorded as it stands: complete, on its own
 // branch and known to its base clone. An earlier proof is kept, because later
 // commits must not move the starting point.
-priv fn work_certify(mut w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_certify(mut w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let common = common_folder(full, w.env)?
     w.base = std.enc.hex_32(std.crypto.sha256(common))
     work_verify(w, full)?

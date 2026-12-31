@@ -227,16 +227,18 @@ priv fn watch_note(mut d: WatchDesk, key: str, text: str) needs { std.sys.Stdio 
 
 // The bots that work here and are past their setup, each with what was read of
 // its declaration before.
-priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs { std.sys.Fs } {
+priv fn watch_scan(mut d: WatchDesk, assignments: std.json.Value, id: str) needs { Local, std.sys.Fs } {
     let found: Vec<WatchBot> = []
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         let stage = string(entry, "onboarding_state")
         if string(entry, "state") != "active" || id.is_empty() || string(entry, "runner_id") != id || !identifier(bot) ||
             stage == "needs_setup" || stage == "needs_onboarding" { continue }
-        let folder = bot_folder(d.projects, bot, field(entry, "config"))
-        if !bot_present(folder) { continue }
-        let manifest = std.sys.Fs.resolve("$folder/bot.yaml") ?? (std.sys.Fs.resolve("$folder/employee.yaml") ?? "")
+        let folder = bot_folder(bot_projects(d.projects, bot), bot, field(entry, "config"))
+        let was = Local.act(bot)
+        let manifest = if !bot_present(folder) { "" }
+            else { std.sys.Fs.resolve("$folder/bot.yaml") ?? (std.sys.Fs.resolve("$folder/employee.yaml") ?? "") }
+        Local.act_back(was)
         if manifest.is_empty() { continue }
         let item = WatchBot { bot: bot.clone(), folder, manifest }
         for old in d.bots {
@@ -270,10 +272,13 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
         watch_take(mut d, bot, stamp, specs, why)
     }
     for i in 0..d.bots.len() {
-        let stamp = watch_stamp_of(d.bots[i].manifest)
-        if stamp == d.bots[i].stamp { continue }
         let bot = d.bots[i].bot.clone()
-        let text = if stamp.is_empty() { "" } else { std.sys.Fs.read_text(d.bots[i].manifest) ?? "" }
+        // The bot can change the file, or put a pipe or a link in its place.
+        let was = Local.act(bot)
+        let stamp = watch_stamp_of(d.bots[i].manifest)
+        let text = if stamp.is_empty() || stamp == d.bots[i].stamp { "" } else { bot_text(d.bots[i].manifest) ?? "" }
+        Local.act_back(was)
+        if stamp == d.bots[i].stamp { continue }
         if !text.contains("watchers") {
             watch_take(mut d, bot, stamp, [], "")
             continue
@@ -281,7 +286,10 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
         d.reader = RealRun {}
         // A word of a command holds no line break, so the program goes in as input.
         let args: Vec<str> = ["-I", "-", d.bots[i].folder.clone()]
-        if d.python.is_empty() || !real_run_open(mut d.reader, d.python, args, d.root, real_inherited(), BOT_READER, now + 20000) {
+        was = Local.act(bot)
+        let begun = !d.python.is_empty() && real_run_open(mut d.reader, d.python, args, "/", real_inherited(), BOT_READER, now + 20000)
+        Local.act_back(was)
+        if !begun {
             watch_take(mut d, bot, stamp, [], "Tico's own Python is not on this computer")
             continue
         }
@@ -344,7 +352,7 @@ priv fn watch_start(mut d: WatchDesk, i: u64, j: u64, now: u64) needs { Local, s
     ask.push("argv", json(std.json.encode(spec.argv)))
     ask.push("every", json("${spec.every}"))
     ask.push("limit", json("${spec.limit}"))
-    let vars = real_inherited()
+    let vars = pass_vars()
     // The one thing 1Password needs that no program gets.
     let vault = host_env("OP_SERVICE_ACCOUNT_TOKEN")
     if !vault.is_empty() { vars.insert("OP_SERVICE_ACCOUNT_TOKEN", vault) }

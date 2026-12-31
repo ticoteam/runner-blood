@@ -58,6 +58,17 @@ priv struct RealTurn {
     // a child: relay_bridge.blood lends each turn a token in its place.
     gateway: bool = false
     gateway_key: str = ""
+    // Where bots share a user, whether this turn has one of its own.
+    own: bool = false
+    // The user it was last prepared for. The one at work is no sign of a
+    // change: the runner already works as the next one when it gets here.
+    user: str = ""
+    // Where such a turn has a user of its own: whether the checkout is ready
+    // for the user of now, and whether that other user ever worked in it.
+    shared: bool = false
+    lent: bool = false
+    // Until when it waits for its bot's own Docker.
+    docker_by: u64 = 0
     gateway_url: str = ""
     gateway_bot: str = ""
 }
@@ -152,6 +163,8 @@ priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str
     let gateway = gateway_turn(t)
     if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
+        turn_moves(mut t)
+        t.real.own = own_turn(t)
         t.real.harness = harness.clone()
         t.real.gateway = gateway
         t.real.problem = ""
@@ -217,6 +230,21 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     if t.real.stage == "vault" { return real_vault(mut t.real, now) }
     if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
+        if docker_awaited(mut t, now) { return false }
+        if t.real.run.child.is_none() { place_gate(mut t) }
+        if turn_shares(t) {
+            let run = std.mem.replace(mut t.real.run, RealRun {})
+            let state = hand_step(mut run, t, now)
+            t.real.run = move run
+            if state == "waiting" { return false }
+            if state == "failed" {
+                real_fail(mut t.real, "The bot's checkout could not be shared with this turn's own user", false)
+                return true
+            }
+            t.real.shared = true
+            if t.real.own { t.real.lent = true }
+            place_gate(mut t)
+        }
         if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"
         let pending = false
@@ -324,7 +352,11 @@ priv fn real_vault(mut real: RealTurn, now: u64) -> bool needs { Local, std.sys.
         return true
     }
     let reference = real.references[0].clone()
-    if !op_open(mut real.run, reference, real.projects, real.root, now) {
+    // The computer's own access to the vault stays with the runner.
+    let was = Local.act("")
+    let opened = op_open(mut real.run, reference, shared_projects(real.projects), if was == 0 { real.root.clone() } else { "/" }, now)
+    Local.act_back(was)
+    if !opened {
         real_resolved(mut real, reference, "")
         let _ = real.references.try_remove(0)
     }
@@ -344,7 +376,7 @@ priv fn op_open(mut run: RealRun, reference: str, projects: str, root: str, now:
     let vars = real_inherited()
     let program = runner.catalog.locate("op", runner.catalog.search_order(vars.lookup("PATH") ?? "", ""))
     if program.is_empty() { return false }
-    let shared = std.sys.Fs.read_text("$projects/secrets/_shared.env") ?? ""
+    let shared = bot_text("$projects/secrets/_shared.env") ?? ""
     let key = "OP_SERVICE_ACCOUNT_TOKEN"
     let token = empty_or(env_file(shared).lookup(key) ?? "", host_env(key))
     if !token.is_empty() { vars.insert(key, token) }
@@ -421,7 +453,7 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
 priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
-    if !own_login(mut vars, t.real.registration, t.real.harness) {
+    if !bot_login(mut vars, t.real.registration, t.real.harness) {
         real_fail(mut t.real, "This computer's own login could not be read from its registration", false)
         return
     }
@@ -546,13 +578,13 @@ priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {
     }
 }
 
-priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillFile>) -> bool needs { Local, std.sys.Fs } {
     if !identifier(t.id) || t.id.starts_with(".") || !real_open_folder(mut pool) || !skill_dir(folder) { return false }
     t.real.private_files = true
     let known = false
     for slot in pool.homes { if slot.owner == "real" && slot.path == folder { known = true } }
     if !known {
-        pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: t.bot.clone(), runtime: "", plan: t.id.clone() })
+        pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: turn_user(t), runtime: "", plan: t.id.clone() })
     }
     for file in files {
         std.sys.Fs.write_durable("$folder/${file.path}", file.content, .Stable) catch { std.sys.IoError { .. } => return false }
@@ -598,10 +630,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     if !made { return refused }
     let revision = number(plan, "revision", 0)
     let marker = "$folder/.tico-revision"
-    let current = std.sys.Fs.read_text(marker) ?? ""
+    let current = bot_text(marker) ?? ""
     let held = value.clone()
     if !lent && !external {
-        plan_home_open(mut pool, folder, bot, runtime, id)
+        plan_home_open(mut pool, folder, turn_user(t), runtime, id)
         // This claim may be older than the login another turn returned.
         if pool.returned.lookup(folder) is .Some(back) {
             if back.revision == revision { held = back.value.clone() }
@@ -621,7 +653,7 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
         let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
         // Always beside the operator's own. A computer's login can move to
         // another folder, and a bot's conversations must not change with it.
-        if !keep_conversations(folder, runtime, host_env("HOME"), lasting) { return refused }
+        if !keep_conversations(folder, runtime, real_inherited().lookup("HOME") ?? "", lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }
@@ -636,7 +668,7 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     t.real.login = result.login.clone()
     if runtime == "codex" && !external {
         t.real.plan_file = "$folder/auth.json"
-        let saved = std.sys.Fs.read_text(t.real.plan_file) ?? ""
+        let saved = bot_text(t.real.plan_file) ?? ""
         for secret in secret_parts(saved) { t.real.masks.push(secret.clone()) }
         // A login an earlier turn could not return is returned by this one.
         t.real.plan_written = if login_refresh(runtime, saved) == login_refresh(runtime, held) { saved } else { held }
@@ -701,10 +733,10 @@ priv fn real_session(mut t: Turn) needs { Local, std.sys.Fs } {
 
 // Whether the settings Codex will read name any tool server. What they are is
 // asked of Codex itself.
-priv fn own_codex_servers(real: RealTurn) -> bool needs { std.sys.Fs } {
+priv fn own_codex_servers(real: RealTurn) -> bool needs { Local } {
     let person = real.vars.lookup("HOME") ?? ""
     let home = empty_or(real.vars.lookup("CODEX_HOME") ?? "", "$person/.codex")
-    let text = std.sys.Fs.read_text("$home/config.toml") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let text = bot_text("$home/config.toml") ?? ""
     text.contains("mcp_servers")
 }
 
@@ -782,7 +814,14 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
     let words = real_argv(argv, t.provider)
-    if t.real.limits.is_empty() || t.mark.is_empty() {
+    t.looked = false
+    if Local.users_on() != 0 && Local.limits_memory() > 0 {
+        // The child enters the scope before it becomes the bot. A turn that
+        // could not be named has no scope, so it does not start.
+        if Local.limits_next(turn_scope_stem(t.mark)) != 1 { return }
+        t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
+        let _ = Local.limits_next("")
+    } else if t.real.limits.is_empty() || t.mark.is_empty() {
         t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
     } else {
         // It enters the turn's own scope and then becomes the provider.

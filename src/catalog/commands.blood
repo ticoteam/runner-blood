@@ -88,7 +88,7 @@ priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs 
 }
 
 priv fn append_command(mut merged: Vec<std.json.Value>, bot: str, path: str, fallback_name: str, skill: bool)
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     let .Some(body) = bot_read(bot, path) else { return }
     let header = command_header(body)
     let supplied = header.lookup("name") ?? ""
@@ -107,7 +107,7 @@ priv fn append_command(mut merged: Vec<std.json.Value>, bot: str, path: str, fal
     merged.push(out.finish())
 }
 
-priv fn bot_commands(bot: str, builtins: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn bot_commands(bot: str, builtins: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     let merged = rows(builtins)
     let skills = ".claude/skills"
     let folders = command_entries(bot, skills, true)
@@ -142,7 +142,7 @@ priv fn command_row(row: std.json.Value, key: str, value: std.json.Value) -> std
     out.finish()
 }
 
-priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value, places: Map<str, str>) -> std.json.Value needs { std.sys.Fs } {
+priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value, places: Map<str, str>) -> std.json.Value needs { Local, std.sys.Fs } {
     let entries = if assignments.is_array() { rows(assignments) } else { rows(field(assignments, "assignments")) }
     let selected: Vec<str> = []
     for entry in entries {
@@ -160,7 +160,9 @@ priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value, 
                 let place = places.lookup(bot) ?? bot.clone()
                 // A real program too old for commands offers none.
                 let old = place != bot && field(row, "commands").len() == 0
+                let was = Local.act(if place.starts_with("/") { bot.clone() } else { "" })
                 let commands = if old { json("[]") } else { bot_commands(place, field(row, "commands")) }
+                Local.act_back(was)
                 if commands.len() > 0 { row = command_row(row, "commands", commands) }
             }
             bots.push(bot, row)

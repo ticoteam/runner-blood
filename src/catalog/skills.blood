@@ -84,7 +84,7 @@ priv fn bundle_data(port: u64, sha: str) -> Option<Vec<SkillFile>> needs { Local
     let cache_ok = skill_dir("skill-bundles")
     if cache_ok && (try std.sys.Fs.lstat(cache)) is .Ok(stat) {
         if stat.kind is .File && stat.nlink == 1 && stat.len <= 1000000 {
-            let previous = std.sys.Fs.read_text(cache) ?? ""
+            let previous = bot_text(cache) ?? ""
             if digest_bytes(previous) == sha { return .Some(parse_skill(json(previous))) }
         } else { cache_ok = false }
     }
@@ -99,7 +99,7 @@ priv fn bundle_data(port: u64, sha: str) -> Option<Vec<SkillFile>> needs { Local
 }
 
 // A reused folder must contain precisely the requested regular files and directories.
-priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { Local, std.sys.Fs } {
     let fresh = !((try std.sys.Fs.lstat(root)) is .Ok(_))
     if !skill_dir(root) { return false }
     let paths: Set<str> = Set.new()
@@ -122,7 +122,7 @@ priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs 
                 }
                 let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
                 if !(stat.kind is .File) || stat.nlink != 1 || stat.len != f.content.len() || (stat.mode & 73u16) != 0 { return false }
-                let actual = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+                let .Some(actual) = bot_text(path) else { return false }
                 if actual != f.content { return false }
             }
         }
@@ -174,7 +174,7 @@ priv fn prune_skills(base: str, keep: str, now: i64) needs { std.sys.Fs } {
 
 // Keep an intact folder. Anything edited, linked or half written is replaced
 // by a complete copy under the same name, so a retained process sees one path.
-priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bool needs { std.sys.Fs } {
+priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bool needs { Local, std.sys.Fs } {
     let folder = std.path.join(base, leaf)
     if (try std.sys.Fs.lstat(folder)) is .Ok(found) {
         if materialize(folder, plan) {
@@ -317,7 +317,7 @@ test "bundle paths and payloads fit the company skill contract" {
 }
 
 test "a changed staged folder is replaced under its own name and old ones are pruned" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = std.path.join(dir.path(), "sessions")

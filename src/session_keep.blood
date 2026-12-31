@@ -9,6 +9,7 @@
 namespace runner
 
 priv const KEEP_MARK: str = "refs/worktree/tico-evicting"
+priv const KEEP_INDEX: u64 = 268435456
 
 priv struct KeptWork {
     sha: str = ""
@@ -20,7 +21,7 @@ priv fn keep_refused(why: str) -> KeptWork { KeptWork { why: why.clone() } }
 
 // The locks of the two references that only this runner writes, one run at a
 // time. One that is there now was left by a run that was cut off.
-priv fn keep_unlocked(folder: str, place: str, task: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+priv fn keep_unlocked(folder: str, place: str, task: str, env: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } {
     let _ = try std.sys.Fs.remove("$place/$KEEP_MARK.lock")
     let common = work_git_for(folder, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
     if !common.ok { return }
@@ -43,7 +44,7 @@ priv fn keep_dropped(folder: str, task: str, env: Vec<str>) -> bool needs { Loca
 }
 
 // One step of the copy. It is on the disk itself before the folder goes.
-priv fn keep_git(folder: str, env: Vec<str>, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+priv fn keep_git(folder: str, env: Vec<str>, args: Vec<str>) -> Option<str> needs { Local, std.sys.Process } {
     let words: Vec<str> = ["-c", "core.fsync=committed,reference", "-c", "core.fsyncObjectFiles=true"]
     for arg in args { words.push(arg.clone()) }
     let said = work_git_for(folder, env, words, 120)
@@ -51,7 +52,7 @@ priv fn keep_git(folder: str, env: Vec<str>, args: Vec<str>) -> Option<str> need
 }
 
 // Files that Git does not follow, without what a build made.
-priv fn keep_extras(folder: str, env: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+priv fn keep_extras(folder: str, env: Vec<str>) -> Vec<str> needs { Local, std.sys.Process } fails { Kept } {
     let names = git_names(folder, env, ["ls-files", "--others", "--exclude-standard", "-z"])?
     for name in kept_ignored(folder, env)? { names.push(name.clone()) }
     names
@@ -61,13 +62,14 @@ priv fn keep_extras(folder: str, env: Vec<str>) -> Vec<str> needs { std.sys.Proc
 // commit the worktree is on, the staged files and the files Git does not
 // follow. Neither the worktree nor its own index is touched. `git stash create`
 // is not used: it brings back a file that was staged and then removed.
-priv fn keep_commit(folder: str, place: str, env: Vec<str>, extras: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn keep_commit(folder: str, place: str, env: Vec<str>, extras: Vec<str>) -> Option<str> needs { Local, std.sys.Fs, std.sys.Process } {
     let index = "$place/tico-keep.index"
     let more = "$place/tico-keep.extra"
     let list = "$place/tico-keep.names"
     for name in [index.clone(), "$index.lock", more.clone(), "$more.lock", list.clone()] { let _ = try std.sys.Fs.remove(name) }
-    let bytes = std.sys.Fs.read("$place/index") catch { std.sys.IoError { .. } => return .None }
-    std.sys.Fs.write(index, bytes) catch { std.sys.IoError { .. } => return .None }
+    // The bot can put a pipe in its place, and nobody would ever write to that.
+    let .Some(bytes) = bot_bytes("$place/index", KEEP_INDEX) else { return .None }
+    std.sys.Fs.write(index, bytes.view_of().to_vec()) catch { std.sys.IoError { .. } => return .None }
     let within = env.clone()
     within.push("GIT_INDEX_FILE=$index")
     let .Some(head) = keep_git(folder, env, ["rev-parse", "HEAD"]) else { return .None }

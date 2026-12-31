@@ -163,9 +163,11 @@ priv fn waited_out(t: Turn, now: u64) -> bool {
     now >= since + wait
 }
 
-priv fn left_save(work: LeftWork) -> bool needs { std.sys.Fs } {
+priv fn left_save(work: LeftWork) -> bool needs { Local, std.sys.Fs } {
     let records: Vec<LeftRecord> = []
     for run in work.runs { records.push(run.record.clone()) }
+    let was = Local.act("")
+    defer Local.act_back(was)
     (try std.sys.Fs.write_durable(LEFT_FILE, std.json.encode(records), .Stable)) is .Ok(_)
 }
 
@@ -285,7 +287,9 @@ priv fn left_tail(run: LeftRun, item: LeftCommand) -> str needs { Local } {
     }
     if !item.file.contains("/tasks/") || !item.file.ends_with(".output") { return "" }
     let room = std.bytes.Bytes.zeroed(65536)
+    let was = Local.act(run.record.bot)
     let n = Local.tail(item.file, mut room.slice_mut(0, 65536))
+    Local.act_back(was)
     if n <= 0 { return "" }
     watch_clip(errors_shown(errors_text(room.view_of()[0..n.to_u64()]), n == 65536, run.forms), 2000, true)
 }

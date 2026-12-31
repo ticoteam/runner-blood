@@ -60,7 +60,10 @@ priv fn relay_lost(mut desk: RelayDesk, now: u64) needs { Local } {
 priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
     let program = own_program()
     if program.is_empty() { return false }
+    // It holds the company's key, so it is the runner's and never a bot's.
+    let was = Local.act("")
     let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
+    Local.act_back(was)
     let .Some(child) = opened else { return false }
     desk.seats.push(BridgeSeat { profile: "relay", child, used: now })
     desk.begun = now
@@ -72,7 +75,8 @@ priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
     true
 }
 
-priv fn relay_request(t: Turn, key: str) -> str {
+// Where the bot has a user of its own, only that user may use the address.
+priv fn relay_request(t: Turn, key: str, user: u64) -> str {
     let ask = std.json.object()
     ask.push("id", .Str(t.id.clone()))
     ask.push("op", .Str("gateway"))
@@ -85,11 +89,12 @@ priv fn relay_request(t: Turn, key: str) -> str {
     ask.push("token", .Str(t.loan.token.clone()))
     // The key goes to https or to this computer, and nowhere else.
     ask.push("local", .Bool(true))
+    if user > 0 { ask.push("uid", std.json.Value.from_u64(user)) }
     ask.finish().encode()
 }
 
 priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool needs { Local } {
-    let ask = json(relay_request(t, key))
+    let ask = json(relay_request(t, key, if Local.users_on() == 0 { 0 } else { Local.users_number(turn_user(t)).to_u64() }))
     let text = ask.encode()
     if desk.seats.is_empty() {
         // One that has just stopped is started by the tick, with every lease.
@@ -200,6 +205,7 @@ test "a refused lease leaves the turn without any key" {
     turn.loan = RelayLoan { stage: "refused", token: "lent-token" }
     relay_apply(mut turn)
     assert !launch_settings(turn).contains("GATEWAY_KEY")
-    let ask = json(relay_request(turn, "the-real-key"))
+    let ask = json(relay_request(turn, "the-real-key", 0))
+    assert field(ask, "uid").is_null() && number(json(relay_request(turn, "the-real-key", 20001)), "uid", 0) == 20001
     assert string(ask, "op") == "gateway" && string(ask, "attempt") == turn.id && string(ask, "key") == "the-real-key"
 }

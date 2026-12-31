@@ -9,6 +9,7 @@ priv struct ClaudeHome {
     folder: str
     plan: str
     revision: u64
+    bot: str
 }
 
 priv struct ClaudeNewer {
@@ -42,7 +43,7 @@ priv fn claude_acknowledged(mut r: CodexRenewals, plan: str, sent: std.json.Valu
     claude_newer(mut r, plan, revision, value)
 }
 
-priv fn claude_homes_sync(mut r: CodexRenewals, mut turns: Vec<Turn>) needs { std.sys.Fs } {
+priv fn claude_homes_sync(mut r: CodexRenewals, mut turns: Vec<Turn>) needs { Local, std.sys.Fs } {
     let homes: Vec<ClaudeHome> = []
     for t in turns {
         if !t.real.active || t.done || t.provider.harness != "claude-code" || t.real.home.is_empty() ||
@@ -52,7 +53,7 @@ priv fn claude_homes_sync(mut r: CodexRenewals, mut turns: Vec<Turn>) needs { st
         if known { continue }
         let revision = t.real.plan_revision
         for home in r.homes { if home.folder == t.real.home && home.plan == t.real.plan { revision = home.revision } }
-        homes.push(ClaudeHome { folder: t.real.home.clone(), plan: t.real.plan.clone(), revision })
+        homes.push(ClaudeHome { folder: t.real.home.clone(), plan: t.real.plan.clone(), revision, bot: t.bot.clone() })
     }
     r.homes = move homes
     let newer = std.mem.take(mut r.newer)
@@ -69,7 +70,10 @@ priv fn claude_homes_sync(mut r: CodexRenewals, mut turns: Vec<Turn>) needs { st
             if login.value.is_empty() { r.homes[i].revision = 0; continue }
             if login.revision > 0 && login.revision <= r.homes[i].revision { continue }
             // A file that could not be written is asked for again.
-            if !claude_place(r.homes[i].folder, login.value, login.revision) { continue }
+            let was = Local.act(r.homes[i].bot)
+            let placed = claude_place(r.homes[i].folder, login.value, login.revision)
+            Local.act_back(was)
+            if !placed { continue }
             if login.revision > 0 { r.homes[i].revision = login.revision }
         }
     }
@@ -89,7 +93,7 @@ test "a turn never gets the part of a login that renews it" {
 }
 
 test "a running Claude turn takes each newer login once, hidden before it is written" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folder = "${dir.path()}"

@@ -11,14 +11,14 @@ priv fn agy_scratch_name(home: PageScratch) -> str {
     "check-$hash"
 }
 
-priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { std.sys.Fs } {
+priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { Local, std.sys.Fs } {
     if name.len() != 70 || !name.starts_with("check-") { return PageScratch {} }
     let root = std.path.join(base, ".agy-scratch")
     if page_identity(root).is_empty() { return PageScratch {} }
     let record = std.path.join(root, name)
     let before = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if before.kind != .File || before.nlink != 1 || before.len > 160 { return PageScratch {} }
-    let line = std.sys.Fs.read_text(record) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PageScratch {} }
+    let .Some(line) = bot_text(record) else { return PageScratch {} }
     let after = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
         line.len() != before.len { return PageScratch {} }
@@ -29,7 +29,7 @@ priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { std.sys.F
 
 // Record the folder before anything starts in it. The caller launches nothing
 // unless this returns true.
-priv fn agy_scratch_hold(base: str, home: PageScratch) -> bool needs { std.sys.Fs } {
+priv fn agy_scratch_hold(base: str, home: PageScratch) -> bool needs { Local, std.sys.Fs } {
     let name = agy_scratch_name(home)
     if name.is_empty() || page_identity(std.path.join(base, home.path)) != home.identity { return false }
     let root = std.path.join(base, ".agy-scratch")
@@ -46,7 +46,7 @@ priv fn agy_scratch_hold(base: str, home: PageScratch) -> bool needs { std.sys.F
 
 // Call after the check's process group has been reaped. The record goes last.
 // A failed removal keeps it for the next start.
-priv fn agy_scratch_close(base: str, home: PageScratch) needs { std.sys.Fs } {
+priv fn agy_scratch_close(base: str, home: PageScratch) needs { Local, std.sys.Fs } {
     if home.identity.is_empty() { return }
     let folder = std.path.join(base, home.path)
     if page_identity(folder) == home.identity {
@@ -60,7 +60,7 @@ priv fn agy_scratch_close(base: str, home: PageScratch) needs { std.sys.Fs } {
 
 // Only for runner startup, under the exclusive guard and before any check.
 // A replaced or linked folder stays, and so does the record that names it.
-priv fn agy_scratch_sweep(base: str) -> u64 needs { std.sys.Fs } {
+priv fn agy_scratch_sweep(base: str) -> u64 needs { Local, std.sys.Fs } {
     let root = std.path.join(base, ".agy-scratch")
     if page_identity(root).is_empty() { return 0 }
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
@@ -78,7 +78,7 @@ priv fn agy_scratch_sweep(base: str) -> u64 needs { std.sys.Fs } {
 }
 
 test "Antigravity check scratch is held by record and only its own folder is cleared" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path().clone()
@@ -105,7 +105,7 @@ test "Antigravity check scratch is held by record and only its own folder is cle
 }
 
 test "Antigravity check scratch keeps a folder its record does not identify" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path().clone()

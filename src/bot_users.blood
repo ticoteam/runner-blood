@@ -1,0 +1,382 @@
+// A user of its own for every bot, for a runner that is root on Linux and was
+// told which user numbers are free. The runner keeps its own rights for its
+// own work. While it works for one bot, between `Local.act` and
+// `Local.act_back`, every file it touches is checked against that bot's
+// rights, a relative path lies in that bot's own folder and a command it
+// starts is that bot's for good. Without the setting nothing here changes
+// anything. docs/bot-users.md has the whole contract.
+namespace runner
+
+priv const BOT_USERS: str = "TICO_RUNNER_BOT_UIDS"
+// The user of what belongs to no bot and still runs someone else's program.
+priv const CHECK_USER: str = ".check"
+
+// The user of the shared browser, which shows pages of strangers.
+priv const BROWSER_USER: str = ".browser"
+// The user of the hub's short background prompts.
+priv const PROMPTS_USER: str = ".prompts"
+// Tico's Docker image names the one user of all its bots.
+priv const SHARED_USER: str = "TICO_RUNNER_BOT_UID"
+priv const SHARED_GROUP: str = "TICO_RUNNER_BOT_GID"
+priv const SHARED_RANGE: str = "20000-20999"
+priv const BOT_TEXT: u64 = 16777216
+
+priv fn users_told(which: i32) -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = if which < 0 { Local.users_problem(mut room.slice_mut(0, 8192)) } else { Local.users_place(which, mut room.slice_mut(0, 8192)) }
+    std.text.from_utf8_slice(room.view_of()[0..size]) ?? ""
+}
+
+// Empty when every bot can have its user, or when nobody asked for that. A
+// child of the runner names no program: it only has to know the users.
+priv fn users_begin(projects: str, program: str) -> str needs { Local } {
+    let range = users_range()
+    if range.is_empty() { return "" }
+    if Local.users_start(range, projects, program, absolute(host_env("TICO_CA_BUNDLE"))) == 1 { return "" }
+    "the bots cannot have users of their own, so no turn starts here: ${users_told(-1)}"
+}
+
+// What the setting says, or what the image's two settings mean. A child of the
+// runner gets it as the setting.
+priv fn users_range() -> str needs { Local } {
+    let range = host_env(BOT_USERS).trim().clone()
+    let user = host_env(SHARED_USER)
+    if !range.is_empty() || !other_bot_user(user, Local.users_me().to_u64()) { return range }
+    "${user.trim()}:${empty_or(host_env(SHARED_GROUP).trim(), user.trim())}:$SHARED_RANGE"
+}
+
+// The users that only turns on Pi or on a Tico model have, first and last.
+priv fn own_turn_users() -> (u64, u64) needs { Local } {
+    let parts = users_range().split(":")
+    let (first, last) = cut_at(parts[parts.len()-1], "-")
+    (std.num.parse_u64(first.trim()) ?? 0, std.num.parse_u64(last.trim()) ?? 0)
+}
+
+// Pi reads its key from its settings, and a Tico model costs the company money.
+// Where the bots share a user, neither may run as that one.
+priv fn own_turn(t: Turn) -> bool {
+    let harness = if t.hop is .Some(hop) { hop.provider.harness.clone() } else { t.provider.harness.clone() }
+    usage_runtime(harness) == "pi" || gateway_turn(t)
+}
+
+// Whether this turn is on Pi or can still get there.
+priv fn may_be_pi(t: Turn) -> bool {
+    if usage_runtime(t.provider.harness) == "pi" { return true }
+    let cfg = field(t.attempt, "config")
+    let choices = rows(field(cfg, "fallback_models"))
+    choices.push(field(cfg, "fallback"))
+    choices.push(cfg)
+    for choice in choices { if runner.catalog.resolve(choice) == "pi" { return true } }
+    false
+}
+
+// Where the bots share a user, such a turn still has one that no other bot
+// has. A turn in a folder of its own cannot change its user, so it has that
+// one throughout.
+priv fn turn_user(t: Turn) -> str needs { Local } {
+    if Local.users_on() != 2 { return t.bot.clone() }
+    let alone = flag(t.attempt, "personal") || page_request(t.attempt) || turn_lane(t.attempt).starts_with("entity:")
+    if own_turn(t) || (alone && (flag(t.attempt, "gateway") || may_be_pi(t))) { ".tico-${t.bot}" } else { t.bot.clone() }
+}
+
+// From here on the runner works as this turn's user, in the turn's checkouts.
+priv fn act_turn(t: Turn) -> i32 needs { Local } {
+    let was = Local.act(turn_user(t))
+    Local.users_enter(t.place.groups)
+    was
+}
+
+// Each checkout has a group of its own, and nobody else gets in. The turn's
+// user gets those of the checkouts the turn works in.
+priv fn place_gate(mut t: Turn) needs { Local, std.sys.Fs } {
+    if Local.users_on() != 2 || (t.place.kind != "main" && t.place.kind != "task") { return }
+    let paths = turn_checkouts(t)
+    paths.push(t.place.main.clone())
+    paths.push(t.place.folder.clone())
+    let groups: Vec<str> = []
+    for path in paths {
+        let group = "${Local.users_gate(path)}"
+        if group != "0" && !groups.contains(group) { groups.push(group) }
+    }
+    t.place.groups = std.text.join(groups, ",")
+    Local.users_enter(t.place.groups)
+}
+
+// Git fills an empty folder that is there. One that only its owner may enter
+// keeps a new checkout shut until it has its group. Says whether it was made.
+priv fn root_made(path: str) -> bool needs { Local, std.sys.Fs } {
+    if host_env(SHARED_USER).is_empty() || !free_place(path) { return false }
+    if is_present(path) { let _ = try std.sys.Fs.remove_tree(path) }
+    (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)
+}
+
+// The runner looked after a turn as one user and goes on as the other.
+priv fn turn_moves(mut t: Turn) needs { Local, std.sys.Fs } {
+    if Local.users_on() != 2 { return }
+    let before = t.real.user.clone()
+    t.real.user = turn_user(t)
+    if before == t.real.user { return }
+    t.real.shared = false
+    if !before.is_empty() {
+        t.real.root = ""
+        if !t.skills.folder.is_empty() {
+            let _ = Local.act(before)
+            t.skills.folder = std.sys.Fs.resolve(t.skills.folder) ?? ""
+        }
+    }
+    let _ = act_turn(t)
+}
+
+// Whether a turn needs its checkout opened or given back before it goes on.
+priv fn turn_shares(t: Turn) -> bool needs { Local } {
+    Local.users_on() == 2 && !t.real.shared && (t.real.own || t.real.lent) && (t.place.kind == "main" || t.place.kind == "task") &&
+        t.place.main.starts_with("/")
+}
+
+// A child gives what such a turn made in the bot's checkout to the user of all
+// bots, and opens what that one has there to the group. What it is asked is
+// kept on the disk until the turn has ended, for a runner that stops before.
+priv fn hand_step(mut run: RealRun, t: Turn, now: u64) -> str needs { Local, std.sys.Fs } {
+    if run.child.is_none() {
+        let from = Local.users_number(".tico-${t.bot}")
+        let to = Local.users_number(CHECK_USER)
+        if from == 0 || to == 0 || !identifier(t.id) { return "failed" }
+        let words: Vec<str> = ["hand-over", "$from", "$to", "${Local.users_group()}", t.place.main.clone()]
+        let paths = turn_checkouts(t)
+        paths.push(t.place.folder.clone())
+        paths.push(t.skills.folder.clone())
+        for path in paths {
+            if path.starts_with("/") && !words.contains(path) { words.push(path.clone()) }
+        }
+        let was = Local.act("")
+        let kept = skill_dir("hand-over") && (try std.sys.Fs.write_durable("hand-over/${t.id}", std.text.join(words, "\n"), .Stable)) is .Ok(_)
+        let begun = kept && real_run_open(mut run, own_program(), words, "/", real_inherited(), "", now + 180000)
+        Local.act_back(was)
+        return if begun { "waiting" } else { "failed" }
+    }
+    let state = real_run_step(mut run, now)
+    if state == "waiting" { return state }
+    let good = state == "done" && run.code == 0
+    run = RealRun {}
+    if good { "done" } else { "failed" }
+}
+
+priv fn hand_over(args: Vec<str>) -> u8 needs { Local } {
+    if args.len() < 5 { return 2 }
+    let from = std.num.parse_u64(args[1]) ?? 0
+    let to = std.num.parse_u64(args[2]) ?? 0
+    let group = std.num.parse_u64(args[3]) ?? 0
+    for i in 4..args.len() {
+        let _ = Local.users_hand(args[i], from, to, group)
+        let _ = Local.users_hand(args[i], to, to, group)
+    }
+    0
+}
+
+// Why the bot of now has no user. A turn without one never starts.
+priv fn users_refusal() -> str needs { Local } {
+    if Local.users_on() == 0 || Local.users_acting() != 65534 { return "" }
+    "This turn did not start, because its bot could not get a user of its own: ${users_told(-1)}"
+}
+
+priv fn bot_projects(projects: str, bot: str) -> str needs { Local } {
+    if Local.users_on() != 1 || !projects.starts_with("/") { return projects.clone() }
+    "$projects/.bots/$bot"
+}
+
+// The folder that all bots share, out of one bot's.
+priv fn shared_projects(projects: str) -> str {
+    let at = projects.find("/.bots/") ?? projects.len()
+    projects[0..at].clone()
+}
+
+// Where a tool keeps the login that these settings find.
+priv fn login_home(vars: Map<str, str>, runtime: str) -> str {
+    let codex = if runtime == "codex" { vars.lookup("CODEX_HOME") ?? "" } else { "" }
+    empty_or(codex, vars.lookup("HOME") ?? "")
+}
+
+// In the image a login is the agents' user's, like all in the home they share.
+// None of them could read a file that the runner made there, and the runner
+// would follow a link of theirs. A folder that is closed to them is its own.
+// Local.act_back takes what this returns.
+priv fn login_act(place: str) -> i32 needs { Local, std.sys.Fs } {
+    if Local.users_on() != 2 { return -1 }
+    let there = is_present(place)
+    let was = Local.act(CHECK_USER)
+    if there && (try std.sys.Fs.list(place)) is .Err(_) { Local.act_back(was); return -1 }
+    was
+}
+
+// Whether the user of now has a home of its own.
+priv fn users_apart() -> bool needs { Local } { Local.users_on() != 2 || Local.users_private() == 1 }
+
+// This computer's settings for a command of the bot the runner works for: its
+// own home and temporary folder, and nothing that leads to the runner's.
+priv fn own_settings(mut vars: Map<str, str>) needs { Local } {
+    if Local.users_acting() == 0 || !users_apart() { return }
+    for name in ["SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "CARGO_HOME", "RUSTUP_HOME", "GOPATH",
+                 "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "USER", "LOGNAME"] {
+        let _ = vars.remove(name)
+    }
+    vars.insert("HOME", empty_or(users_told(0), "/nonexistent"))
+    let scratch = empty_or(users_told(1), "/nonexistent")
+    for name in ["TMPDIR", "TMP", "TEMP"] { vars.insert(name.clone(), scratch.clone()) }
+    if own_docker() { vars.insert("DOCKER_HOST", "unix://${docker_socket(Local.users_acting().to_u64())}") }
+}
+
+// A command that the runner waits for. The library starts it with the rights
+// this process really has, which are root's, so for a bot this program goes
+// first: it becomes the bot's user and then turns into the command.
+priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command needs { Local } {
+    let user = Local.users_acting()
+    if user == 0 {
+        let plain = std.sys.command(program)
+        plain.args = args.clone()
+        return plain
+    }
+    // Without its own path this program is not found, and nothing runs.
+    let cmd = std.sys.command(empty_or(own_program(), "/nonexistent"))
+    let room = std.bytes.Bytes.zeroed(1024)
+    let size = Local.users_groups(mut room.slice_mut(0, 1024))
+    let groups = (std.text.from_utf8_slice(room.view_of()[0..size]) ?? "").clone()
+    cmd.args = ["as-bot", "$user", groups, program.clone()]
+    for word in args { cmd.args.push(word.clone()) }
+    cmd
+}
+
+// The child side of it.
+priv fn as_bot(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
+    let user = std.num.parse_u64(arg(args, 1)) ?? 0
+    if args.len() > 3 {
+        let words = std.bytes.Bytes.new()
+        for i in 3..args.len() { words.push_bytes(args[i]); words.push_byte(0) }
+        let _ = Local.users_exec(user, args[2], words.view_of())
+    }
+    give_up("this command did not start, because it could not become its bot's user")
+}
+
+// A file in a bot's reach, or nothing when it is larger than `most`. The run
+// loop serves every bot, and reading a pipe that one of them left there would
+// stop it for good.
+priv fn bot_bytes(path: str, most: u64) -> Option<std.bytes.Bytes> needs { Local } {
+    let wide: u64 = 16384
+    let room = std.bytes.Bytes.zeroed(16384)
+    let size = Local.plain_text(path, mut room.slice_mut(0, 16384))
+    if size > 16384 && size.to_u64() <= most {
+        wide = size.to_u64()
+        room = std.bytes.Bytes.zeroed(wide)
+        size = Local.plain_text(path, mut room.slice_mut(0, wide))
+    }
+    // One that grew in between is read again the next time.
+    if size < 0 || size.to_u64() > wide || size.to_u64() > most { return .None }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(room.view_of()[0..size.to_u64()])
+    .Some(data)
+}
+
+priv fn bot_text(path: str) -> Option<str> needs { Local } {
+    let .Some(data) = bot_bytes(path, BOT_TEXT) else { return .None }
+    let text = data.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+// A computer's own sign-in is the runner's. A bot with its own user has only
+// what the hub gives it.
+priv fn login_source(registration: str) -> str needs { Local } {
+    if Local.users_acting() == 0 || !users_apart() { registration.clone() } else { "" }
+}
+
+// The registration is the runner's, also where the bots share a home.
+priv fn bot_login(mut vars: Map<str, str>, registration: str, harness: str) -> bool needs { Local, std.sys.Fs } {
+    let file = login_source(registration)
+    let was = Local.act("")
+    let known = own_login(mut vars, file, harness)
+    Local.act_back(was)
+    known
+}
+
+// A mark says whose processes carry it, so that a sweep looks as that user.
+priv fn new_mark() -> str needs { Local } {
+    let user = Local.users_acting()
+    if user == 0 { random_name() } else { "${random_name()}-u$user" }
+}
+
+priv fn mark_user(mark: str) -> u64 {
+    let at = mark.find("-u") ?? mark.len()
+    if at == mark.len() { return 0 }
+    std.num.parse_u64(mark[at+2..mark.len()]) ?? 0
+}
+
+// One sweep for each user among these marks, and one answer for all.
+priv fn sweep_marks(marks: Vec<str>) -> str needs { std.sys.Fs, runner.isolation.Probe } {
+    let seen: Vec<u64> = []
+    let stopped: u64 = 0
+    let left: u64 = 0
+    let problem = ""
+    for mark in marks {
+        let user = mark_user(mark)
+        if seen.contains(user) { continue }
+        seen.push(user)
+        let own: Vec<str> = []
+        for other in marks { if mark_user(other) == user { own.push(other.clone()) } }
+        let row = json(runner.isolation.run(sweep_request(own)).trim())
+        stopped += number(row, "stopped", 0)
+        left += number(row, "left", 0)
+        problem = empty_or(string(row, "error"), problem)
+        if !row.is_object() { problem = "process_table_unavailable" }
+    }
+    let out = std.json.object()
+    out.push("stopped", std.json.Value.from_u64(stopped))
+    out.push("left", std.json.Value.from_u64(left))
+    if !problem.is_empty() { out.push("error", .Str(problem)) }
+    out.finish().encode()
+}
+
+// Whoever asks for a bot's token must be that bot's own process, or the runner.
+priv fn desk_known(peer: u64, bot: str) -> bool needs { Local } {
+    if Local.users_on() == 2 {
+        return peer == Local.users_me().to_u64() || peer == Local.users_number(".check").to_u64() ||
+            (peer != 65534 && peer == Local.users_number(".tico-$bot").to_u64())
+    }
+    Local.users_on() == 0 || peer == 0 || (peer != 65534 && peer == Local.users_number(bot).to_u64())
+}
+
+// What a stopped runner left in the folders of every bot it knew.
+priv fn users_sweep() needs { Local, std.sys.Fs } {
+    let left = std.sys.Fs.list("hand-over") catch { std.sys.IoError { .. } => [] }
+    for entry in left {
+        let text = std.sys.Fs.read_text("hand-over/${entry.name}") ?? ""
+        let words: Vec<str> = []
+        for word in text.lines() { words.push(word.clone()) }
+        if Local.users_on() == 2 {
+            let _ = hand_over(words)
+            for path in words { let _ = Local.users_gate(path) }
+        }
+        let _ = try std.sys.Fs.remove("hand-over/${entry.name}")
+    }
+    let i: u64 = 0
+    loop {
+        let there = Local.act_next(i)
+        if there == 0 { break }
+        i += 1
+        if there != 1 { continue }
+        sweep_real_homes(".")
+        let _ = agy_scratch_sweep(".")
+        let _ = try std.sys.Fs.remove_tree(TURN_NOTES)
+        let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
+    }
+    let _ = Local.act("")
+}
+
+test "a mark names the user whose processes carry it" {
+    assert mark_user("0123456789abcdef0123456789abcdef") == 0
+    assert mark_user("0123456789abcdef0123456789abcdef-u20001") == 20001
+    let ask = json(sweep_request(["0123456789abcdef-u20001", "1123456789abcdef-u20001"]))
+    assert number(ask, "uid", 0) == 20001 && number(ask, "gid", 0) == 20001
+    assert field(json(sweep_request(["0123456789abcdef"])), "uid").is_null()
+}
+
+test "a bot's folder leads back to the one all bots share" {
+    assert shared_projects("/srv/work/.bots/demo") == "/srv/work" && shared_projects("/srv/work") == "/srv/work"
+}

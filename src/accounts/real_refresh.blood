@@ -88,7 +88,11 @@ priv fn refresh_codex_open(mut r: RealRefresh, base: RealTurn, now: u64) -> str 
         named_variables(mut vars, known.folder, "codex")
     }
     r.own = string(data, "default_profile") == r.profile
-    if !own_talk(mut r.talk, program, vars, "account/rateLimits/read", "{}", now + 60000) { return "failed" }
+    // Codex may renew the login while it answers.
+    let was = login_act(login_home(vars, "codex"))
+    let opened = own_talk(mut r.talk, program, vars, "account/rateLimits/read", "{}", now + 60000)
+    Local.act_back(was)
+    if !opened { return "failed" }
     r.kind = "codex"
     ""
 }

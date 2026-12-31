@@ -31,23 +31,23 @@ priv fn push_report(mut t: Turn, port: u64, now: u64, mut scratch: std.bytes.Byt
 // Git writes `update by push` in the history of the remote's copy of a branch,
 // and a fetch writes something else. Worktrees of one base share those
 // histories, so only the worktree's own branch counts.
-priv fn pushed_since(folder: str, since: u64) -> u64 needs { std.sys.Fs } {
+priv fn pushed_since(folder: str, since: u64) -> u64 needs { Local, std.sys.Fs } {
     let link = std.sys.Fs.lstat("$folder/.git") catch { std.sys.IoError { .. } => return 0 }
     if !(link.kind is .File) { return 0 }
-    let own = (std.text.strip_prefix(std.sys.Fs.read_text("$folder/.git") ?? "", "gitdir: ") ?? "").trim()
+    let own = (std.text.strip_prefix(bot_text("$folder/.git") ?? "", "gitdir: ") ?? "").trim()
     if !own.starts_with("/") { return 0 }
-    let shared = (std.sys.Fs.read_text("$own/commondir") ?? "").trim()
-    let branch = (std.text.strip_prefix(std.sys.Fs.read_text("$own/HEAD") ?? "", "ref: refs/heads/") ?? "").trim()
+    let shared = (bot_text("$own/commondir") ?? "").trim()
+    let branch = (std.text.strip_prefix(bot_text("$own/HEAD") ?? "", "ref: refs/heads/") ?? "").trim()
     if shared.is_empty() || branch.is_empty() || branch.contains("..") { return 0 }
     let logs = "${std.path.join(own, shared)}/logs/refs/remotes"
     let count = 0u64
     for remote in std.sys.Fs.list(logs) ?? [] {
-        count += runner.worktrees.push_count(std.sys.Fs.read_text("$logs/${remote.name}/$branch") ?? "", since)
+        count += runner.worktrees.push_count(bot_text("$logs/${remote.name}/$branch") ?? "", since)
     }
     std.num.min<u64>(count, 1000)
 }
 
-priv fn real_pushes(projects: str, paths: Vec<str>, since: u64) -> str needs { std.sys.Fs } {
+priv fn real_pushes(projects: str, paths: Vec<str>, since: u64) -> str needs { Local, std.sys.Fs } {
     let seen: Set<str> = []
     let reports: Vec<str> = []
     for path in paths {
@@ -60,7 +60,7 @@ priv fn real_pushes(projects: str, paths: Vec<str>, since: u64) -> str needs { s
 }
 
 test "a real worktree reports the pushes of its own branch since the claim" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path().clone()

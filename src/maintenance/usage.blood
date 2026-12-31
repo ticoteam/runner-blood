@@ -16,9 +16,21 @@ priv struct BotSpace {
 priv fn went_away(path: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(path) ?? true) }
 
 // Nothing when something could not be read: a part never counts as the whole.
+// Bots with users of their own have their folders one level deeper.
 priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
+    let .Some(result) = scan_sessions("sessions", "") else { return .None }
+    if !is_folder(".bots") { return .Some(result) }
+    let owners = std.sys.Fs.list(".bots") catch { std.sys.IoError { .. } => return .None }
+    for owner in owners {
+        if !(owner.kind is .Dir) || !session_slug(owner.name) { continue }
+        let .Some(more) = scan_sessions(".bots/${owner.name}/sessions", owner.name) else { return .None }
+        for item in more { result.push(item.clone()) }
+    }
+    .Some(result)
+}
+
+priv fn scan_sessions(root: str, only: str) -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
     let result: Vec<BotSpace> = []
-    let root = "sessions"
     if !(std.sys.Fs.exists(root) ?? true) { return .Some(result) }
     let info = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return .None }
     if !(info.kind is .Dir) { return .Some(result) }
@@ -26,7 +38,7 @@ priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
     for owner in owners {
         if !(owner.kind is .Dir) || !owner.name.starts_with("bot-") { continue }
         let bot = owner.name[4..owner.name.len()].clone()
-        if !session_slug(bot) { continue }
+        if !session_slug(bot) || (!only.is_empty() && bot != only) { continue }
         let folder = "$root/bot-$bot"
         let stat = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return .None }
         if !(stat.kind is .Dir) || stat.dev != info.dev { continue }
@@ -70,14 +82,14 @@ priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs,
         let now = std.time.wall_ns()
         if meta.kind is .File && meta.nlink == 1 && meta.len <= 65536 &&
             meta.modified.ns <= now && meta.modified.ns >= now - 1_800_000_000_000 {
-            let previous = json(std.sys.Fs.read_text(cache) ?? "")
+            let previous = json(bot_text(cache) ?? "")
             if field(previous, "bots").is_object() { return previous }
         }
     }
     let .Some(groups) = scan_space() else {
         let stat = std.sys.Fs.lstat(cache) catch { std.sys.IoError { .. } => return .Null }
         if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 65536 { return .Null }
-        return json(std.sys.Fs.read_text(cache) ?? "")
+        return json(bot_text(cache) ?? "")
     }
     let report = usage_report(groups)
     let _ = try std.sys.Fs.write_durable(cache, report.encode(), .Stable)

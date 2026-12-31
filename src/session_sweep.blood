@@ -88,21 +88,48 @@ priv fn seconds_of(path: str) -> i64 needs { std.sys.Fs } {
 
 // The repository a worktree belongs to, and when it was last used. Nothing
 // unless each of the two names the other.
-priv fn session_link(path: str) -> Option<(str, i64)> needs { std.sys.Fs } {
+priv fn session_link(path: str) -> Option<(str, i64)> needs { Local, std.sys.Fs } {
     let stat = std.sys.Fs.lstat("$path/.git") catch { std.sys.IoError { .. } => return .None }
     if !(stat.kind is .File) || stat.len > 8192 { return .None }
-    let text = (std.sys.Fs.read_text("$path/.git") ?? "").trim()
+    let text = (bot_text("$path/.git") ?? "").trim()
     let own = std.text.strip_prefix(text, "gitdir: ") ?? ""
     let at = own.find("/.git/worktrees/") ?? 0
     if at == 0 || !own.starts_with("/") { return .None }
-    let back = (std.sys.Fs.read_text("$own/gitdir") ?? "").trim()
+    let back = (bot_text("$own/gitdir") ?? "").trim()
     let there = std.sys.Fs.resolve(back) ?? ""
     if there.is_empty() || there != (std.sys.Fs.resolve("$path/.git") ?? "?") { return .None }
     let used = std.num.max<i64>(seconds_of(path), std.num.max<i64>(seconds_of("$own/index"), seconds_of("$own/logs/HEAD")))
     .Some((own[0..at].clone(), used))
 }
 
-priv fn session_trees(projects: str) -> Vec<SessionTree> needs { std.sys.Fs } {
+// The user that looks into a bot's folders and removes them. A bot can put a
+// link in the way at any moment, and it leads that user no further than the
+// bot could go itself.
+priv fn session_user(bot: str) -> str needs { Local } {
+    let kind = Local.users_on()
+    if kind == 0 { return "" }
+    if kind == 1 { bot.clone() } else { CHECK_USER.clone() }
+}
+
+priv fn session_trees(projects: str) -> Vec<SessionTree> needs { Local, std.sys.Fs } {
+    if Local.users_on() != 1 {
+        let was = if Local.users_on() == 0 { 0 } else { Local.act(CHECK_USER) }
+        let found = trees_below(projects, "")
+        if Local.users_on() != 0 { Local.act_back(was) }
+        return found
+    }
+    let found: Vec<SessionTree> = []
+    for entry in std.sys.Fs.list("$projects/.bots") ?? [] {
+        if !(entry.kind is .Dir) || !session_slug(entry.name) { continue }
+        let was = Local.act(entry.name)
+        for tree in trees_below(bot_projects(projects, entry.name), entry.name) { found.push(tree.clone()) }
+        Local.act_back(was)
+    }
+    found
+}
+
+// `only` is the one bot that may have folders here. Empty for any.
+priv fn trees_below(projects: str, only: str) -> Vec<SessionTree> needs { Local, std.sys.Fs } {
     let found: Vec<SessionTree> = []
     let root = "$projects/sessions"
     if !is_folder(root) { return found }
@@ -110,7 +137,7 @@ priv fn session_trees(projects: str) -> Vec<SessionTree> needs { std.sys.Fs } {
     for owner in owners {
         if !(owner.kind is .Dir) || !owner.name.starts_with("bot-") { continue }
         let bot = owner.name[4..owner.name.len()].clone()
-        if !session_slug(bot) { continue }
+        if !session_slug(bot) || (!only.is_empty() && bot != only) { continue }
         let entries = std.sys.Fs.list("$root/${owner.name}") catch { std.sys.IoError { .. } => continue }
         for entry in entries {
             if !(entry.kind is .Dir) { continue }
@@ -129,7 +156,7 @@ priv fn session_trees(projects: str) -> Vec<SessionTree> needs { std.sys.Fs } {
 
 // Each bot that works here, with its folder. Nothing while that is not known,
 // because then every bot would look as if it had moved away.
-priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Option<Map<str, str>> needs { Local, std.sys.Fs } {
     let list = if snapshot.is_array() { snapshot.clone() } else { field(snapshot, "assignments") }
     if !list.is_array() { return .None }
     let here: Map<str, str> = []
@@ -137,7 +164,7 @@ priv fn session_owners(snapshot: std.json.Value, projects: str, mine: str) -> Op
         let owner = string(row, "runner_id")
         let bot = string(row, "bot")
         if bot.is_empty() || (!owner.is_empty() && owner != mine) { continue }
-        here.insert(bot.clone(), bot_folder(projects, bot, field(row, "config")))
+        here.insert(bot.clone(), bot_folder(bot_projects(projects, bot), bot, field(row, "config")))
     }
     .Some(here)
 }
@@ -258,8 +285,13 @@ priv fn session_start(mut d: SessionDesk, mut pool: Pool, tree: SessionTree, now
     ask.push("task", .Str(tree.task.clone()))
     ask.push("bot", .Str(tree.bot.clone()))
     ask.push("because", .Str(tree.why.clone()))
+    // A program of a turn with a user of its own hides where it works.
+    if Local.users_on() == 2 { ask.push("other_user", std.json.Value.from_u64(Local.users_number(".tico-${tree.bot}").to_u64())) }
     d.run = RealRun {}
-    d.busy = real_run_open(mut d.run, own_program(), ["folder"], "/", real_inherited(), ask.finish().encode(), now + PLACE_MS)
+    let program = own_program()
+    let was = Local.act(session_user(tree.bot))
+    d.busy = real_run_open(mut d.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + PLACE_MS)
+    Local.act_back(was)
     d.path = tree.path.clone()
     // A turn of this task waits for its folder until this is over.
     if d.busy { pool.tidying = tree_key(tree) }
@@ -337,11 +369,11 @@ priv fn sessions_tick(mut d: SessionDesk, mut pool: Pool, active: Vec<Turn>, fil
         let .Some(here) = session_owners(snapshot, d.projects, d.mine) else { return changed }
         let mains: Vec<str> = []
         for bot in here.keys_view() { mains.push(std.sys.Fs.resolve(here.lookup(bot) ?? "") ?? "") }
-        let place = std.sys.Fs.resolve(d.projects) ?? ""
         // Only a repository beside the bots' own folders is one that this
         // runner made worktrees for.
         for i in 0..d.trees.len() {
             let main = std.sys.Fs.resolve(d.trees[i].main) ?? ""
+            let place = std.sys.Fs.resolve(bot_projects(d.projects, d.trees[i].bot)) ?? ""
             if d.trees[i].why.is_empty() && (std.path.parent(main) ?? "") != place { main = "" }
             if main.is_empty() { mains.push("") }
             d.trees[i].main = main
@@ -396,7 +428,7 @@ test "finished ones go first, then a crowded bot's longest idle, then those of a
 }
 
 test "no bot counts as moved away before the hub has said who works here" {
-    provide { std.sys.SystemFs } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         assert session_owners(.Null, "/p", "r").is_none() && session_owners(json("{}"), "/p", "r").is_none()
         let .Some(here) = session_owners(json(r#"{"assignments":[{"bot":"a","runner_id":"r"},{"bot":"b","runner_id":"other"},{"bot":"c"}]}"#), "/p", "r") else { assert false; return }
         assert here.contains("a") && !here.contains("b") && here.contains("c")

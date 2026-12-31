@@ -59,7 +59,7 @@ priv fn order_repository(mut w: TaskCheckout, listing: bool) needs { Local, std.
 
 // ---- What a checkout holds ----
 
-priv fn git_names(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+priv fn git_names(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { Local, std.sys.Process } fails { Kept } {
     let said = work_git(folder, env, args)
     if !said.ok {
         let verb = args[0].clone()
@@ -73,7 +73,7 @@ priv fn maybe_there(path: str) -> bool needs { std.sys.Fs } { is_present(path) |
 
 // Git does not show edits of a file somebody marked assume-unchanged or
 // skip-worktree, and would remove the checkout with them.
-priv fn hides_edits(path: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn hides_edits(path: str, env: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     for entry in git_names(path, env, ["ls-files", "-v", "-z"])? {
         if entry.len() < 3 { continue }
         let mark = entry.byte(0)
@@ -84,7 +84,7 @@ priv fn hides_edits(path: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sy
     false
 }
 
-priv fn kept_ignored(path: str, env: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+priv fn kept_ignored(path: str, env: Vec<str>) -> Vec<str> needs { Local, std.sys.Process } fails { Kept } {
     let own: Vec<str> = []
     for name in git_names(path, env, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])? {
         if !runner.worktrees.generated_output(name) { own.push(name.clone()) }
@@ -147,7 +147,7 @@ test "key shapes and granted values are found and ordinary text is not" {
 // Everything that would be committed, what is staged included, because a
 // staged edit can differ from the file.
 priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str>) -> bool
-    needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     for staged in [false, true] {
         let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv"]
         if staged { args.push("--cached") }
@@ -162,7 +162,7 @@ priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str
         let unread = "Could not inspect changed or untracked file safely; kept worktree"
         let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept(unread) }
         if !(stat.kind is .File) || stat.len > SAVED_BYTES { fail kept(unread) }
-        let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail kept(unread) }
+        let .Some(bytes) = bot_bytes(file, SAVED_BYTES) else { fail kept(unread) }
         if looks_secret(std.text.from_utf8_lossy(bytes.view_of()), forms) { return true }
     }
     false
@@ -297,14 +297,14 @@ priv fn keep_files(w: TaskCheckout, full: str, names: Vec<str>) needs { std.sys.
 
 // ---- Taking a checkout away ----
 
-priv fn prune_records(base: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn prune_records(base: str, env: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let records = "$base/.git/worktrees"
     if is_present(records) && !is_folder(records) { fail kept("Worktree registrations point outside the base clone; left as they are") }
     let _ = asked_git(base, env, ["worktree", "prune", "--expire", "now"])?
 }
 
 // The folder is gone already. Only Git's record of it is left to drop.
-priv fn remove_record(w: TaskCheckout) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn remove_record(w: TaskCheckout) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if repository_address(w.name).is_empty() { return }
     let holder = "${w.workspace}/repos"
     let base = "$holder/${repository_folder(w.name)}"
@@ -323,27 +323,27 @@ priv fn still_wanted(w: TaskCheckout, o: WorkOrder) -> bool needs { Local, std.s
     false
 }
 
-priv fn save_commit(path: str, env: Vec<str>, message: str) needs { std.sys.Process } fails { Kept } {
+priv fn save_commit(path: str, env: Vec<str>, message: str) needs { Local, std.sys.Process } fails { Kept } {
     let said = work_git(path, env, ["-c", "user.name=Tico", "-c", "user.email=bot@example.com", "-c", "commit.gpgsign=false",
         "commit", "--quiet", "-m", message.clone()])
     if !said.ok { fail kept("Git commit failed: ${said.why}") }
 }
 
-priv fn push_head(w: TaskCheckout, path: str, branch: str, now: Running) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn push_head(w: TaskCheckout, path: str, branch: str, now: Running) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let said = push_commit(path, net_env(w), ["--quiet"], "origin", "HEAD", "refs/heads/$branch", now, 300)
     if !said.held.is_empty() { fail kept("kept: ${said.held}") }
     if !said.ok { fail kept("Git push failed: ${said.why}") }
 }
 
 // The task branch itself, for whoever goes on with the task.
-priv fn push_onward(w: TaskCheckout, path: str, now: Running) -> GitSaid needs { std.sys.Fs, std.sys.Process } {
+priv fn push_onward(w: TaskCheckout, path: str, now: Running) -> GitSaid needs { Local, std.sys.Fs, std.sys.Process } {
     let branch = "refs/heads/${w.branch}"
     push_commit(path, net_env(w), ["--quiet"], "origin", branch, branch, now, 300)
 }
 
 // The runner knows a turn's secrets only while it runs itself. What a turn
 // that was given some left in files when it was cut off cannot be judged.
-priv fn left_by_cut_off_turn(path: str) -> bool needs { std.sys.Fs } {
+priv fn left_by_cut_off_turn(path: str) -> bool needs { Local, std.sys.Fs } {
     if !guard_readable(path) { return true }
     for mark in folder_marks(path) { if mark.run.is_empty() || !mark.granted.is_empty() { return true } }
     false
@@ -351,7 +351,7 @@ priv fn left_by_cut_off_turn(path: str) -> bool needs { std.sys.Fs } {
 
 // The task branch takes over what its saved copy holds, so that the copy is
 // never the only place for a commit of this computer.
-priv fn back_to_branch(w: TaskCheckout, path: str) needs { std.sys.Process } fails { Kept } {
+priv fn back_to_branch(w: TaskCheckout, path: str) needs { Local, std.sys.Process } fails { Kept } {
     let problem = ""
     branch_forward(path, w.env, w.branch, "HEAD") catch { Kept { reply } => { problem = reply.clone() } }
     let _ = asked_git(path, w.env, ["switch", "--quiet", w.branch.clone()])?
@@ -361,7 +361,7 @@ priv fn back_to_branch(w: TaskCheckout, path: str) needs { std.sys.Process } fai
 // Files that were never committed go to the saved copy of this checkout, each
 // one looked at first. One that must not leave the computer keeps all of it.
 priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, now: Running, mut o: WorkOrder)
-    needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let wip = wip_branch(w)
     let names = git_names(path, w.env, ["diff", "HEAD", "--name-only", "-z"])?
     for name in git_names(path, w.env, ["ls-files", "--others", "--exclude-standard", "-z"])? { names.push(name.clone()) }
@@ -501,7 +501,7 @@ priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
 
 // ---- Putting a checkout back ----
 
-priv fn holds_checkout(full: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn holds_checkout(full: str, env: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     if !is_folder(full) || !is_present("$full/.git") { return false }
     let said = work_git(full, env, ["rev-parse", "--git-dir"])
     if said.late { fail kept("could not check it with Git; left as it is") }
@@ -542,16 +542,16 @@ priv fn act_restore(mut w: TaskCheckout, full: str, seen: str)
     let start = empty_or(saved_history(base, mut w, false)?, "refs/remotes/origin/${w.default_branch}")
     if local {
         if start != mine { branch_forward(base, w.env, w.branch, start)? }
-        let _ = asked_git(base, w.env, ["worktree", "add", full.clone(), w.branch.clone()])?
+        new_tree(base, full, w.env, ["worktree", "add", full.clone(), w.branch.clone()])?
     } else {
-        let _ = asked_git(base, w.env, ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), start])?
+        new_tree(base, full, w.env, ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), start])?
     }
     note_kept_folder(mut w, full)
 }
 
 // What the restored checkout starts from, kept here before the hub hears it.
 // Its setup is still to run.
-priv fn restore_proof(mut w: TaskCheckout, full: str) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn restore_proof(mut w: TaskCheckout, full: str) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let base = "${w.workspace}/repos/${repository_folder(w.name)}"
     w.base = std.enc.hex_32(std.crypto.sha256(common_folder(base, w.env)?))
     work_verify(w, full)?
@@ -587,7 +587,7 @@ priv fn find_scratch(folder: str, depth: u64, mut caches: Vec<str>, mut trees: V
     }
 }
 
-priv fn spare_tree(w: TaskCheckout, folder: str, tree: str) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+priv fn spare_tree(w: TaskCheckout, folder: str, tree: str) needs { Local, std.sys.Fs, std.sys.Process } fails { Kept } {
     let common = common_folder(tree, w.env)?
     if !common.starts_with("${w.workspace}/") || common.starts_with("$folder/") { return }
     if !asked_git(tree, w.env, ["status", "--porcelain"])?.is_empty() || hides_edits(tree, w.env)? ||
@@ -597,7 +597,7 @@ priv fn spare_tree(w: TaskCheckout, folder: str, tree: str) needs { std.sys.Fs, 
 
 // Rebuildable folders go, and spare checkouts with nothing of their own. Logs,
 // notes and anything else stay.
-priv fn clear_scratch(w: TaskCheckout) needs { std.sys.Fs, std.sys.Process } {
+priv fn clear_scratch(w: TaskCheckout) needs { Local, std.sys.Fs, std.sys.Process } {
     let parts = w.path.split("/")
     if parts.len() < 2 || parts[0] != "tasks" || !identifier(parts[1]) || parts[1].starts_with(".") { return }
     let folder = "${w.workspace}/tasks/${parts[1]}"

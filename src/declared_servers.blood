@@ -86,7 +86,7 @@ priv fn declared_known(mut w: BotWords, mut t: Turn, now: u64) -> bool needs { L
     if w.python.is_empty() { w.python = words_python() }
     // Every task of a bot has a folder of its own, and most are gone by now.
     if w.known.len() > 200 && words_settled(w) { w.known = [] }
-    words_look(mut w, folder, now)
+    words_look(mut w, folder, turn_user(t), now)
     let _ = words_step(mut w, now)
     let word = w.known.lookup(folder) ?? BotWord {}
     let answered = words_read(w, folder, words_stamp(folder), now)
@@ -96,11 +96,11 @@ priv fn declared_known(mut w: BotWords, mut t: Turn, now: u64) -> bool needs { L
     true
 }
 
-priv fn names_server(folder: str) -> bool needs { std.sys.Fs } {
+priv fn names_server(folder: str) -> bool needs { Local, std.sys.Fs } {
     for name in ["bot.yaml", "employee.yaml"] {
         let path = "$folder/$name"
         if !is_present(path) { continue }
-        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        let text = bot_text(path) ?? ""
         return text.contains("mcp")
     }
     false
