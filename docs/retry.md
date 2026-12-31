@@ -8,7 +8,9 @@ accidental stalls and validation precedes conversion to microseconds.
 
 The scheduler reads this once per run and sets the delay on each new turn's
 queue. A failed submission, retryable response or invalid acknowledgement
-starts a fresh wait for that turn. Even urgent events must wait. A valid
+starts a fresh wait for that turn. Even urgent events must wait. The retry
+starts at the same event and also carries what was written since, up to the
+usual 100 events. A valid
 acknowledgement clears the deadline. Actual intervals can include additional
 transport and scheduler time.
 
@@ -62,5 +64,5 @@ live account or public endpoint is needed for the tests.
   monotonic intervals between HTTP arrivals in milliseconds. It accepts
   [1000, 4000) for the default and [125, 950) for each custom wait, allowing
   scheduling overhead while distinguishing an ignored override. It checks
-  repeated keys, identical payloads, all 1,200 ordered deltas and completion.
+  that retries start at the first event, unchanged rows, all 1,200 ordered deltas and completion.
   Heavy worker contention can breach the elapsed-time upper limits.

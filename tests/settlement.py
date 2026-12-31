@@ -113,7 +113,8 @@ def delayed_recovery():
         hub.handle = handle
         run(hub)
         assert requests[:3] == ["events:old:1:100", "events:old:1:50", "events:old:1:50"]
-        assert requests[3] == "events:old:22:100"
+        # After a failure the next upload is no longer held to the page that was read first.
+        assert requests[3] == "events:old:22:121"
         assert list(hub.events["old"].values()) == entries
         assert list(hub.completions) == ["a1", "old"] and list(hub.starts) == ["a1"]
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:

@@ -124,7 +124,8 @@ def trial(count, gated):
                 seen = captured[aid]
                 pos = lost[aid]
                 first, replay = seen[pos:pos+2]
-                assert first[:2] == replay[:2] and sum(post[0] == first[0] for post in seen) == 2
+                # The retry repeats those rows and also carries what was written since.
+                assert replay[2][:len(first[2])] == first[2]
                 delay = (replay[3]-first[3])/1e6
                 assert delay >= 995, "default retry changed"
                 retry.append(delay)
@@ -139,7 +140,7 @@ def trial(count, gated):
                 assert times[0][1] == pos
                 together += times[1][1] == pos
                 if gated:
-                    assert stamps[1] >= closed[aid] and times[1][1] > pos+1
+                    assert stamps[1] >= closed[aid] and times[1][1] > pos
                 latencies = [(t-s)/1e6 for s, (t, _) in zip(stamps, times)]
                 assert min(latencies) >= 0
                 tools.extend(latencies)
@@ -163,7 +164,7 @@ def trial(count, gated):
                 assert text == hub.completions[aid]["text"] == "".join(f"pi{i:02d}/{n:04d}." for n in range(2000))
         print(json.dumps(dict(revision=os.environ["GITHUB_SHA"], turns=count, gated=gated, first_pair_shared=together,
                               tools_p95_ms=p95(tools), start_p95_ms=p95(start), end_p95_ms=p95(end),
-                              later_p95_ms=p95(after), retry_p95_ms=p95(retry), identical=len(retry))), flush=True)
+                              later_p95_ms=p95(after), retry_p95_ms=p95(retry), repeated=len(retry))), flush=True)
 
 
 if __name__ == "__main__":
