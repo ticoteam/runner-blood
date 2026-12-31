@@ -164,9 +164,9 @@ class World:
                         GIT_SSL_CAINFO=str(root / "tls.pem"))
         self.url = f"http://127.0.0.1:{self.hub.server_port}"
 
-    def git(self, *words, cwd):
+    def git(self, *words, cwd, umask=-1):
         return subprocess.run(["/usr/bin/git", *ANA, *map(str, words)], cwd=cwd, env={**self.env, "GIT_CONFIG_NOSYSTEM": "1"}, check=True,
-                              capture_output=True, text=True, timeout=60).stdout.strip()
+                              capture_output=True, text=True, timeout=60, umask=umask).stdout.strip()
 
     def publish(self, name, branch="main", empty=False):
         """A repository on GitHub and the folder that its commits come from."""
@@ -190,7 +190,8 @@ class World:
     def look(self, fresh=False):
         """One pass, as the run loop starts it. The answer is what the hub would be told last."""
         ask = dict(url=self.url, token=TOKEN, workspace=str(self.work), fresh=fresh)
-        done = subprocess.run([RUNNER, "repository-pass"], cwd=self.state, env=self.env, input=json.dumps(ask), capture_output=True,
+        # The live supervisor sets umask(077) before it creates private mirrors.
+        done = subprocess.run([RUNNER, "repository-pass"], cwd=self.state, env=self.env, umask=0o077, input=json.dumps(ask), capture_output=True,
                               text=True, timeout=120)
         assert done.returncode == 0, (done.stdout, done.stderr)
         assert LENT not in done.stdout + done.stderr and TOKEN not in done.stdout + done.stderr
@@ -394,7 +395,7 @@ def mirrors(world):
     assert (mirror / "tico-fetched-at").is_file() and LENT not in (mirror / "config").read_text()
 
     def refresh(ok=True):
-        result = subprocess.run([RUNNER, "mirror-refresh"], cwd=world.state, env=world.env, capture_output=True,
+        result = subprocess.run([RUNNER, "mirror-refresh"], cwd=world.state, env=world.env, umask=0o077, capture_output=True,
                                 input=json.dumps(dict(repository=name, token=LENT)), text=True, timeout=65)
         assert LENT not in result.stdout + result.stderr
         assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
@@ -402,22 +403,36 @@ def mirrors(world):
 
     # Losing an empty refs folder should preserve the whole mirror before
     # rebuilding, but only after ruling out other users of its objects.
-    world.git("pack-refs", "--all", "--prune", cwd=mirror)
+    # Git replaces packed-refs. A group-writable replacement would fail the
+    # private-tree check before recovery ever examined the alternate or refs.
+    world.git("pack-refs", "--all", "--prune", cwd=mirror, umask=0o077)
     saved = (mirror / "packed-refs").read_text()
+    assert f"{world.git('rev-parse', 'HEAD', cwd=source)} refs/heads/main" in saved.splitlines()
+    writable = [str(p.relative_to(mirror)) for p in mirror.rglob("*") if p.lstat().st_mode & 0o022]
+    assert not writable, ("unexpected group or public write access", writable)
     for directory in ("heads", "tags", ""):
         place = mirror / "refs" / directory
         if place.is_dir():
             place.rmdir()
+    probe = subprocess.run(["/usr/bin/git", f"--git-dir={mirror}", "rev-parse", "--is-bare-repository"],
+                           cwd="/", env=dict(world.env, LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"),
+                           capture_output=True, text=True, timeout=10)
+    assert probe.returncode == 128 and "not a git repository" in probe.stderr, (probe.returncode, probe.stderr)
     dependency = world.work / "other.git/objects/info/alternates"
     dependency.parent.mkdir(parents=True)
     dependency.write_text(str(mirror / "objects") + "\n")
     world.note(name, attempted_at=0, fetched_at=0)
+    requests = len(world.github.asked)
     refused, _ = world.look()
     assert refused[name]["state"] == "failed" and not (mirror / "refs").exists(), refused
+    assert len(world.github.asked) == requests, "a dependent mirror reached the remote proof"
     dependency.unlink()
-    (mirror / "packed-refs").write_text(saved + "a" * 40 + " refs/heads/private\n")
+    private = saved + "a" * 40 + " refs/heads/private\n"
+    (mirror / "packed-refs").write_text(private)
     refused, _ = world.look(fresh=True)
     assert refused[name]["state"] == "failed" and not (mirror / "refs").exists(), refused
+    assert (mirror / "packed-refs").read_text() == private
+    assert len(world.github.asked) > requests, "packed refs were refused before checking publication"
     (mirror / "packed-refs").write_text(saved)
     repaired, _ = world.look(fresh=True)
     assert repaired[name]["state"] == "cloned", repaired

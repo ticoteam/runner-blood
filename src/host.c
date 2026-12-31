@@ -296,6 +296,10 @@ static int live_url(char *out, size_t cap, const char *path, size_t pn);
 static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer);
 static int live_options(CURL *easy);
 
+/* A resumed turn carries the complete history delta in one provider
+ * frame. Grow both queues on demand up to the same page limit. */
+#define LIVE_PAGE_BYTES (128u * 1024 * 1024)
+
 /* A reply may be as long as cap, but most are short and many wait at once, so
  * the room for one grows with what arrives. */
 struct sink {
@@ -637,7 +641,7 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     int attempt = live.active && route_len > 9 && !memcmp(path, "attempts/", 9);
     int messages = attempt && inputs;
     int completion = attempt && pn > 18 && !memcmp(path + pn - 9, "/complete", 9);
-    if (claim) limit = 128u * 1024 * 1024;
+    if (claim) limit = LIVE_PAGE_BYTES;
     if (messages) limit = 32000000;
     if (completion) limit = 8000000;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
@@ -1781,7 +1785,7 @@ int32_t dev_frame(struct child *c, const char *frame, size_t n) {
 
 int32_t dev_turn_frame(struct child *c, const char *frame, size_t n) {
     if (!live.active) return dev_frame(c, frame, n);
-    return queue_frame(c, frame, n, 64u * 1024 * 1024);
+    return queue_frame(c, frame, n, LIVE_PAGE_BYTES);
 }
 
 int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {

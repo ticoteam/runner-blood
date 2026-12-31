@@ -44,7 +44,8 @@ int main(void) {
     for (size_t n = 3999998; n <= 4000001; ++n) check_turn(n);
     check_turn(10000000);
     struct child child = open_pipe();
-    size_t limit = 64u * 1024 * 1024;
+    size_t limit = 128u * 1024 * 1024;
+    check_turn(limit - 1); /* include the trailing newline at the exact limit */
     char *large = calloc(limit, 1);
     assert(large);
     live.active = 0;
