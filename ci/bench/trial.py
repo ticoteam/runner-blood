@@ -375,6 +375,10 @@ def idle(builds, scratch):
             seconds = (b["at"] - a["at"]) / 1e9
             used = b["cpu_ms"] + b["gone_ms"] - a["cpu_ms"] - a["gone_ms"]
             requests = {name: count - before.get(name, 0) for name, count in c.hub.routes.items() if count != before.get(name, 0)}
+            # A missing route measures retries against an incomplete hub.
+            missing = {route: n for route, n in requests.items() if route.endswith(" 404")}
+            if missing:
+                raise RuntimeError(f"{c.build['label']} idle hub missing routes: {missing}")
             found[c.build["label"]] = dict(
                 idle_cpu_percent=used / seconds / 10, idle_30_pss_mib=b["pss_kib"] / 1024, idle_30_threads=b["threads"],
                 idle_30_descriptors=b["descriptors"], idle_requests_per_minute=sum(requests.values()) / seconds * 60,

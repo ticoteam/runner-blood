@@ -107,6 +107,7 @@ class Hub(ThreadingHTTPServer):
         fixed = {"config": {}, "runners/eligible": [], "runners/me/repositories": [], "runners/me/worktrees": [],
                  "runners/desired": dict(version="0.5.4", features={}), "runners/performance": {},
                  "runners/idle-load": {}, "runners/importers": [], "github/token": dict(configured=False),
+                 "runner-harness-actions": dict(actions=[], choices={}),
                  "runner-logins": dict(logins=[]), "runner-credential-imports": dict(imports=[]),
                  "runner-subscription-refreshes": dict(refreshes=[]), "runner-credential-migration": dict(bots=[])}
         if path in fixed:

@@ -35,8 +35,22 @@ def main():
         ('again=len(later), runs=len(runs),',
          'again=len(later), runs=len(runs),\n                    run_states=[run["state"] for run in runs],'),
     ])
-    # Validate both originals and all edit sites before changing either file.
-    for path, source in (tico, cases):
+    # Match the current hub's empty install queue in the frozen scripted
+    # benchmark. A missing route turns the idle test into a retry test.
+    hub = prepare("hub.py", "67d31c7870adb59f86007b07bd0e79d721cd1fe7", [
+        ('                 "runner-logins": dict(logins=[]),',
+         '                 "runner-harness-actions": dict(actions=[], choices={}),\n'
+         '                 "runner-logins": dict(logins=[]),'),
+    ])
+    trial = prepare("trial.py", "abb08dc02c5dc8786553d00cb275a1a5fda6309e", [
+        ('            found[c.build["label"]] = dict(',
+         """            missing = {route: n for route, n in requests.items() if route.endswith(" 404")}
+            if missing:
+                raise RuntimeError(f"{c.build['label']} idle hub missing routes: {missing}")
+            found[c.build["label"]] = dict("""),
+    ])
+    # Validate all originals and edit sites before writing any files.
+    for path, source in (tico, cases, hub, trial):
         path.write_text(source, encoding="utf-8")
 
 
