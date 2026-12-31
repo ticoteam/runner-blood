@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One functional shard on a fresh Tico Cloud remote-run VM (setup=rust).
-# After bootstrap, pass old|rust|blood and shard 1..7 or clis. Never time workloads.
+# Functional checks on a fresh Tico Cloud remote-run VM (setup=rust).
+# After bootstrap, pass old|rust|blood and shards 1..7 or clis alone. Never time workloads.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = self-hosted
 test "${GITHUB_WORKFLOW_REF:-}" = 'ticoteam/tico/.github/workflows/remote-run.yml@refs/heads/main'
@@ -8,7 +8,14 @@ test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
 test "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64
 test -n "${RUNNER_TEMP:-}"
 case "${1:-}" in old|rust|blood) ;; *) exit 2 ;; esac
-[[ "${2:-}" =~ ^([1-7]|clis)$ ]] || exit 2
+(( $# >= 2 )) || exit 2
+if [[ "$2" == clis ]]; then
+    (( $# == 2 )) || exit 2
+else
+    for shard in "${@:2}"; do
+        [[ "$shard" =~ ^[1-7]$ ]] || exit 2
+    done
+fi
 cd "$(dirname "$0")/.."
 old=975f3542995bfadd5a729e461fe0a5568e2b037e
 current=995d5ccbcec0dd7545181745e7b6becce4fae029
@@ -23,7 +30,7 @@ if [[ "$1" == rust ]]; then
 fi
 export TICO_PYTHON="$TICO_SOURCE/.venv/bin/python"
 export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/release/tico-screen-relay"
-printf 'Blood source %s, hub %s, role %s, shard %s\n' "$(git rev-parse HEAD)" "$current" "$1" "$2"
+printf 'Blood source %s, hub %s, role %s, shards %s\n' "$(git rev-parse HEAD)" "$current" "$1" "${*:2}"
 # Keep build products outside the source. The hub fixture also checks this.
 rust_binary() {
     local rev="$1" tree="$RUNNER_TEMP/$1" target=x86_64-unknown-linux-musl
@@ -82,11 +89,21 @@ if [[ "$2" == clis ]]; then
     exec ci/offline.sh python3 -B tests/real_clis.py "$runner" --clis "$dir/bin" "${support[@]}" claude-code codex pi
 fi
 cargo build --release --locked --manifest-path "$TICO_SOURCE/relay-rs/Cargo.toml" --target-dir "$RUNNER_TEMP/relay"
-other=()
-if [[ "$2" == 5 ]]; then
-    # On a restart, pair both candidates with the original. Check the other
-    # direction as a separate case on the same disposable hub.
-    rust_binary "$old"
-    other=("$RUNNER_TEMP/$old/runner")
+# Each process has its own case registry, temporary company and hub.
+# Reuse only the binaries. An independent failure must keep the job red.
+failed=()
+for shard in "${@:2}"; do
+    other=()
+    if [[ "$shard" == 5 ]]; then
+        rust_binary "$old"
+        other=("$RUNNER_TEMP/$old/runner")
+    fi
+    echo "Begin $1 shard $shard"
+    if ! python3 -B tests/parity_hub.py "$runner" "$1" "$shard" "${other[@]}"; then
+        failed+=("$shard")
+    fi
+done
+if (( ${#failed[@]} )); then
+    echo "Failed $1 shards ${failed[*]}" >&2
+    exit 1
 fi
-python3 -B tests/parity_hub.py "$runner" "$1" "$2" "${other[@]}"
