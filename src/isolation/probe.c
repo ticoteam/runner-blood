@@ -392,6 +392,50 @@ static int service_manager(int pid) {
 }
 #endif
 
+#ifdef __linux__
+/* Whether one process uses the folder: 1 yes, 0 no or gone, -1 unreadable. */
+static int held_by(int all, const char *number, const char *full, size_t size) {
+    int answer = 0, pid = openat(all, number, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat info;
+    if (pid < 0) return 0;
+    int known = !fstat(pid, &info), mine = known && info.st_uid == file_user();
+    /* Where the runner is no root, only a bot's own user sees where its
+     * programs work. */
+    int other = known && !mine && dev_users_on() == 2 && dev_users_acting() && dev_users_foreign(info.st_uid);
+    uid_t before = other ? (uid_t)setfsuid(info.st_uid) : 0;
+    mine = (mine || other) && !service_manager(pid);
+    static const char *const links[] = {"cwd", "root", "exe"};
+    for (int i = 0; i < 3 && answer != 1; ++i) {
+        int used = link_below(pid, links[i], full, size);
+        if (used == 1 || (used < 0 && mine)) answer = used;
+    }
+    int fds = openat(pid, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *open_files = fds >= 0 ? fdopendir(fds) : NULL;
+    if (!open_files) {
+        if (fds >= 0) close(fds);
+        else if (mine && errno == EACCES && answer != 1) answer = -1;
+    } else {
+        struct dirent *file;
+        while (answer != 1 && (file = readdir(open_files)))
+            if (file->d_name[0] != '.' && link_below(fds, file->d_name, full, size) == 1) answer = 1;
+        closedir(open_files);
+    }
+    int map = answer == 1 ? -1 : openat(pid, "maps", O_RDONLY | O_CLOEXEC);
+    FILE *maps = map >= 0 ? fdopen(map, "r") : NULL;
+    if (maps) {
+        char line[PATH_MAX + 256];
+        while (answer != 1 && fgets(line, sizeof line, maps)) {
+            char *at = strchr(line, '/');
+            if (at && !strncmp(at, full, size) && strchr("/ \n", at[size])) answer = 1;
+        }
+        fclose(maps);
+    } else if (map >= 0) close(map);
+    if (other) setfsuid(before);
+    close(pid);
+    return answer;
+}
+#endif
+
 static int32_t held_now(const char *path, size_t n) {
 #ifdef __linux__
     char name[PATH_MAX], full[PATH_MAX];
@@ -403,43 +447,15 @@ static int32_t held_now(const char *path, size_t n) {
     struct dirent *entry;
     while (answer != 1 && (entry = readdir(all))) {
         if (!isdigit((unsigned char)entry->d_name[0])) continue;
-        int pid = openat(dirfd(all), entry->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        struct stat info;
-        if (pid < 0) continue;
-        int known = !fstat(pid, &info), mine = known && info.st_uid == file_user();
-        /* Where the runner is no root, only a bot's own user sees where its
-         * programs work. */
-        int other = known && !mine && dev_users_on() == 2 && dev_users_acting() && dev_users_foreign(info.st_uid);
-        uid_t before = other ? (uid_t)setfsuid(info.st_uid) : 0;
-        mine = (mine || other) && !service_manager(pid);
-        static const char *const links[] = {"cwd", "root", "exe"};
-        for (int i = 0; i < 3 && answer != 1; ++i) {
-            int used = link_below(pid, links[i], full, size);
-            if (used == 1 || (used < 0 && mine)) answer = used;
+        /* While a process starts another program nobody may look into it. That
+         * is over at once, and among many such processes one is always there. */
+        int used = held_by(dirfd(all), entry->d_name, full, size);
+        for (int tries = 0; used < 0 && tries < 20; ++tries) {
+            struct timespec pause = {.tv_nsec = 200000};
+            nanosleep(&pause, NULL);
+            used = held_by(dirfd(all), entry->d_name, full, size);
         }
-        int fds = openat(pid, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        DIR *open_files = fds >= 0 ? fdopendir(fds) : NULL;
-        if (!open_files) {
-            if (fds >= 0) close(fds);
-            else if (mine && errno == EACCES && answer != 1) answer = -1;
-        } else {
-            struct dirent *file;
-            while (answer != 1 && (file = readdir(open_files)))
-                if (file->d_name[0] != '.' && link_below(fds, file->d_name, full, size) == 1) answer = 1;
-            closedir(open_files);
-        }
-        int map = answer == 1 ? -1 : openat(pid, "maps", O_RDONLY | O_CLOEXEC);
-        FILE *maps = map >= 0 ? fdopen(map, "r") : NULL;
-        if (maps) {
-            char line[PATH_MAX + 256];
-            while (answer != 1 && fgets(line, sizeof line, maps)) {
-                char *at = strchr(line, '/');
-                if (at && !strncmp(at, full, size) && strchr("/ \n", at[size])) answer = 1;
-            }
-            fclose(maps);
-        } else if (map >= 0) close(map);
-        if (other) setfsuid(before);
-        close(pid);
+        if (used) answer = used;
     }
     closedir(all);
     return answer;
@@ -450,9 +466,8 @@ static int32_t held_now(const char *path, size_t n) {
 }
 
 /* Whether a running process uses the folder: 1 yes, 0 no, -1 unknown. Only
- * Linux can answer. Unknown must keep the folder. For a moment while a process
- * starts another program nobody may look into it, so unknown is asked again,
- * each time of every process. */
+ * Linux can answer. Unknown must keep the folder, and is asked again, each time
+ * of every process. */
 int32_t dev_disk_held(const char *path, size_t n) {
     int32_t answer = held_now(path, n);
 #ifdef __linux__
