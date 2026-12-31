@@ -143,6 +143,7 @@ class Bench:
         self.events, self.completions, self.stops, self.tool_calls = defaultdict(list), {}, set(), []
         self.renewed, self.serial, self.process = [], 0, None
         self.beats = []
+        self.issued_groups = []
         (root / "bin").mkdir()
         (root / "work/bot-demo").mkdir(parents=True)
         for name in ("probe", "gh"):
@@ -189,6 +190,7 @@ class Bench:
             ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
             groups = [dict(token=GIT_TOKEN, repositories=["Acme/One"], expires_at=ends),
                       dict(token=GH_TOKEN, repositories=["acme/two"], expires_at=ends)]
+            self.issued_groups.append(groups)
             return 200, dict(configured=True, token=GIT_TOKEN, expires_at=ends, tokens=groups)
         if path == "runner-claude-logins":
             return 200, dict(tokens=self.renewed) if self.renewed and body.get("live") else {}
@@ -339,24 +341,35 @@ def script(bench):
 
     def answer(call):
         case, results = call.case, call.results
-        if case == "work":
-            if not results:
+        if case in ("work", "keyed"):
+            if case == "work" and not results:
                 return dict(text=["Looking ", "first."], call=shell(call, f"{place} work"))
             if any("Fixture Team" in result for result in results):
+                if case == "keyed":
+                    return dict(text=["I remember ", f"{len(call.earlier)} earlier."])
                 return dict(text=SAYS)
+            # Only work runs the shell first. A remote operator server
+            # named tico forces the hub's stdio server to take another name.
+            first = len(results) == (1 if case == "work" else 0)
+            server = "bot_tico" if case == "keyed" else "tico"
+            team = f"mcp__{server}__tico_team_show"
             code = call.tool("exec")
-            if code and code.get("kind") == "custom" and len(results) == 1:
+            if code and code.get("kind") == "custom" and first:
                 # Codex has its model reach a server's tools from a program.
-                return dict(call=(code, 'const r = await tools.mcp__tico__tico_team_show({team: "R&D"}); '
+                return dict(call=(code, f'const r = await tools.{team}({{team: "R&D"}}); '
                                         'text(JSON.stringify(r));'))
             tool = call.tool("tico_team_show")
-            if len(results) == 1 and (not tool or tool.get("deferred")):
+            if case == "keyed" and tool:
+                namespace = tool.get("namespace") or ""
+                if tool["name"] != team and (namespace.rstrip("_") + "__" + tool["name"]) != team:
+                    tool = None
+            if first and (not tool or tool.get("deferred")):
                 search = call.tool("ToolSearch", "tool_search")
                 assert search, [each["name"] for each in call.tools]
                 exact = search["name"] == "ToolSearch"
-                return dict(call=(search, dict(query="select:mcp__tico__tico_team_show" if exact else "tico_team_show")))
+                return dict(call=(search, dict(query=f"select:{team}" if exact else "tico_team_show")))
             if len(results) < 4:
-                return dict(call=(tool or dict(name="mcp__tico__tico_team_show"), dict(team="R&D")))
+                return dict(call=(tool or dict(name=team), dict(team="R&D")))
             return dict(text=["The chart never came."])
         if case == "leak":
             key = KEYS[bench.harness]
@@ -407,12 +420,21 @@ def work(bench):
     assert env["HUB_API_URL"] == bench.url and env["HUB_BOT"] == "demo"
     lent = KEYS[bench.harness]
     shown = {key: value for key, value in env.items() if any(secret in value for secret in bench.secrets())}
+    # Rust passes the exact repository groups to its local helper. Blood
+    # selects a group over its socket. Neither may add a grant.
+    groups = "TICO_GITHUB_TOKENS"
+    if bench.options.tico:
+        assert groups in shown and json.loads(shown[groups]) in bench.issued_groups, "unexpected GitHub groups"
+        del shown[groups]
+    else:
+        assert groups not in env
     # What the hub lent this bot for GitHub reaches its commands under both names.
     github = dict(GH_TOKEN=GIT_TOKEN, GITHUB_TOKEN=GIT_TOKEN)
     assert all(value == github.get(key, lent) for key, value in shown.items()) and github.keys() <= shown.keys(), sorted(shown)
     assert row["git"]["code"] == 0 and row["git"]["password"] == GIT_TOKEN, row["git"]
     assert row["denied"]["code"] and not row["denied"]["password"], row["denied"]
-    assert "not in this bot's repositories" in row["denied"]["said"], row["denied"]
+    reason = "outside this bot's repository access" if bench.options.tico else "not in this bot's repositories"
+    assert "acme/hidden" in row["denied"]["said"] and reason in row["denied"]["said"], "unexpected refusal reason"
     left, = bench.rows("gh-exit")
     assert left["code"] == 0 and bench.rows("gh")[-1]["token"] == GH_TOKEN, (left, bench.rows("gh"))
     assert (name, "org?team=R%26D") in bench.tool_calls, bench.tool_calls
@@ -526,9 +548,12 @@ args = [{json.dumps(str(marker))}]
 [mcp_servers.tico]
 url = "http://127.0.0.1:9/mcp"
 """)
-    done = bench.ended(bench.send("recall", own=True))
+    name = bench.send("keyed", own=True)
+    done = bench.ended(name)
     assert done["outcome"] == "completed" and "I remember" in done["text"], done
-    call = bench.models("recall")[-1]
+    call = bench.models("keyed")[-1]
+    assert (name, "org?team=R%26D") in bench.tool_calls, bench.tool_calls
+    assert any("Fixture Team" in result for result in call["call"].results), "missing team result on the operator's login"
     assert call["authorization"] == "Bearer " + OPENAI_KEY, "the turn did not use the computer's own login"
     assert not marker.exists(), "a tool server of the computer's owner was started for a bot"
     settings.write_text(before)
